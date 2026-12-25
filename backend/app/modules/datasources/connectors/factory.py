@@ -118,6 +118,8 @@ def build_connector(
         )
 
     host = str(connection_meta.get("host", "")).strip()
+    pinned_ip = str(connection_meta.get("pinned_ip") or "").strip() or None
+    dial_host = pinned_ip or host
     port = int(connection_meta.get("port") or DEFAULT_PORTS[canonical])
     database = str(connection_meta.get("database", "")).strip()
     username = str(credentials.get("username") or connection_meta.get("username") or "").strip()
@@ -128,7 +130,7 @@ def build_connector(
 
     if canonical == "postgresql":
         return PostgresConnector(
-            host=host,
+            host=dial_host,
             port=port,
             database=database,
             username=username,
@@ -139,7 +141,7 @@ def build_connector(
         )
     if canonical == "mysql":
         return MySQLConnector(
-            host=host,
+            host=dial_host,
             port=port,
             database=database,
             username=username,
@@ -151,7 +153,7 @@ def build_connector(
         )
     if canonical == "starrocks":
         return StarRocksConnector(
-            host=host,
+            host=dial_host,
             port=port,
             database=database,
             username=username,
@@ -163,7 +165,7 @@ def build_connector(
         )
     if canonical == "doris":
         return DorisConnector(
-            host=host,
+            host=dial_host,
             port=port,
             database=database,
             username=username,
@@ -176,6 +178,7 @@ def build_connector(
     if canonical == "clickhouse":
         return ClickHouseConnector(
             host=host,
+            connect_ip=pinned_ip,
             port=port,
             database=database or "default",
             username=username or "default",

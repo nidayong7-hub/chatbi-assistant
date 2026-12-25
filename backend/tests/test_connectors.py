@@ -168,9 +168,49 @@ async def test_postgres_connector_read_only_verification() -> None:
     assert res_fail.ok is False
     assert "supersecret" not in (res_fail.error_message or "")
 
-    # Dict params must be rejected explicitly rather than silently ignored
-    with pytest.raises(NotImplementedError):
-        await pg_ro.execute_sync("SELECT $1", params={"a": 1})
+    # Verify search_path pinning, DB/column write priv probe, and named param binding
+    captured_settings: dict[str, Any] = {}
+    bound_calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    class _RecordingStmt:
+        def get_attributes(self) -> list[Any]:
+            return []
+
+        async def fetch(self, *args: Any) -> list[Any]:
+            bound_calls.append(("fetch", args))
+            return []
+
+    class _RecordingPgConn(_FakePgConn):
+        async def prepare(self, sql: str) -> _RecordingStmt:
+            bound_calls.append((sql, ()))
+            return _RecordingStmt()
+
+    async def _connect_record(**kw: Any) -> _RecordingPgConn:
+        captured_settings.update(kw.get("server_settings", {}))
+        return _RecordingPgConn("on", [])
+
+    pg_param = PostgresConnector(
+        host="10.0.0.1",
+        database="dw",
+        username="bi_ro",
+        password="secret",
+        default_schema="dw_sales",
+        connect_fn=_connect_record,
+    )
+    await pg_param.execute_sync(
+        "SELECT id FROM orders WHERE region = :region AND note != ':ignored'",
+        params={"region": "east"},
+    )
+    assert captured_settings["default_transaction_read_only"] == "on"
+    assert captured_settings["search_path"] == "dw_sales"
+    assert "$1" in bound_calls[0][0]
+    assert "':ignored'" in bound_calls[0][0]
+    assert bound_calls[1] == ("fetch", ("east",))
+
+    from app.modules.datasources.connectors.postgres import _WRITE_PRIVILEGE_PROBE_SQL
+
+    assert "has_database_privilege" in _WRITE_PRIVILEGE_PROBE_SQL
+    assert "column_privileges" in _WRITE_PRIVILEGE_PROBE_SQL
 
 
 def test_mysql_and_olap_grant_parsers() -> None:
@@ -368,6 +408,25 @@ async def test_clickhouse_connector_with_mock_transport() -> None:
     ch_bad = ClickHouseConnector(host="user:pass@evil.com/path", database="dw")
     bad_probe = await ch_bad.test_connection()
     assert bad_probe.ok is False
+
+    # ClickHouse pinned IP sends TCP URL to pinned IP while preserving Host header
+    seen_hosts: list[tuple[str, str]] = []
+
+    def _pin_handler(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append((request.url.host, request.headers.get("host", "")))
+        return httpx.Response(200, json={"meta": [{"name": "x", "type": "Int32"}], "data": [[1]]})
+
+    ch_pinned = ClickHouseConnector(
+        host="ch.internal",
+        connect_ip="10.0.0.55",
+        port=8123,
+        database="dw",
+        username="bi_ro",
+        password="pw",
+        transport=httpx.MockTransport(_pin_handler),
+    )
+    await ch_pinned.execute_sync("SELECT 1")
+    assert seen_hosts == [("10.0.0.55", "ch.internal:8123")]
 
 
 def test_connector_factory_normalization() -> None:

@@ -123,7 +123,10 @@ def register_exception_handlers(app: FastAPI) -> None:
             429: "TOO_MANY_REQUESTS",
         }
         code = code_map.get(exc.status_code, f"HTTP_{exc.status_code}")
-        detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+        if exc.status_code >= 500:
+            detail = "An unexpected internal error occurred."
+        else:
+            detail = exc.detail if isinstance(exc.detail, str) else "Request failed."
         headers = dict(exc.headers) if exc.headers else None
         return _build_error_response(
             status_code=exc.status_code,

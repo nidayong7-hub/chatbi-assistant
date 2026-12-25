@@ -294,3 +294,35 @@ async def test_ttl_cleanup_keeps_ready_on_unlink_failure(
     assert clean_fail.json()["cleaned_count"] == 0
     await db_session.refresh(uf)
     assert uf.status == "ready"
+
+
+async def test_upload_middleware_content_length_413_and_cell_cap(
+    test_settings: Settings,
+) -> None:
+    from app.core.errors import BadRequestError
+    from app.main import create_app
+    from app.modules.files import parser
+    from httpx import ASGITransport
+
+    test_settings.max_upload_file_mb = 1
+    app = create_app(test_settings)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        resp = await ac.post(
+            "/api/v1/files/upload",
+            content=b"small",
+            headers={"content-length": str(10 * 1024 * 1024)},
+        )
+    assert resp.status_code == 413
+    assert resp.json()["code"] == "FILE_TOO_LARGE"
+
+    # Cell count cap enforced BEFORE padding rows
+    orig_cap = parser.MAX_XLSX_TOTAL_CELLS
+    parser.MAX_XLSX_TOTAL_CELLS = 10
+    try:
+        try:
+            parser._build_parsed_table([["a", "b", "c", "d"], ["1"], ["2"], ["3"]])
+            raise AssertionError("Expected BadRequestError for cell count limit")
+        except BadRequestError as exc:
+            assert exc.code == "XLSX_LIMIT_EXCEEDED"
+    finally:
+        parser.MAX_XLSX_TOTAL_CELLS = orig_cap

@@ -241,29 +241,42 @@ def _build_parsed_table(raw_rows: list[list[str]]) -> ParsedTable:
     header_row = raw_rows[header_idx]
     body_raw = raw_rows[header_idx + 1 :]
 
-    # Determine effective column width across header and body
+    # Determine effective column width across header and ALL body rows (capped)
     width = len(header_row)
-    for r in body_raw[:MAX_SAMPLE_ROWS_FOR_INFERENCE]:
-        if len(r) > width:
-            width = len(r)
-    if width == 0:
-        raise BadRequestError("Uploaded file contains no columns", code="EMPTY_FILE")
-
-    padded_headers = [header_row[i] if i < len(header_row) else "" for i in range(width)]
-    cleaned_pairs = _clean_headers(padded_headers)
-
-    norm_rows: list[list[str | None]] = []
+    non_empty_body: list[list[str]] = []
     for r in body_raw:
         if not any(cell.strip() for cell in r):
             continue
-        padded = [r[i].strip() if i < len(r) and r[i].strip() != "" else None for i in range(width)]
-        norm_rows.append(padded)
+        if len(r) > width:
+            width = len(r)
+        if width > MAX_XLSX_COLS:
+            raise BadRequestError(
+                f"Uploaded file exceeds maximum allowed column count ({MAX_XLSX_COLS})",
+                code="XLSX_LIMIT_EXCEEDED",
+            )
+        non_empty_body.append(r)
 
-    if not norm_rows:
+    if width == 0:
+        raise BadRequestError("Uploaded file contains no columns", code="EMPTY_FILE")
+    if not non_empty_body:
         raise BadRequestError(
             "Uploaded file must contain a header row and at least one data row",
             code="EMPTY_FILE",
         )
+    # Check total padded cell count BEFORE expanding rows to prevent memory exhaustion
+    if (len(non_empty_body) + 1) * width > MAX_XLSX_TOTAL_CELLS:
+        raise BadRequestError(
+            f"Uploaded file exceeds maximum allowed cell count ({MAX_XLSX_TOTAL_CELLS})",
+            code="XLSX_LIMIT_EXCEEDED",
+        )
+
+    padded_headers = [header_row[i] if i < len(header_row) else "" for i in range(width)]
+    cleaned_pairs = _clean_headers(padded_headers)
+
+    norm_rows: list[list[str | None]] = [
+        [r[i].strip() if i < len(r) and r[i].strip() != "" else None for i in range(width)]
+        for r in non_empty_body
+    ]
 
     inferred_cols: list[InferredColumn] = []
     for col_idx, (raw_h, clean_h) in enumerate(cleaned_pairs):

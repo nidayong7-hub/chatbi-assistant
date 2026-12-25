@@ -480,3 +480,79 @@ def test_deep_nesting_and_recursion_error_handled_cleanly() -> None:
     deep_expr = f"SELECT {'(' * 1200}1{')' * 1200} FROM orders"  # noqa: S608
     with pytest.raises(QueryGuardError):
         guard.validate_and_rewrite(deep_expr, user_ctx=ctx, dataset_cfg=cfg)
+
+
+def test_cte_declaration_order_and_quoted_case_and_error_redaction() -> None:
+    guard = SqlGlotQueryGuardrail()
+    ctx = _make_ctx()
+    cfg = _make_cfg(allowed_tables=["dw_sales.orders", "orders"])
+
+    # Forward reference: CTE `a` references `b` declared AFTER `a` -> treated as physical table
+    with pytest.raises(QueryGuardError) as fwd_exc:
+        guard.validate_and_rewrite(
+            "WITH a AS (SELECT id FROM b), b AS (SELECT id FROM orders) SELECT id FROM a",
+            user_ctx=ctx,
+            dataset_cfg=cfg,
+        )
+    assert fwd_exc.value.reason_code == "TABLE_NOT_ALLOWED"
+
+    # Uniquely qualified bare table name rewritten to schema.table in guarded_sql
+    qual_res = guard.validate_and_rewrite("SELECT id FROM orders", user_ctx=ctx, dataset_cfg=cfg)
+    assert "dw_sales.orders" in qual_res.guarded_sql
+
+    # Ambiguity check runs BEFORE bare-name allowlist shortcut
+    ambig_cfg = _make_cfg(allowed_tables=["orders", "s1.orders", "s2.orders"])
+    with pytest.raises(QueryGuardError) as amb_exc:
+        guard.validate_and_rewrite("SELECT id FROM orders", user_ctx=ctx, dataset_cfg=ambig_cfg)
+    assert amb_exc.value.reason_code == "AMBIGUOUS_TABLE_REF"
+
+    # Quoted identifiers preserve case identity in CLS deny checks
+    case_cfg = _make_cfg(
+        allowed_tables=["orders"],
+        cls_rules=[CLSRule(column_name='"Salary"', action="deny")],
+    )
+    with pytest.raises(QueryGuardError):
+        guard.validate_and_rewrite(
+            'SELECT "Salary" FROM orders', user_ctx=ctx, dataset_cfg=case_cfg
+        )
+    ok_case = guard.validate_and_rewrite(
+        'SELECT "salary" FROM orders', user_ctx=ctx, dataset_cfg=case_cfg
+    )
+    assert "salary" in ok_case.guarded_sql
+
+    # Whitespace-only allowed_columns must fail-closed (never silently bypass)
+    blank_col_cfg = DatasetGuardConfig(
+        dataset_id=uuid.uuid4(),
+        datasource_id=uuid.uuid4(),
+        dialect="postgres",
+        allowed_tables=["orders"],
+        allowed_columns=["   "],
+    )
+    with pytest.raises(QueryGuardError) as blank_exc:
+        guard.validate_and_rewrite("SELECT id FROM orders", user_ctx=ctx, dataset_cfg=blank_col_cfg)
+    assert blank_exc.value.reason_code == "INVALID_ALLOWED_COLUMNS"
+
+    # Parse error must NOT leak raw SQL literals in detail
+    with pytest.raises(QueryGuardError) as parse_exc:
+        guard.validate_and_rewrite(
+            "SELECT 'SENSITIVE_TOKEN_XYZ' FROM ((",
+            user_ctx=ctx,
+            dataset_cfg=cfg,
+        )
+    assert "SENSITIVE_TOKEN_XYZ" not in parse_exc.value.detail
+
+    # Scope-local alias isolation: alias `secret_col` in CTE does not exempt base SELECT col
+    scope_cfg = DatasetGuardConfig(
+        dataset_id=uuid.uuid4(),
+        datasource_id=uuid.uuid4(),
+        dialect="postgres",
+        allowed_tables=["orders"],
+        allowed_columns=["id", "city"],
+    )
+    with pytest.raises(QueryGuardError) as scope_exc:
+        guard.validate_and_rewrite(
+            "WITH cte AS (SELECT id AS secret_col FROM orders) SELECT secret_col FROM orders",
+            user_ctx=ctx,
+            dataset_cfg=scope_cfg,
+        )
+    assert scope_exc.value.reason_code == "COLUMN_NOT_ALLOWED"

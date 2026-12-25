@@ -5,8 +5,20 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+from dataclasses import dataclass
 
 from app.core.errors import BadRequestError, ForbiddenError
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedTarget:
+    """DNS-resolved and SSRF-validated target bound to a concrete safe IP."""
+
+    hostname: str
+    ip: str
+    port: int
+    is_ip_literal: bool
+
 
 _HOST_FORBIDDEN_CHARS_RE = re.compile(r"[\s/@?#\\:\x00-\x1f\x7f]")
 _ALWAYS_BLOCKED_HOSTS: frozenset[str] = frozenset(
@@ -43,20 +55,19 @@ def _check_ip(
         )
 
 
-def validate_datasource_host_port(
+def resolve_and_validate_target(
     host: str,
     port: int,
     *,
     allow_private: bool = False,
-) -> str:
-    """Validate host/port structurally and reject forbidden SSRF target IPs."""
+) -> ValidatedTarget:
+    """Validate host/port structurally, resolve DNS, and pin a concrete SSRF-safe IP."""
     cleaned = host.strip()
     if not cleaned:
         raise BadRequestError("Datasource host must not be empty", code="INVALID_HOST")
     if ("://" in cleaned or _HOST_FORBIDDEN_CHARS_RE.search(cleaned)) and (
         _is_ip_literal(cleaned) is None
     ):
-        # Allow bare IPv6 literals enclosed in brackets or raw IPv6 without scheme/userinfo
         raise BadRequestError(
             "Datasource host contains forbidden URL syntax or characters",
             code="INVALID_HOST",
@@ -79,12 +90,16 @@ def validate_datasource_host_port(
     ip_lit = _is_ip_literal(cleaned)
     if ip_lit is not None:
         _check_ip(ip_lit, allow_private=allow_private)
-        return str(ip_lit)
+        return ValidatedTarget(
+            hostname=str(ip_lit),
+            ip=str(ip_lit),
+            port=port,
+            is_ip_literal=True,
+        )
 
     try:
         addr_infos = socket.getaddrinfo(cleaned, port, type=socket.SOCK_STREAM)
     except OSError:
-        # Fail-closed when hostname cannot be resolved to verify target IP safety
         raise ForbiddenError(
             "Datasource hostname could not be resolved for SSRF verification",
             code="SSRF_HOST_UNRESOLVED",
@@ -96,11 +111,35 @@ def validate_datasource_host_port(
             code="SSRF_HOST_UNRESOLVED",
         )
 
+    pinned_ip: str | None = None
     for info in addr_infos:
         ip_str = str(info[4][0])
         resolved_ip = _is_ip_literal(ip_str)
         if resolved_ip is None:
             continue
         _check_ip(resolved_ip, allow_private=allow_private)
+        if pinned_ip is None:
+            pinned_ip = str(resolved_ip)
 
-    return cleaned
+    if pinned_ip is None:
+        raise ForbiddenError(
+            "Datasource hostname resolved to no valid IP addresses",
+            code="SSRF_HOST_UNRESOLVED",
+        )
+
+    return ValidatedTarget(
+        hostname=cleaned,
+        ip=pinned_ip,
+        port=port,
+        is_ip_literal=False,
+    )
+
+
+def validate_datasource_host_port(
+    host: str,
+    port: int,
+    *,
+    allow_private: bool = False,
+) -> str:
+    """Validate host/port structurally and reject forbidden SSRF target IPs."""
+    return resolve_and_validate_target(host, port, allow_private=allow_private).hostname

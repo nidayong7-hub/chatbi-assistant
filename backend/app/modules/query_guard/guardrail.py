@@ -97,6 +97,23 @@ def _strip_quotes(name: str) -> str:
     return name.strip().strip('"`[]').lower()
 
 
+def _ident_key(ident: exp.Identifier | str | None) -> str:
+    """Preserve exact case for quoted identifiers; fold unquoted identifiers to lowercase."""
+    if ident is None:
+        return ""
+    if isinstance(ident, exp.Identifier):
+        raw = str(ident.this)
+        return raw if ident.quoted else raw.lower()
+    s = ident.strip()
+    if len(s) >= 2 and (
+        (s[0] == '"' and s[-1] == '"')
+        or (s[0] == "`" and s[-1] == "`")
+        or (s[0] == "[" and s[-1] == "]")
+    ):
+        return s[1:-1]
+    return s.lower()
+
+
 def _has_unclosed_comment(sql: str) -> bool:
     """Detect unclosed /* block comments outside string literals."""
     i = 0
@@ -235,7 +252,7 @@ def _parse_allowed_tables(
         cleaned = raw.strip()
         if not cleaned:
             continue
-        parts = [_strip_quotes(p) for p in cleaned.split(".") if p.strip()]
+        parts = [_ident_key(p) for p in cleaned.split(".") if p.strip()]
         if not parts:
             continue
         full = ".".join(parts)
@@ -253,11 +270,20 @@ def _is_table_allowed(
     full_set: set[str],
     bare_allowed: set[str],
     schemas_by_table: dict[str, set[str]],
+    *,
+    qualify_in_place: bool = False,
 ) -> tuple[bool, str]:
-    """Check whether an exp.Table node matches the dataset allowlist uniquely."""
-    t_name = _strip_quotes(table.name)
-    db_name = _strip_quotes(table.db) if table.db else ""
-    cat_name = _strip_quotes(table.catalog) if table.catalog else ""
+    """Check whether an exp.Table node matches the dataset allowlist uniquely.
+
+    Checks ambiguity across schemas BEFORE permitting any bare table name, preserves
+    quoted-identifier case, and qualifies uniquely mapped bare names when requested.
+    """
+    t_ident = table.this if isinstance(table.this, exp.Identifier) else None
+    t_name = _ident_key(t_ident if t_ident is not None else table.name)
+    db_ident = table.args.get("db")
+    db_name = _ident_key(db_ident if isinstance(db_ident, exp.Identifier) else table.db)
+    cat_ident = table.args.get("catalog")
+    cat_name = _ident_key(cat_ident if isinstance(cat_ident, exp.Identifier) else table.catalog)
 
     if not t_name:
         return False, "<empty>"
@@ -266,6 +292,21 @@ def _is_table_allowed(
     qualified = ".".join(parts)
 
     if qualified in full_set:
+        if not db_name and not cat_name:
+            # Even if bare name is listed, reject ambiguity across multiple schemas FIRST
+            schemas = schemas_by_table.get(t_name, set())
+            if len(schemas) > 1:
+                raise QueryGuardError(
+                    f"Ambiguous unqualified table reference '{t_name}'; specify schema explicitly",
+                    reason_code="AMBIGUOUS_TABLE_REF",
+                )
+            if qualify_in_place and len(schemas) == 1:
+                only_schema = next(iter(schemas))
+                schema_parts = only_schema.split(".")
+                table.set("db", exp.to_identifier(schema_parts[-1]))
+                if len(schema_parts) > 1:
+                    table.set("catalog", exp.to_identifier(".".join(schema_parts[:-1])))
+                return True, f"{only_schema}.{t_name}"
         return True, qualified
 
     # Reject explicit system schemas unless explicitly whitelisted above
@@ -277,16 +318,13 @@ def _is_table_allowed(
         return False, qualified
 
     # Unqualified table reference: reject ambiguous multi-schema names (search_path bypass)
-    if len(schemas_by_table.get(t_name, set())) > 1:
+    schemas = schemas_by_table.get(t_name, set())
+    if len(schemas) > 1:
         raise QueryGuardError(
             f"Ambiguous unqualified table reference '{t_name}'; specify schema explicitly",
             reason_code="AMBIGUOUS_TABLE_REF",
         )
-
-    # Allow bare reference only if explicitly listed without requiring search_path resolution
-    if t_name in bare_allowed:
-        return True, t_name
-    if t_name in schemas_by_table:
+    if schemas:
         raise QueryGuardError(
             f"Unqualified table reference '{t_name}' must be schema-qualified",
             reason_code="UNQUALIFIED_TABLE_BLOCKED",
@@ -487,7 +525,7 @@ def _resolve_effective_cls(cls_rules: list[CLSRule]) -> dict[str, CLSRule]:
     """Deduplicate CLS rules per column using fail-closed highest severity."""
     effective: dict[str, CLSRule] = {}
     for rule in cls_rules:
-        col_key = _strip_quotes(rule.column_name)
+        col_key = _ident_key(rule.column_name)
         if not col_key:
             continue
         existing = effective.get(col_key)
@@ -497,32 +535,36 @@ def _resolve_effective_cls(cls_rules: list[CLSRule]) -> dict[str, CLSRule]:
 
 
 def _collect_cte_names_in_scope(node: exp.Expression) -> set[str]:
-    """Collect CTE alias names visible to a given AST node by walking up ancestors."""
+    """Collect CTE alias names visible to `node`, respecting WITH declaration order."""
     names: set[str] = set()
-    curr: exp.Expression | None = node
+    prev: exp.Expression | None = node
+    curr: exp.Expression | None = node.parent
     while curr is not None:
-        with_clause = curr.args.get("with_") or curr.args.get("with")
-        if isinstance(with_clause, exp.With):
-            for cte in with_clause.expressions:
+        if isinstance(curr, exp.With) and prev is not None:
+            # Inside a WITH clause: only CTEs declared STRICTLY BEFORE `prev` are visible
+            for cte in curr.expressions:
+                if cte is prev:
+                    break
                 if isinstance(cte, exp.CTE) and cte.alias_or_name:
-                    names.add(_strip_quotes(cte.alias_or_name))
+                    names.add(_ident_key(cte.alias_or_name))
+        else:
+            with_clause = curr.args.get("with_") or curr.args.get("with")
+            if isinstance(with_clause, exp.With) and prev is not with_clause:
+                for cte in with_clause.expressions:
+                    if isinstance(cte, exp.CTE) and cte.alias_or_name:
+                        names.add(_ident_key(cte.alias_or_name))
+        prev = curr
         curr = curr.parent
     return names
 
 
 def _is_in_scope_cte_ref(table: exp.Table) -> bool:
-    """Return True only when an unqualified table refers to an outer in-scope CTE alias."""
+    """Return True only when an unqualified table refers to a previously declared CTE."""
     if table.db or table.catalog:
         return False
-    t_name = _strip_quotes(table.name)
-    cte_names = _collect_cte_names_in_scope(table)
-    parent_cte = table.find_ancestor(exp.CTE)
-    own_cte_name = (
-        _strip_quotes(parent_cte.alias_or_name)
-        if parent_cte is not None and parent_cte.alias_or_name
-        else ""
-    )
-    return t_name in cte_names and t_name != own_cte_name
+    t_ident = table.this if isinstance(table.this, exp.Identifier) else None
+    t_key = _ident_key(t_ident if t_ident is not None else table.name)
+    return t_key in _collect_cte_names_in_scope(table)
 
 
 def _check_ast_complexity(root: exp.Expression) -> None:
@@ -549,7 +591,7 @@ def _check_ast_complexity(root: exp.Expression) -> None:
 def _check_cte_shadowing(root: exp.Expression, allowed_bare_names: set[str]) -> None:
     """Fail-closed: forbid CTE aliases that shadow any allowed base table name."""
     for cte in root.find_all(exp.CTE):
-        alias = _strip_quotes(cte.alias_or_name) if cte.alias_or_name else ""
+        alias = _ident_key(cte.alias_or_name) if cte.alias_or_name else ""
         if alias and alias in allowed_bare_names:
             raise QueryGuardError(
                 f"CTE alias '{alias}' shadows a protected base table and is forbidden",
@@ -612,8 +654,9 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
                 reason_code="SQL_COMPLEXITY_LIMIT",
             ) from exc
         except (ParseError, TokenError, ValueError) as exc:
+            logger.debug("SQL parse failure under dialect=%s: %s", read_dialect, type(exc).__name__)
             raise QueryGuardError(
-                f"SQL failed AST parsing under dialect '{read_dialect}': {exc}",
+                f"SQL failed AST syntax validation under dialect '{read_dialect}'",
                 reason_code="SQL_PARSE_ERROR",
             ) from exc
 
@@ -697,8 +740,13 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
                 reason_code="SQL_COMPLEXITY_LIMIT",
             ) from exc
         except Exception as exc:
+            logger.warning(
+                "SQL validation/transpile error under dialect=%s: %s",
+                target_dialect,
+                type(exc).__name__,
+            )
             raise QueryGuardError(
-                f"Failed to validate or emit SQL for dialect '{target_dialect}': {exc}",
+                f"SQL could not be validated or emitted for dialect '{target_dialect}'",
                 reason_code="SQL_TRANSPILE_ERROR",
             ) from exc
 
@@ -805,7 +853,11 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
                 continue
 
             allowed, canonical = _is_table_allowed(
-                table, full_allowed, bare_allowed, schemas_by_table
+                table,
+                full_allowed,
+                bare_allowed,
+                schemas_by_table,
+                qualify_in_place=True,
             )
             if not allowed:
                 raise QueryGuardError(
@@ -815,6 +867,100 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
             referenced.add(canonical)
         return referenced
 
+    def _select_own_output_names(self, select: exp.Select) -> set[str]:
+        """Return output column names/aliases defined strictly by this SELECT's projections."""
+        names: set[str] = set()
+        for proj in select.expressions:
+            if isinstance(proj, exp.Alias) and proj.alias:
+                alias_ident = proj.args.get("alias")
+                if isinstance(alias_ident, exp.TableAlias):
+                    alias_ident = alias_ident.this
+                names.add(
+                    _ident_key(
+                        alias_ident if isinstance(alias_ident, exp.Identifier) else proj.alias
+                    )
+                )
+            elif isinstance(proj, exp.Column) and proj.name:
+                names.add(
+                    _ident_key(proj.this if isinstance(proj.this, exp.Identifier) else proj.name)
+                )
+        return names
+
+    def _select_own_aliases_only(self, select: exp.Select) -> set[str]:
+        names: set[str] = set()
+        for proj in select.expressions:
+            if isinstance(proj, exp.Alias) and proj.alias:
+                alias_ident = proj.args.get("alias")
+                if isinstance(alias_ident, exp.TableAlias):
+                    alias_ident = alias_ident.this
+                names.add(
+                    _ident_key(
+                        alias_ident if isinstance(alias_ident, exp.Identifier) else proj.alias
+                    )
+                )
+        return names
+
+    def _owned_columns_in_select(self, select: exp.Select) -> list[exp.Column]:
+        """Collect exp.Column nodes directly belonging to this SELECT (not nested subqueries)."""
+        cols: list[exp.Column] = []
+        stack: list[exp.Expression] = []
+        for key in ("expressions", "where", "group", "having", "order", "qualify", "joins"):
+            val = select.args.get(key)
+            if isinstance(val, list):
+                stack.extend(val)
+            elif isinstance(val, exp.Expression):
+                stack.append(val)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (exp.Select, exp.SetOperation, exp.Subquery)):
+                continue
+            if isinstance(node, exp.Column):
+                cols.append(node)
+                continue
+            for child in node.iter_expressions():
+                stack.append(child)
+        return cols
+
+    def _collect_source_outputs(
+        self,
+        select: exp.Select,
+        cte_outputs: dict[str, set[str]],
+    ) -> tuple[dict[str, set[str]], set[str], bool]:
+        """Return (derived_alias_to_cols, base_aliases, has_base_table) for this SELECT."""
+        derived: dict[str, set[str]] = {}
+        base_aliases: set[str] = set()
+        has_base = False
+
+        def _visit_source(src: exp.Expression) -> None:
+            nonlocal has_base
+            if isinstance(src, exp.Subquery):
+                alias = _ident_key(src.alias_or_name) if src.alias_or_name else ""
+                inner = src.this
+                cols: set[str] = set()
+                if isinstance(inner, exp.Select):
+                    cols = self._select_own_output_names(inner)
+                elif isinstance(inner, exp.SetOperation) and isinstance(inner.this, exp.Select):
+                    cols = self._select_own_output_names(inner.this)
+                if alias:
+                    derived[alias] = cols
+                return
+            if isinstance(src, exp.Table):
+                t_key = _ident_key(src.this if isinstance(src.this, exp.Identifier) else src.name)
+                src_alias = _ident_key(src.alias_or_name) if src.alias_or_name else t_key
+                if _is_in_scope_cte_ref(src) and t_key in cte_outputs:
+                    derived[src_alias] = cte_outputs[t_key]
+                else:
+                    has_base = True
+                    base_aliases.add(src_alias)
+
+        from_clause = select.args.get("from_") or select.args.get("from")
+        if from_clause is not None and isinstance(from_clause.this, exp.Expression):
+            _visit_source(from_clause.this)
+        for join in select.args.get("joins") or []:
+            if isinstance(join.this, exp.Expression):
+                _visit_source(join.this)
+        return derived, base_aliases, has_base
+
     def _check_allowed_columns(
         self,
         root: exp.Expression,
@@ -822,9 +968,12 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
     ) -> None:
         if not allowed_columns:
             return
-        allowed_set = {_strip_quotes(c) for c in allowed_columns if c.strip()}
+        allowed_set = {_ident_key(c) for c in allowed_columns if c.strip()}
         if not allowed_set:
-            return
+            raise QueryGuardError(
+                "allowed_columns configuration contains no valid column names (fail-closed)",
+                reason_code="INVALID_ALLOWED_COLUMNS",
+            )
 
         # Disallow wildcard projections when an explicit column allowlist is enforced
         for star in root.find_all(exp.Star):
@@ -835,34 +984,70 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
                 reason_code="COLUMN_WILDCARD_BLOCKED",
             )
 
-        # Collect projection aliases defined inside the query so ORDER BY / outer SELECT can refer
-        projection_aliases: set[str] = set()
-        for alias in root.find_all(exp.Alias):
-            if alias.alias:
-                projection_aliases.add(_strip_quotes(alias.alias))
+        # Build CTE output column map in declaration order
+        cte_outputs: dict[str, set[str]] = {}
+        for cte in root.find_all(exp.CTE):
+            alias_key = _ident_key(cte.alias_or_name) if cte.alias_or_name else ""
+            if not alias_key:
+                continue
+            if isinstance(cte.this, exp.Select):
+                cte_outputs[alias_key] = self._select_own_output_names(cte.this)
+            elif isinstance(cte.this, exp.SetOperation) and isinstance(cte.this.this, exp.Select):
+                cte_outputs[alias_key] = self._select_own_output_names(cte.this.this)
 
-        for col in root.find_all(exp.Column):
-            if isinstance(col.this, exp.Star):
-                raise QueryGuardError(
-                    "Qualified wildcard projection (t.*) is forbidden when allowed_columns is set",
-                    reason_code="COLUMN_WILDCARD_BLOCKED",
-                )
-            col_name = _strip_quotes(col.name)
-            if not col_name:
-                continue
-            if col_name in allowed_set:
-                continue
-            if col_name in projection_aliases and not col.table:
-                continue
-            # Allow referencing an explicitly aliased output column from a subquery/CTE
-            if col_name in projection_aliases:
-                sel = col.find_ancestor(exp.Select)
-                if sel is not None and not self._direct_base_tables_in_select(sel):
-                    continue
-            raise QueryGuardError(
-                f"Access to column '{col_name}' is not in allowed_columns",
-                reason_code="COLUMN_NOT_ALLOWED",
+        for select in root.find_all(exp.Select):
+            derived_sources, base_aliases, has_base = self._collect_source_outputs(
+                select, cte_outputs
             )
+            own_aliases = self._select_own_aliases_only(select)
+
+            for col in self._owned_columns_in_select(select):
+                if isinstance(col.this, exp.Star):
+                    raise QueryGuardError(
+                        "Qualified wildcard projection (t.*) is forbidden when allowed_columns "
+                        "is set",
+                        reason_code="COLUMN_WILDCARD_BLOCKED",
+                    )
+                col_ident = col.this if isinstance(col.this, exp.Identifier) else None
+                col_key = _ident_key(col_ident if col_ident is not None else col.name)
+                if not col_key:
+                    continue
+
+                if col.table:
+                    tbl_ident = col.args.get("table")
+                    tbl_key = _ident_key(
+                        tbl_ident if isinstance(tbl_ident, exp.Identifier) else col.table
+                    )
+                    if tbl_key in derived_sources and tbl_key not in base_aliases:
+                        if col_key in derived_sources[tbl_key]:
+                            continue
+                        raise QueryGuardError(
+                            f"Column '{col_key}' is not exposed by subquery/CTE '{tbl_key}'",
+                            reason_code="COLUMN_NOT_ALLOWED",
+                        )
+                    if col_key in allowed_set:
+                        continue
+                    raise QueryGuardError(
+                        f"Access to column '{col_key}' is not in allowed_columns",
+                        reason_code="COLUMN_NOT_ALLOWED",
+                    )
+
+                # Unqualified column reference: check scope-local ORDER BY / HAVING / GROUP BY
+                if (
+                    col_key in own_aliases
+                    and col.find_ancestor(exp.Order, exp.Having, exp.Group) is not None
+                ):
+                    continue
+                if has_base:
+                    if col_key in allowed_set:
+                        continue
+                else:
+                    if any(col_key in cols for cols in derived_sources.values()):
+                        continue
+                raise QueryGuardError(
+                    f"Access to column '{col_key}' is not in allowed_columns",
+                    reason_code="COLUMN_NOT_ALLOWED",
+                )
 
     def _apply_cls_governance(
         self,
@@ -881,7 +1066,8 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
 
         # 4a. Deny any reference to denied columns anywhere in the AST
         for col in root.find_all(exp.Column):
-            col_name = _strip_quotes(col.name)
+            col_ident = col.this if isinstance(col.this, exp.Identifier) else None
+            col_name = _ident_key(col_ident if col_ident is not None else col.name)
             if col_name in denied_cols:
                 raise QueryGuardError(
                     f"Access to restricted column '{col_name}' is denied by CLS policy",
@@ -922,14 +1108,17 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
                 # Still mark bare columns referencing CTE masked outputs as handled
                 for proj in select.expressions:
                     inner = proj.this if isinstance(proj, exp.Alias) else proj
-                    if isinstance(inner, exp.Column) and _strip_quotes(inner.name) in masked_rules:
-                        handled_col_ids.add(id(inner))
+                    if isinstance(inner, exp.Column):
+                        c_id = inner.this if isinstance(inner.this, exp.Identifier) else None
+                        if _ident_key(c_id if c_id is not None else inner.name) in masked_rules:
+                            handled_col_ids.add(id(inner))
                 continue
 
             new_expressions: list[exp.Expression] = []
             for proj in select.expressions:
                 if isinstance(proj, exp.Alias) and isinstance(proj.this, exp.Column):
-                    col_name = _strip_quotes(proj.this.name)
+                    c_id = proj.this.this if isinstance(proj.this.this, exp.Identifier) else None
+                    col_name = _ident_key(c_id if c_id is not None else proj.this.name)
                     if col_name in masked_rules:
                         rule = masked_rules[col_name]
                         mask_expr = _build_mask_expr(proj.this, rule, target_dialect)
@@ -940,7 +1129,8 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
                         new_expressions.append(proj)
                         continue
                 elif isinstance(proj, exp.Column):
-                    col_name = _strip_quotes(proj.name)
+                    c_id = proj.this if isinstance(proj.this, exp.Identifier) else None
+                    col_name = _ident_key(c_id if c_id is not None else proj.name)
                     if col_name in masked_rules:
                         rule = masked_rules[col_name]
                         mask_expr = _build_mask_expr(proj, rule, target_dialect)
@@ -960,7 +1150,8 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
         for col in root.find_all(exp.Column):
             if id(col) in handled_col_ids:
                 continue
-            col_name = _strip_quotes(col.name)
+            c_id = col.this if isinstance(col.this, exp.Identifier) else None
+            col_name = _ident_key(c_id if c_id is not None else col.name)
             if col_name not in masked_rules:
                 continue
             raise QueryGuardError(

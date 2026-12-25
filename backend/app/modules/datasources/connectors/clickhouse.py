@@ -73,10 +73,12 @@ class ClickHouseConnector(InProcessAsyncJobMixin, DataSourceConnector):
         username: str = "default",
         password: str = "",
         ssl: bool = False,
+        connect_ip: str | None = None,
         datasource_id: str = "clickhouse",
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.host = host
+        self.connect_ip = connect_ip
         self.port = port
         self.database = database
         self.username = username
@@ -96,7 +98,9 @@ class ClickHouseConnector(InProcessAsyncJobMixin, DataSourceConnector):
         if not (1 <= self.port <= 65535):
             raise ValueError("Invalid ClickHouse port configuration")
         scheme = "https" if self.ssl else "http"
-        return httpx.URL(scheme=scheme, host=cleaned_host.strip("[]"), port=self.port, path="/")
+        # Connect directly to SSRF-validated pinned IP when provided (prevents DNS rebinding)
+        dial_host = (self.connect_ip or cleaned_host).strip("[]")
+        return httpx.URL(scheme=scheme, host=dial_host, port=self.port, path="/")
 
     def _sanitize_error(self, exc: Exception) -> str:
         if isinstance(exc, httpx.HTTPStatusError):
@@ -133,11 +137,16 @@ class ClickHouseConnector(InProcessAsyncJobMixin, DataSourceConnector):
                     raise ValueError(f"Invalid ClickHouse parameter name: {key!r}")
                 params[f"param_{key}"] = "" if val is None else str(val)
 
-        headers = {
+        headers: dict[str, str] = {
             "X-ClickHouse-User": self.username,
             "X-ClickHouse-Key": self._password,
             "Content-Type": "text/plain; charset=utf-8",
         }
+        extensions: dict[str, Any] = {}
+        if self.connect_ip and self.connect_ip.strip("[]") != self.host.strip("[]"):
+            headers["Host"] = f"{self.host.strip()}:{self.port}"
+            if self.ssl:
+                extensions["sni_hostname"] = self.host.strip()
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(timeout_seconds + 2.0, connect=5.0),
             transport=self._transport,
@@ -148,6 +157,7 @@ class ClickHouseConnector(InProcessAsyncJobMixin, DataSourceConnector):
                 params=params,
                 headers=headers,
                 content=sql.encode("utf-8"),
+                extensions=extensions,
             )
             resp.raise_for_status()
             return resp.json()  # type: ignore[no-any-return]

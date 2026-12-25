@@ -170,26 +170,24 @@ def project_trace_detail(
         )
         repairs: list[RepairHistoryItemSchema] = []
         repair_attempt = 0
-        for idx, s in enumerate(steps):
+        for s in steps:
             attrs = s.attributes_json or {}
             is_repair = (
-                s.status == "repair" or s.stage.lower() == "repair" or bool(attrs.get("is_repair"))
+                s.status == "repair"
+                or s.stage.lower() == "repair"
+                or (attrs.get("is_repair") is True)
             )
             if not is_repair:
                 continue
             repair_attempt += 1
-            if "repair_succeeded" in attrs:
-                succeeded = bool(attrs["repair_succeeded"])
-            elif s.status == "ok":
+            raw_succeeded = attrs.get("repair_succeeded")
+            if isinstance(raw_succeeded, bool):
+                succeeded = raw_succeeded
+            elif s.status.lower() == "ok":
                 succeeded = True
-            elif s.status in ("error", "blocked"):
-                succeeded = False
             else:
-                # Infer outcome from subsequent steps (e.g. guardrail/execute passed after repair)
-                subsequent = steps[idx + 1 :]
-                succeeded = any(nxt.status == "ok" for nxt in subsequent) and not any(
-                    nxt.status in ("error", "blocked") for nxt in subsequent
-                )
+                # Fail-closed per attempt: never infer success by scanning unrelated steps
+                succeeded = False
             repairs.append(
                 RepairHistoryItemSchema(
                     attempt=repair_attempt,

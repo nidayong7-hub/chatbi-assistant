@@ -150,10 +150,16 @@ class FileUploadService:
 
         raw_path = self._storage_root / "uploads" / owner_dir / f"{file_id.hex}{ext}"
         duckdb_path = self._storage_root / "sandboxes" / owner_dir / f"{file_id.hex}.duckdb"
-        raw_path.parent.mkdir(parents=True, exist_ok=True)
-        await asyncio.to_thread(raw_path.write_bytes, content)
+
+        async def _compensate_files() -> None:
+            for p in (raw_path, duckdb_path):
+                _, failed = await asyncio.to_thread(_try_unlink_strict, str(p), self._storage_root)
+                if failed:
+                    logger.warning("Compensation unlink failed for sandbox path: %s", p.name)
 
         try:
+            raw_path.parent.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(raw_path.write_bytes, content)
             row_count = await asyncio.to_thread(
                 _ingest_into_duckdb,
                 duckdb_path,
@@ -226,13 +232,11 @@ class FileUploadService:
             await self._session.commit()
         except AppError:
             await self._session.rollback()
-            await asyncio.to_thread(_try_unlink_strict, str(raw_path), self._storage_root)
-            await asyncio.to_thread(_try_unlink_strict, str(duckdb_path), self._storage_root)
+            await _compensate_files()
             raise
         except Exception as exc:
             await self._session.rollback()
-            await asyncio.to_thread(_try_unlink_strict, str(raw_path), self._storage_root)
-            await asyncio.to_thread(_try_unlink_strict, str(duckdb_path), self._storage_root)
+            await _compensate_files()
             logger.warning("DuckDB file ingest failed: %s", redact_text(str(exc)))
             raise BadRequestError(
                 "Failed to ingest uploaded file into DuckDB sandbox",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 import uuid
 from datetime import datetime
@@ -10,12 +11,12 @@ from typing import Literal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import ForbiddenError, NotFoundError, ServiceUnavailableError
+from app.core.errors import BadRequestError, ForbiddenError, NotFoundError, ServiceUnavailableError
 from app.core.logging import get_request_id, redact_text
 from app.db.base import utc_now
 from app.db.models.audit import QueryTrace, QueryTraceStep
 from app.db.models.auth import Role
-from app.db.models.datasources import DataSource
+from app.db.models.datasources import DataSource, UploadedFile
 from app.db.models.governance import CLSPolicy, RLSPolicy
 from app.db.models.semantic import Dataset, Domain, GoldenSQL, Metric
 from app.modules.audit.repository import AuditRepository
@@ -43,12 +44,13 @@ from app.modules.query_guard import (
     normalize_dialect,
 )
 
+logger = logging.getLogger("app.explorer")
 HARD_PREVIEW_LIMIT = 200
 HARD_PREVIEW_OFFSET = 100_000
 
 
 def _ensure_datasource_queryable(ds: DataSource) -> None:
-    """Enforce read-only verification and sandbox TTL expiry before Explorer operations."""
+    """Enforce read-only verification and fail-closed sandbox TTL expiry."""
     if ds.last_test_status != "ok_readonly":
         raise ForbiddenError(
             "Datasource has not passed read-only verification",
@@ -56,19 +58,26 @@ def _ensure_datasource_queryable(ds: DataSource) -> None:
         )
     if ds.engine_type.lower() == "duckdb":
         exp_raw = (ds.connection_meta_json or {}).get("expires_at")
-        if exp_raw:
-            try:
-                now = utc_now()
-                exp_dt = datetime.fromisoformat(str(exp_raw))
-                if exp_dt.tzinfo is None:
-                    exp_dt = exp_dt.replace(tzinfo=now.tzinfo)
-                if exp_dt <= now:
-                    raise ForbiddenError(
-                        "Uploaded sandbox file has expired",
-                        code="FILE_EXPIRED",
-                    )
-            except ValueError:
-                pass
+        if not exp_raw:
+            raise ForbiddenError(
+                "Sandbox expiration metadata is missing (fail-closed)",
+                code="FILE_EXPIRED",
+            )
+        try:
+            now = utc_now()
+            exp_dt = datetime.fromisoformat(str(exp_raw))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=now.tzinfo)
+            if exp_dt <= now:
+                raise ForbiddenError(
+                    "Uploaded sandbox file has expired",
+                    code="FILE_EXPIRED",
+                )
+        except ValueError as exc:
+            raise ForbiddenError(
+                "Sandbox expiration metadata is invalid (fail-closed)",
+                code="FILE_EXPIRED",
+            ) from exc
 
 
 def _quote_ident(name: str, dialect: str) -> str:
@@ -123,6 +132,27 @@ class ExplorerService:
         self._guardrail = guardrail or SqlGlotQueryGuardrail()
         self._audit_repo = AuditRepository(session)
 
+    async def _ensure_uploaded_file_valid(self, ds: DataSource) -> None:
+        """For DuckDB sandboxes, also verify UploadedFile DB row status & expires_at."""
+        if ds.engine_type.lower() != "duckdb":
+            return
+        uf = (
+            await self._session.execute(
+                select(UploadedFile).where(UploadedFile.datasource_id == ds.id)
+            )
+        ).scalar_one_or_none()
+        if uf is None or uf.status != "ready" or uf.expires_at is None:
+            raise ForbiddenError(
+                "Uploaded sandbox file is missing, inactive, or lacks expiry",
+                code="FILE_EXPIRED",
+            )
+        now = utc_now()
+        exp_dt = uf.expires_at
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=now.tzinfo)
+        if exp_dt <= now:
+            raise ForbiddenError("Uploaded sandbox file has expired", code="FILE_EXPIRED")
+
     async def _load_role_ids(self, role_names: list[str]) -> set[uuid.UUID]:
         if not role_names:
             return set()
@@ -148,16 +178,23 @@ class ExplorerService:
             Dataset.source_table == table_name,
         )
         datasets = list((await self._session.execute(stmt)).scalars().all())
-        dataset: Dataset | None = None
-        for d in datasets:
-            if d.source_schema is None or schema_name is None or d.source_schema == schema_name:
-                dataset = d
-                break
-
-        if dataset is None:
+        matched: list[Dataset] = [
+            d
+            for d in datasets
+            if d.source_schema is None or schema_name is None or d.source_schema == schema_name
+        ]
+        active_matches = [d for d in matched if d.is_active]
+        if len(active_matches) > 1:
+            raise ForbiddenError(
+                "Ambiguous multiple active datasets matched this table (fail-closed)",
+                code="AMBIGUOUS_DATASET",
+            )
+        if len(active_matches) == 1:
+            dataset = active_matches[0]
+        elif matched:
+            return matched[0], None, [], [], {}, True
+        else:
             return None, None, [], [], {}, False
-        if not dataset.is_active:
-            return dataset, None, [], [], {}, True
 
         domain = (
             await self._session.execute(select(Domain).where(Domain.id == dataset.domain_id))
@@ -289,6 +326,7 @@ class ExplorerService:
     ) -> ExplorerTreeResponse:
         ds = await self._ds_service.get_datasource_orm(datasource_id, user_ctx, require_active=True)
         _ensure_datasource_queryable(ds)
+        await self._ensure_uploaded_file_valid(ds)
         connector = self._ds_service.build_connector_for(ds)
         tables = await connector.list_tables()
 
@@ -398,6 +436,7 @@ class ExplorerService:
     ) -> ExplorerTableSchemaResponse:
         ds = await self._ds_service.get_datasource_orm(datasource_id, user_ctx, require_active=True)
         _ensure_datasource_queryable(ds)
+        await self._ensure_uploaded_file_valid(ds)
         connector = self._ds_service.build_connector_for(ds)
         tables = await connector.list_tables()
         table = self._match_table(tables, table_ref)
@@ -443,6 +482,7 @@ class ExplorerService:
     ) -> ExplorerPreviewResponse:
         ds = await self._ds_service.get_datasource_orm(datasource_id, user_ctx, require_active=True)
         _ensure_datasource_queryable(ds)
+        await self._ensure_uploaded_file_valid(ds)
         connector = self._ds_service.build_connector_for(ds)
         tables = await connector.list_tables()
         table = self._match_table(tables, table_ref)
@@ -459,7 +499,12 @@ class ExplorerService:
 
         effective_limit = min(req.page_size or req.limit, HARD_PREVIEW_LIMIT)
         page = max(1, req.page)
-        offset = min((page - 1) * effective_limit, HARD_PREVIEW_OFFSET)
+        offset = (page - 1) * effective_limit
+        if offset > HARD_PREVIEW_OFFSET:
+            raise BadRequestError(
+                f"Requested page offset exceeds maximum allowed ({HARD_PREVIEW_OFFSET})",
+                code="OFFSET_OUT_OF_RANGE",
+            )
         dialect = normalize_dialect(connector.dialect)
         qualified_plain = (
             f"{table.schema_name}.{table.table_name}" if table.schema_name else table.table_name
@@ -481,7 +526,7 @@ class ExplorerService:
                 reason_code="CLS_ALL_COLUMNS_DENIED",
             )
 
-        # Deterministic ORDER BY on safe non-masked PK (or first non-masked readable column)
+        # Deterministic ORDER BY: all safe PK cols, or all safe non-masked readable tie-breakers
         safe_order_cols = [
             col.name
             for col in table.columns
@@ -490,7 +535,7 @@ class ExplorerService:
         if not safe_order_cols:
             safe_order_cols = [
                 c for c in visible_cols if cls_map.get(c.lower(), "allow") == "allow"
-            ][:1]
+            ]
         order_clause = (
             " ORDER BY " + ", ".join(_quote_ident(c, dialect) for c in safe_order_cols)
             if safe_order_cols
@@ -547,7 +592,7 @@ class ExplorerService:
                 llm_call_count=0,
                 is_recompute=False,
                 error_code=exc.code,
-                error_message=exc.detail,
+                error_message="Query blocked by AST security policy",
             )
             gr_step = QueryTraceStep(
                 span_kind="GUARDRAIL",
@@ -557,10 +602,10 @@ class ExplorerService:
                 status="blocked",
                 start_offset_ms=0,
                 duration_ms=gr_ms,
-                summary=exc.detail,
+                summary=f"Blocked: {exc.reason_code}",
                 before_sql=raw_sql,
                 error_code=exc.reason_code,
-                error_message=exc.detail,
+                error_message="Query blocked by AST security policy",
             )
             await self._audit_repo.create_trace(trace, [gr_step])
             await self._audit_repo.commit()
@@ -578,7 +623,12 @@ class ExplorerService:
         except Exception as exc:
             db_ms = max(0, int((time.perf_counter() - t_db) * 1000))
             total_ms = max(0, int((time.perf_counter() - t_total) * 1000))
-            safe_err = redact_text(f"Query failed ({type(exc).__name__})")
+            logger.warning(
+                "Explorer preview execution failed ds=%s err=%s",
+                ds.id,
+                redact_text(type(exc).__name__),
+            )
+            safe_err = f"Query failed ({type(exc).__name__})"
             trace = QueryTrace(
                 request_id=get_request_id(),
                 user_id=user_ctx.user_id,

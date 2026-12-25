@@ -27,7 +27,7 @@ from app.modules.datasources.connectors import (
     normalize_engine_type,
 )
 from app.modules.datasources.connectors.mysql import build_mysql_ssl_context
-from app.modules.datasources.network import validate_datasource_host_port
+from app.modules.datasources.network import ValidatedTarget, resolve_and_validate_target
 from app.modules.datasources.repository import DatasourceRepository
 from app.modules.datasources.schemas import (
     CreateDatasourceRequest,
@@ -85,9 +85,15 @@ def decrypt_credentials(
 
 
 def can_access_datasource(ds: DataSource, user_ctx: UserSecurityContext) -> bool:
-    """Enforce ownership isolation for user-scoped DuckDB sandboxes."""
+    """Enforce ownership isolation for user-scoped DuckDB sandboxes (fail-closed)."""
     meta = ds.connection_meta_json or {}
     owner_id = meta.get("owner_id")
+    if ds.engine_type.lower() == "duckdb":
+        if user_ctx.has_role("admin"):
+            return True
+        if not owner_id:
+            return False
+        return str(owner_id) == str(user_ctx.user_id)
     if not owner_id:
         return True
     if user_ctx.has_role("admin"):
@@ -203,9 +209,19 @@ class DatasourceService:
 
     def build_connector_for(self, ds: DataSource) -> DataSourceConnector:
         creds = decrypt_credentials(self._settings, ds)
+        meta = dict(ds.connection_meta_json or {})
+        canonical = ds.engine_type.lower()
+        if canonical != "duckdb":
+            target = resolve_and_validate_target(
+                str(meta.get("host", "")).strip(),
+                int(meta.get("port") or DEFAULT_PORTS.get(canonical, 0)),
+                allow_private=self._settings.allow_private_datasource_hosts,
+            )
+            meta["host"] = target.hostname
+            meta["pinned_ip"] = target.ip
         return build_connector(
             engine_type=ds.engine_type,
-            connection_meta=ds.connection_meta_json or {},
+            connection_meta=meta,
             credentials=creds,
             datasource_id=str(ds.id),
             duckdb_allowed_root=self._settings.duckdb_storage_dir,
@@ -234,15 +250,15 @@ class DatasourceService:
         host: str,
         port: int,
         database: str,
-    ) -> str:
+    ) -> ValidatedTarget | None:
         if canonical == "duckdb":
-            return host
+            return None
         if not host or not database:
             raise BadRequestError(
                 "host and database are required for network datasources",
                 code="INVALID_CONFIG",
             )
-        return validate_datasource_host_port(
+        return resolve_and_validate_target(
             host,
             port,
             allow_private=self._settings.allow_private_datasource_hosts,
@@ -259,12 +275,13 @@ class DatasourceService:
                 code="DUCKDB_INLINE_PROBE_FORBIDDEN",
             )
         port = payload.port or DEFAULT_PORTS[canonical]
-        validated_host = self._validate_network_target(
+        target = self._validate_network_target(
             canonical,
             host=payload.host.strip(),
             port=port,
             database=payload.database.strip(),
         )
+        assert target is not None
         self._validate_tls_options(
             canonical,
             ssl_enabled=payload.ssl,
@@ -272,7 +289,8 @@ class DatasourceService:
             ssl_ca=payload.ssl_ca,
         )
         meta: dict[str, Any] = {
-            "host": validated_host,
+            "host": target.hostname,
+            "pinned_ip": target.ip,
             "port": port,
             "database": payload.database.strip(),
             "schema": payload.schema_name,
@@ -358,12 +376,13 @@ class DatasourceService:
                 code="DATASOURCE_EXISTS",
             )
         port = payload.port or DEFAULT_PORTS[canonical]
-        validated_host = self._validate_network_target(
+        target = self._validate_network_target(
             canonical,
             host=payload.host.strip(),
             port=port,
             database=payload.database.strip(),
         )
+        assert target is not None
         self._validate_tls_options(
             canonical,
             ssl_enabled=payload.ssl,
@@ -381,7 +400,7 @@ class DatasourceService:
 
         ds_id = uuid.uuid4()
         meta: dict[str, Any] = {
-            "host": validated_host,
+            "host": target.hostname,
             "port": port,
             "database": payload.database.strip(),
             "username": payload.username.strip(),
@@ -488,13 +507,15 @@ class DatasourceService:
 
         if conn_changed and canonical != "duckdb":
             port = int(meta.get("port") or DEFAULT_PORTS.get(canonical, 0))
-            validated_host = self._validate_network_target(
+            target = self._validate_network_target(
                 canonical,
                 host=str(meta.get("host", "")).strip(),
                 port=port,
                 database=str(meta.get("database", "")).strip(),
             )
-            meta["host"] = validated_host
+            assert target is not None
+            meta["host"] = target.hostname
+            probe_meta = {**meta, "pinned_ip": target.ip}
             self._validate_tls_options(
                 canonical,
                 ssl_enabled=bool(meta.get("ssl", False)),
@@ -503,7 +524,7 @@ class DatasourceService:
             )
             probe_conn = build_connector(
                 engine_type=canonical,
-                connection_meta=meta,
+                connection_meta=probe_meta,
                 credentials=current_creds,
                 datasource_id=str(ds.id),
                 duckdb_allowed_root=self._settings.duckdb_storage_dir,

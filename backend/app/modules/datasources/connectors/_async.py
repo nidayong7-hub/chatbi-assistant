@@ -23,9 +23,15 @@ def _utc_now() -> datetime:
 
 
 def safe_conn_error(exc: Exception) -> str:
-    """Return a concise, secret-redacted error message safe for logs and admin responses."""
-    msg = str(exc).strip() or type(exc).__name__
-    return redact_text(msg)[:300]
+    """Return a concise, secret-redacted error label without leaking raw driver messages."""
+    err_type = type(exc).__name__
+    msg = redact_text(str(exc).strip())
+    if not msg:
+        return err_type
+    # Avoid leaking DSNs, stack traces, or filesystem paths
+    if any(tok in msg for tok in ("://", "Traceback", "\n", "/")):
+        return f"Database connection error ({err_type})"
+    return f"{err_type}: {msg[:160]}"
 
 
 def to_json_safe(value: Any) -> Any:

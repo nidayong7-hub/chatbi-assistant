@@ -202,7 +202,7 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
                 query_trace_id=admin_trace.id,
                 span_kind="GUARDRAIL",
                 step_order=2,
-                name="Repair Attempt",
+                name="Repair Attempt 1",
                 stage="guardrail",
                 status="repair",
                 duration_ms=5,
@@ -212,8 +212,20 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
             ),
             QueryTraceStep(
                 query_trace_id=admin_trace.id,
-                span_kind="DB",
+                span_kind="GUARDRAIL",
                 step_order=3,
+                name="Repair Attempt 2",
+                stage="repair",
+                status="repair",
+                duration_ms=4,
+                before_sql="SELECT city FROM t",
+                after_sql="SELECT city FROM t LIMIT 100",
+                attributes_json={"repair_succeeded": True},
+            ),
+            QueryTraceStep(
+                query_trace_id=admin_trace.id,
+                span_kind="DB",
+                step_order=4,
                 name="Execute",
                 stage="execute",
                 status="ok",
@@ -270,11 +282,13 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
     assert "13812345678" not in a_detail.text
     assert "sk-1234567890abcdefghijklmnop" not in a_detail.text
     assert body["steps"][0]["model_name"] == "gpt-test"
-    # Repair history MUST sequentially number attempt=1 and infer succeeded=True from DB ok step!
-    assert len(body["repair_history"]) == 1
+    # Repair history: sequential attempts; NO cross-step lookahead (explicit bool required!)
+    assert len(body["repair_history"]) == 2
     assert body["repair_history"][0]["attempt"] == 1
-    assert body["repair_history"][0]["stage"] == "guardrail"
-    assert body["repair_history"][0]["succeeded"] is True
+    assert body["repair_history"][0]["succeeded"] is False
+    assert body["repair_history"][1]["attempt"] == 2
+    assert body["repair_history"][1]["stage"] == "repair"
+    assert body["repair_history"][1]["succeeded"] is True
 
     # Viewer's sandbox DS trace visible to admin with full steps and SQL
     a_prev_detail = await client.get(f"/api/v1/audit/traces/{trace_id}", headers=admin_headers)
@@ -282,12 +296,67 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
     assert a_prev_detail.json()["trace"]["guarded_sql"] is not None
     assert len(a_prev_detail.json()["steps"]) == 2
 
-    # 9. Explorer rejects inactive / unverified datasource
+    # Explorer rejects excessive offset instead of silently clamping
+    over_off = await client.post(
+        f"/api/v1/datasources/{ds_id}/explorer/tables/{schema_name}.{table_name}/preview",
+        json={"page": 2000, "limit": 100},
+        headers=viewer_headers,
+    )
+    assert over_off.status_code == 400
+    assert over_off.json()["code"] == "OFFSET_OUT_OF_RANGE"
+
+    # Explorer fails closed when multiple active Dataset rows match the same table
+    dup_ds = Dataset(
+        domain_id=domain.id,
+        datasource_id=ds_id,
+        code="sales_pii_dup",
+        name="重复数据集",
+        source_schema=schema_name,
+        source_table=table_name,
+    )
+    db_session.add(dup_ds)
+    await db_session.commit()
+    ambig_resp = await client.post(
+        f"/api/v1/datasources/{ds_id}/explorer/tables/{schema_name}.{table_name}/preview",
+        json={"limit": 10},
+        headers=viewer_headers,
+    )
+    assert ambig_resp.status_code == 403
+    assert ambig_resp.json()["code"] == "AMBIGUOUS_DATASET"
+    await db_session.delete(dup_ds)
+    await db_session.commit()
+
+    # Explorer rejects inactive / unverified / missing-expiry datasource
     from app.db.models.datasources import DataSource
 
     ds_row = (
         await db_session.execute(select(DataSource).where(DataSource.id == ds_id))
     ).scalar_one()
+    ds_row.connection_meta_json = {
+        k: v for k, v in (ds_row.connection_meta_json or {}).items() if k != "expires_at"
+    }
+    await db_session.commit()
+    no_exp = await client.get(f"/api/v1/datasources/{ds_id}/explorer/tree", headers=viewer_headers)
+    assert no_exp.status_code == 403
+    assert no_exp.json()["code"] == "FILE_EXPIRED"
+
+    # Non-admin cannot access a DuckDB datasource lacking owner_id
+    meta_no_owner = dict(ds_row.connection_meta_json or {})
+    meta_no_owner.pop("owner_id", None)
+    ds_row.connection_meta_json = meta_no_owner
+    await db_session.commit()
+    no_owner = await client.get(
+        f"/api/v1/datasources/{ds_id}/explorer/tree", headers=viewer_headers
+    )
+    assert no_owner.status_code == 403
+    assert no_owner.json()["code"] == "DATASOURCE_FORBIDDEN"
+
+    # Restore owner & expiry to test unverified / inactive checks
+    ds_row.connection_meta_json = {
+        **meta_no_owner,
+        "owner_id": str(seeded_users["viewer"]["id"]),
+        "expires_at": "2099-01-01T00:00:00+00:00",
+    }
     ds_row.last_test_status = "ok_unverified"
     await db_session.commit()
     unv_resp = await client.get(

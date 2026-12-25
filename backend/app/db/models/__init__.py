@@ -1,0 +1,38 @@
+"""Aggregate ORM model exports so Alembic metadata discovers every table."""
+
+from app.db.base import Base
+from app.db.models.audit import LLMEgressAudit, QueryTrace
+from app.db.models.auth import RefreshToken, Role, User, UserRole
+from app.db.models.chat import ChatMessage, ChatSession
+from app.db.models.datasources import DataSource, UploadedFile
+from app.db.models.eval import EvalCase, EvalDataset, EvalRun, EvalRunItem, UserFeedback
+from app.db.models.governance import CLSPolicy, DomainPermission, RLSPolicy
+from app.db.models.semantic import BusinessRule, Dataset, Dimension, Domain, GoldenSQL, Metric
+
+__all__ = [
+    "Base",
+    "BusinessRule",
+    "CLSPolicy",
+    "ChatMessage",
+    "ChatSession",
+    "DataSource",
+    "Dataset",
+    "Dimension",
+    "Domain",
+    "DomainPermission",
+    "EvalCase",
+    "EvalDataset",
+    "EvalRun",
+    "EvalRunItem",
+    "GoldenSQL",
+    "LLMEgressAudit",
+    "Metric",
+    "QueryTrace",
+    "RLSPolicy",
+    "RefreshToken",
+    "Role",
+    "UploadedFile",
+    "User",
+    "UserFeedback",
+    "UserRole",
+]

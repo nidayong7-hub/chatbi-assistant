@@ -1,0 +1,1366 @@
+// ============================================================================
+// Unified API Client with clean Mock/Adapter switch (NEXT_PUBLIC_USE_MOCK)
+// Default API_BASE_URL is same-origin "/api/v1" for Nginx/Compose deployment.
+// ============================================================================
+import {
+  safeBusinessInterpretation,
+  safeBusinessSseError,
+  sanitizeBusinessStep,
+  sanitizeTraceForBusinessView,
+} from "@/lib/authz";
+import {
+  DEMO_DEV_USER,
+  DEMO_USER,
+  EXCLUDE_META,
+  EXPLORER_TABLES,
+  INITIAL_DATASOURCES,
+  INITIAL_EVAL_FEEDBACKS,
+  INITIAL_TRACES,
+  RANGE_META,
+  TRACK1_BASE,
+} from "@/lib/mock-data";
+import {
+  INITIAL_DIMENSIONS,
+  INITIAL_GOLDEN_SQLS,
+  INITIAL_METRICS,
+  INITIAL_RULES,
+} from "@/lib/mock-semantic-data";
+import type {
+  AgentTrace,
+  BackendAuditTraceDetail,
+  BackendAuditTraceStep,
+  BusinessRule,
+  ChatSessionItem,
+  ChatSSEEvent,
+  CreateDatasourcePayload,
+  DatasourceItem,
+  DatasourceTestResult,
+  DomainKey,
+  EvalFeedbackItem,
+  ExplorerPreviewResponse,
+  ExplorerTable,
+  ExplorerTableSchemaResponse,
+  ExplorerTreeResponse,
+  FileUploadResponse,
+  GoldenSqlItem,
+  LoginRequest,
+  RecomputeRequest,
+  RecomputeResponse,
+  SemanticDimension,
+  SemanticFilter,
+  SemanticMetric,
+  SemanticQuerySpec,
+  SpanKind,
+  TokenResponse,
+  TraceSpan,
+  TraceStatus,
+  TraceStep,
+  TraceStepCategory,
+  TraceStepStatus,
+  Track1DimKey,
+  Track1ExcludeKey,
+  Track1MetricKey,
+  Track1RangeKey,
+  UserProfile,
+} from "@/types/contracts";
+
+export const API_BASE_URL =
+  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") ?? "/api/v1";
+
+export const USE_MOCK =
+  (process.env.NEXT_PUBLIC_USE_MOCK ?? "true").toLowerCase() !== "false";
+
+let accessTokenMemory: string | null = null;
+let sessionEpoch = 0;
+let sessionAbortController = new AbortController();
+
+export function getSessionEpoch(): number {
+  return sessionEpoch;
+}
+
+export function getSessionSignal(): AbortSignal {
+  return sessionAbortController.signal;
+}
+
+/**
+ * Increments global session epoch and aborts any in-flight session-scoped
+ * requests so stale responses from a previous account/auth attempt are dropped.
+ */
+export function advanceSessionEpoch(): number {
+  sessionEpoch += 1;
+  sessionAbortController.abort();
+  sessionAbortController = new AbortController();
+  return sessionEpoch;
+}
+
+export function setAccessToken(
+  token: string | null,
+  expectedEpoch?: number
+): boolean {
+  if (expectedEpoch !== undefined && expectedEpoch !== sessionEpoch) {
+    return false;
+  }
+  accessTokenMemory = token;
+  return true;
+}
+
+export function getAccessToken(): string | null {
+  return accessTokenMemory;
+}
+
+export function isAbortError(err: unknown): boolean {
+  return (
+    err instanceof DOMException && err.name === "AbortError"
+  ) || (err instanceof Error && err.name === "AbortError");
+}
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  rawDetail?: string;
+  constructor(
+    status: number,
+    safeMessage: string,
+    code?: string,
+    rawDetail?: string
+  ) {
+    super(safeMessage);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.rawDetail = rawDetail;
+  }
+}
+
+function safeStatusMessage(status: number): string {
+  if (status === 401) return "会话已过期或未授权，请重新登录。";
+  if (status === 403) return "当前账号无权访问该资源。";
+  if (status === 404 || status === 405 || status === 501) {
+    return "服务端对应接口暂未就绪。";
+  }
+  if (status >= 500) return "服务端暂时异常，请稍后重试。";
+  return `请求失败 (${status})`;
+}
+
+export function isEndpointUnavailable(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 404 || err.status === 501 || err.status === 405);
+}
+
+async function apiFetch<T>(
+  path: string,
+  options: RequestInit = {}
+): Promise<T> {
+  const headers = new Headers(options.headers);
+  const isFormData =
+    typeof FormData !== "undefined" && options.body instanceof FormData;
+  if (!isFormData && !headers.has("Content-Type") && options.body) {
+    headers.set("Content-Type", "application/json");
+  }
+  if (accessTokenMemory) {
+    headers.set("Authorization", `Bearer ${accessTokenMemory}`);
+  }
+  const res = await fetch(`${API_BASE_URL}${path}`, {
+    ...options,
+    headers,
+    credentials: "include",
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => res.statusText);
+    let rawDetail = errText || res.statusText;
+    let code: string | undefined;
+    try {
+      const parsed = JSON.parse(errText) as {
+        detail?: string;
+        message?: string;
+        code?: string;
+      };
+      if (parsed.detail) rawDetail = parsed.detail;
+      else if (parsed.message) rawDetail = parsed.message;
+      if (parsed.code) code = parsed.code;
+    } catch {
+      // Keep raw text strictly in rawDetail for privileged views only
+    }
+    throw new ApiError(res.status, safeStatusMessage(res.status), code, rawDetail);
+  }
+  return (await res.json()) as T;
+}
+
+function delay(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// ============================================================================
+// Track 1 SemanticQuerySpec Builder (strictly aligns with nl2sql/contracts.py)
+// ============================================================================
+export function buildTrack1SemanticSpec(params: {
+  metric: Track1MetricKey;
+  range: Track1RangeKey;
+  exclude: Track1ExcludeKey;
+  dim: Track1DimKey;
+}): SemanticQuerySpec {
+  const metricCode = params.metric === "net_rev" ? "net_sales_rev" : "gmv_gross";
+  const dimCol = params.dim === "city" ? "city_name" : "product_line";
+
+  const filters: SemanticFilter[] = [
+    { field: "order_status", op: "not_in", value: ["test", "canceled", "risk_blocked"] },
+  ];
+  if (params.exclude === "no_clearance") {
+    filters.push({ field: "category_code", op: "neq", value: "CLEARANCE" });
+  } else if (params.exclude === "no_sample") {
+    filters.push({ field: "order_type", op: "neq", value: "INTERNAL_SAMPLE" });
+  }
+
+  const timeRange =
+    params.range === "last_month"
+      ? {
+          column: "order_date",
+          start: "2025-11-01",
+          end: "2025-11-30",
+          granularity: "month" as const,
+        }
+      : params.range === "last_3m"
+      ? {
+          column: "order_date",
+          start: "2025-09-01",
+          end: "2025-11-30",
+          granularity: "month" as const,
+        }
+      : {
+          column: "order_date",
+          start: "2025-10-01",
+          end: "2025-11-30",
+          granularity: "week" as const,
+        };
+
+  return {
+    dataset: "dw_sales.dws_sales_order_day",
+    metrics: [metricCode],
+    dimensions: [dimCol],
+    filters,
+    time_range: timeRange,
+    order_by: [{ field: metricCode, direction: "desc" }],
+    limit: 1000,
+  };
+}
+
+// Compute Track 1 deterministic result (mirrors backend SemanticQuerySpec compiler)
+export function computeTrack1Result(req: RecomputeRequest): RecomputeResponse {
+  const rm = RANGE_META[req.range];
+  const em = EXCLUDE_META[req.exclude];
+  const baseRows = TRACK1_BASE[req.dim];
+  const metricLabel = req.metric === "net_rev" ? "净销售额" : "含税 GMV";
+  const metricCode = req.metric === "net_rev" ? "net_sales_rev" : "gmv_gross";
+  const metricVersion = req.metric === "net_rev" ? "v1.5" : "v1.4";
+  const dimLabel = req.dim === "city" ? "城市" : "产品线";
+
+  const rows = baseRows.map((r) => {
+    const rawVal = r[req.metric] * rm.mult * em.mult;
+    const rawTarget =
+      r.target * rm.mult * em.mult * (req.metric === "gmv" ? 1.15 : 1.0);
+    const val = Number(rawVal.toFixed(1));
+    const target = Number(rawTarget.toFixed(1));
+    return {
+      name: r.name,
+      val,
+      target,
+      achievePct: Number(((val / Math.max(target, 0.1)) * 100).toFixed(1)),
+      yoy: r.yoy,
+      mom: r.mom,
+    };
+  });
+
+  const totalVal = Number(rows.reduce((s, r) => s + r.val, 0).toFixed(1));
+  const totalTarget = Number(rows.reduce((s, r) => s + r.target, 0).toFixed(1));
+  const totalAchievePct = Number(
+    ((totalVal / Math.max(totalTarget, 0.1)) * 100).toFixed(1)
+  );
+  const avgYoy = Number(
+    (rows.reduce((s, r) => s + r.yoy, 0) / rows.length).toFixed(1)
+  );
+
+  const trendWeights = [0.16, 0.19, 0.22, 0.25, 0.18];
+  const trendValues = trendWeights.map((w) => Number((totalVal * w).toFixed(1)));
+
+  const top = [...rows].sort((a, b) => b.val - a.val)[0];
+  const weakest = [...rows].sort((a, b) => a.achievePct - b.achievePct)[0];
+  const dimCol = req.dim === "city" ? "city_name" : "product_line";
+  const aggExpr =
+    req.metric === "net_rev"
+      ? "SUM(paid_amt - refund_amt - tax_amt)"
+      : "SUM(paid_amt)";
+
+  const sql = `SELECT ${dimCol},
+  ROUND(${aggExpr} / 10000.0, 1) AS ${req.metric}_wan,
+  ROUND(SUM(target_amt) / 10000.0, 1) AS target_wan
+FROM dw_sales.dws_sales_order_day
+WHERE ${rm.sqlRange}${em.sqlClause}
+  AND order_status NOT IN ('test', 'canceled', 'risk_blocked') /* [BR-001] */
+  AND region_code = 'EAST_CN' /* [AST RLS Injected] */
+GROUP BY ${dimCol}
+ORDER BY ${req.metric}_wan DESC
+LIMIT 1000;`;
+
+  const summaryText = `**${rm.label}** 华东大区${metricLabel}（${em.label}）合计 **${totalVal.toLocaleString("zh-CN", { minimumFractionDigits: 1 })} 万元**，目标达成率 **${totalAchievePct}%**，同比 **+${avgYoy}%**。其中 **${top.name}** 贡献最高（${top.val.toLocaleString("zh-CN", { minimumFractionDigits: 1 })} 万元，达成 ${top.achievePct}%）；**${weakest.name}** 达成率相对偏低（${weakest.achievePct}%），建议重点跟进。`;
+
+  return {
+    metric: req.metric,
+    metricLabel,
+    metricCode,
+    metricVersion,
+    rangeLabel: rm.label,
+    excludeLabel: em.label,
+    dimLabel,
+    rows,
+    totalVal,
+    totalTarget,
+    totalAchievePct,
+    avgYoy,
+    trendLabels: rm.trendLabels,
+    trendValues,
+    summaryText,
+    sql,
+    durationMs: 36 + Math.floor(Math.random() * 24),
+    traceId: "tr_20251225_recomp",
+  };
+}
+
+// ============================================================================
+// Backend Audit Trace Detail -> Frontend AgentTrace / Langfuse Span Normalizer
+// ============================================================================
+function normalizeSpanKind(raw?: string | null): SpanKind {
+  const upper = (raw ?? "").toUpperCase();
+  if (upper === "LLM" || upper.includes("GEN") || upper.includes("MODEL")) {
+    return "LLM";
+  }
+  if (upper === "RETRIEVER" || upper.includes("RETRIEV") || upper.includes("SEARCH")) {
+    return "RETRIEVER";
+  }
+  if (
+    upper === "GUARDRAIL" ||
+    upper.includes("AST") ||
+    upper.includes("GUARD") ||
+    upper.includes("RLS")
+  ) {
+    return "GUARDRAIL";
+  }
+  if (upper === "DB" || upper.includes("SQL_EXEC") || upper.includes("QUERY_EXEC")) {
+    return "DB";
+  }
+  return "CHAIN";
+}
+
+function normalizeStepStatus(raw?: string | null): TraceStepStatus {
+  const lower = (raw ?? "").toLowerCase();
+  if (lower.includes("block") || lower === "denied" || lower === "forbidden") {
+    return "blocked";
+  }
+  if (lower.includes("repair")) return "repair";
+  if (lower.includes("err") || lower === "failed" || lower === "timeout") {
+    return "error";
+  }
+  return "ok";
+}
+
+function spanKindColor(kind: SpanKind, status: TraceStepStatus): string {
+  if (status === "blocked") return "#E11D48";
+  if (status === "error") return "#D97706";
+  if (status === "repair") return "#EA580C";
+  switch (kind) {
+    case "LLM":
+      return "#7C3AED";
+    case "RETRIEVER":
+      return "#0284C7";
+    case "GUARDRAIL":
+      return "#4338CA";
+    case "DB":
+      return "#059669";
+    default:
+      return "#64748B";
+  }
+}
+
+function spanKindCategory(kind: SpanKind, status: TraceStepStatus): TraceStepCategory {
+  if (status === "blocked") return "blocked";
+  if (status === "repair" || status === "error") return "repair";
+  switch (kind) {
+    case "LLM":
+      return "llm";
+    case "RETRIEVER":
+      return "retrieval";
+    case "GUARDRAIL":
+      return "ast";
+    case "DB":
+      return "db";
+    default:
+      return "prep";
+  }
+}
+
+function formatTraceStatus(
+  rawStatus: string,
+  hasRepairs: boolean,
+  isRecompute: boolean
+): { status: TraceStatus; label: string } {
+  const lower = rawStatus.toLowerCase();
+  if (isRecompute) return { status: "recompute", label: "免 LLM 重算（0 次 LLM）" };
+  if (lower.includes("block") || lower === "denied") {
+    return { status: "blocked", label: "安全拦截（已阻断）" };
+  }
+  if (lower.includes("fail") || lower.includes("err")) {
+    return { status: "blocked", label: "执行失败" };
+  }
+  if (hasRepairs || lower.includes("repair")) {
+    return { status: "repaired", label: "成功（含自修复）" };
+  }
+  return { status: "success", label: "执行成功" };
+}
+
+export function normalizeAuditTraceDetail(
+  raw: BackendAuditTraceDetail | AgentTrace,
+  opts?: { includeDevFields?: boolean }
+): AgentTrace {
+  const includeDevFields = opts?.includeDevFields === true;
+
+  if (!("trace" in raw)) {
+    // Already normalized AgentTrace shape
+    const existingSpans = raw.spans ?? [];
+    const llmCount =
+      raw.llmCount ??
+      existingSpans.filter((s) => (s.type ?? s.span_kind) === "LLM").length;
+    const normalized: AgentTrace = { ...raw, llmCount };
+    return includeDevFields
+      ? normalized
+      : sanitizeTraceForBusinessView(normalized);
+  }
+
+  const tr = raw.trace;
+  const rawSteps: BackendAuditTraceStep[] = raw.steps ?? [];
+  const repairs = raw.repair_history ?? [];
+  const egress = raw.egress_audits_summary ?? [];
+  const isRecompute =
+    Boolean(tr.is_recompute) ||
+    tr.track.toLowerCase().includes("recompute");
+
+  // Compute span hierarchy depths from parent_step_id
+  const stepIdMap = new Map<string, BackendAuditTraceStep>();
+  rawSteps.forEach((s, idx) => {
+    const id = s.id ?? s.step_id ?? `step_${idx + 1}`;
+    stepIdMap.set(id, s);
+  });
+
+  const depthOf = (id: string, seen = new Set<string>()): number => {
+    if (seen.has(id)) return 0;
+    seen.add(id);
+    const s = stepIdMap.get(id);
+    const parentId = s?.parent_step_id;
+    if (!parentId || !stepIdMap.has(parentId)) return 0;
+    return 1 + depthOf(parentId, seen);
+  };
+
+  let runningOffset = 0;
+  let llmSeq = 0;
+  const spans: TraceSpan[] = rawSteps.map((s, idx) => {
+    const id = s.id ?? s.step_id ?? `step_${idx + 1}`;
+    const kind = normalizeSpanKind(s.span_kind ?? s.step_type ?? s.stage);
+    const status = normalizeStepStatus(s.status);
+    const dur = Math.max(0, s.duration_ms ?? 0);
+    const start = s.start_offset_ms ?? runningOffset;
+    if (s.start_offset_ms === undefined && !s.parent_step_id) {
+      runningOffset += dur;
+    }
+    const tokensIn = s.prompt_tokens ?? s.tokens_in ?? 0;
+    const tokensOut = s.completion_tokens ?? s.tokens_out ?? 0;
+    const isLlm = kind === "LLM";
+    if (isLlm) llmSeq += 1;
+
+    const dlpMasks = includeDevFields ? s.dlp_masks ?? [] : undefined;
+    const outputStr =
+      !includeDevFields
+        ? undefined
+        : typeof s.output_payload === "string"
+        ? s.output_payload
+        : s.output_payload !== undefined
+        ? JSON.stringify(s.output_payload, null, 2)
+        : undefined;
+
+    const sqlDiff =
+      includeDevFields && (s.before_sql || s.after_sql)
+        ? {
+            before: s.before_sql ?? tr.generated_sql ?? "",
+            after: s.after_sql ?? tr.guarded_sql ?? "",
+          }
+        : undefined;
+
+    const dbMeta =
+      includeDevFields && kind === "DB"
+        ? {
+            engine: tr.dialect ?? "Read-Only DB",
+            conn: "backend_ro_pool",
+            rows:
+              tr.row_count !== null && tr.row_count !== undefined
+                ? `${tr.row_count.toLocaleString("zh-CN")} 行`
+                : "—",
+            truncated: "见执行属性",
+            clsMasked: "见安全策略",
+            errorStack: s.error_message ?? undefined,
+            sql: s.after_sql ?? tr.guarded_sql ?? undefined,
+          }
+        : undefined;
+
+    const safeSummary = includeDevFields
+      ? s.summary ?? s.error_message ?? `${kind} 阶段执行完成`
+      : `${kind === "LLM" ? "语义规划" : "本地执行"}阶段已完成。`;
+
+    return {
+      id,
+      parentId: s.parent_step_id ?? null,
+      parent_step_id: s.parent_step_id ?? null,
+      depth: depthOf(id),
+      type: kind,
+      span_kind: kind,
+      name: s.name ?? s.stage ?? `step_${idx + 1}`,
+      start,
+      dur,
+      status,
+      badgeText: isLlm ? undefined : s.error_code ?? undefined,
+      summary: safeSummary,
+      llmSeq: isLlm ? llmSeq : undefined,
+      model: includeDevFields ? s.model_name ?? undefined : undefined,
+      temperature: includeDevFields ? s.temperature ?? undefined : undefined,
+      maxTokens: includeDevFields ? s.max_tokens ?? undefined : undefined,
+      ttft: includeDevFields ? s.ttft_ms ?? undefined : undefined,
+      tokensIn: includeDevFields && isLlm ? tokensIn : 0,
+      tokensOut: includeDevFields && isLlm ? tokensOut : 0,
+      cost:
+        includeDevFields && s.cost_usd !== null && s.cost_usd !== undefined
+          ? typeof s.cost_usd === "number"
+            ? `$${s.cost_usd.toFixed(4)}`
+            : String(s.cost_usd)
+          : undefined,
+      dlpMasks,
+      messages: includeDevFields ? s.messages : undefined,
+      outputFormat: includeDevFields ? s.output_format : undefined,
+      output: outputStr,
+      sqlDiff,
+      dbMeta,
+      rawAttrs: includeDevFields ? s.attributes ?? {} : undefined,
+    };
+  });
+
+  // Fallback synthetic root/guardrail spans ONLY for privileged dev view
+  if (
+    includeDevFields &&
+    spans.length === 0 &&
+    (tr.generated_sql || tr.guarded_sql)
+  ) {
+    spans.push({
+      id: `${tr.id}_gr`,
+      parentId: null,
+      depth: 0,
+      type: "GUARDRAIL",
+      span_kind: "GUARDRAIL",
+      name: "sqlglot AST 安全校验与改写",
+      start: 0,
+      dur: Math.max(1, tr.duration_ms ?? 1),
+      status: normalizeStepStatus(tr.guard_status),
+      summary: (tr.guard_notes_json ?? []).join(" · ") || "AST 安全校验",
+      sqlDiff: {
+        before: tr.generated_sql ?? "",
+        after: tr.guarded_sql ?? "",
+      },
+      rawAttrs: { guard_status: tr.guard_status, dialect: tr.dialect },
+    });
+  }
+
+  const steps: TraceStep[] = spans.map((sp, idx) => ({
+    id: sp.id,
+    parent_step_id: includeDevFields ? sp.parent_step_id : undefined,
+    span_kind: sp.type,
+    num: idx + 1,
+    name: sp.name,
+    category: spanKindCategory(sp.type, sp.status),
+    start: sp.start,
+    dur: sp.dur,
+    status: sp.status,
+    color: spanKindColor(sp.type, sp.status),
+    isLlm: sp.type === "LLM",
+    bizSummary: sp.summary,
+    kv: [
+      ["类型", sp.type === "LLM" ? "模型规划" : "本地确定性执行"],
+      ["耗时", `${sp.dur} ms`],
+    ],
+    devPayload: includeDevFields ? sp.output : undefined,
+    sqlDiff: includeDevFields ? sp.sqlDiff : undefined,
+  }));
+
+  const tokensIn =
+    egress.reduce((sum, e) => sum + (e.prompt_tokens ?? 0), 0) ||
+    spans.reduce((sum, s) => sum + (s.tokensIn ?? 0), 0);
+  const tokensOut =
+    egress.reduce((sum, e) => sum + (e.completion_tokens ?? 0), 0) ||
+    spans.reduce((sum, s) => sum + (s.tokensOut ?? 0), 0);
+  const llmCount =
+    tr.llm_call_count ??
+    (spans.length > 0
+      ? spans.filter((s) => s.type === "LLM").length
+      : egress.length);
+  const totalRedactions = egress.reduce(
+    (sum, e) => sum + (e.redaction_count ?? 0),
+    0
+  );
+  const blockedEgress = egress.filter((e) => !e.allowed).length;
+  const totalMs =
+    tr.duration_ms ??
+    spans.reduce((max, s) => Math.max(max, s.start + s.dur), 0);
+
+  const st = formatTraceStatus(tr.execution_status, repairs.length > 0, isRecompute);
+  const timeStr = tr.created_at
+    ? new Date(tr.created_at).toLocaleTimeString("zh-CN", { hour12: false })
+    : "—";
+
+  const fullTrace: AgentTrace = {
+    id: tr.id,
+    time: timeStr,
+    user: tr.user_name ?? tr.user_id ?? "未知用户",
+    query: tr.question,
+    track: tr.track,
+    status: st.status,
+    statusLabel: st.label,
+    isRecompute,
+    totalMs,
+    llmCount,
+    tokensIn,
+    tokensOut,
+    dlpCount:
+      llmCount === 0
+        ? "无外网调用（0 字节出网）"
+        : blockedEgress > 0
+        ? `${blockedEgress} 次出网阻断 / ${totalRedactions} 处脱敏`
+        : `0 行明细 / ${totalRedactions} 处脱敏`,
+    rlsSummary: (tr.guard_notes_json ?? [])[0] ?? tr.guard_status ?? "—",
+    rowsReturned:
+      tr.row_count !== null && tr.row_count !== undefined
+        ? `${tr.row_count.toLocaleString("zh-CN")} 行`
+        : "—",
+    defaultFocusSpan:
+      spans.find((s) => s.type === "LLM")?.id ??
+      spans.find((s) => s.status !== "ok")?.id ??
+      spans[0]?.id,
+    spans,
+    steps,
+    repairHistory: repairs,
+    egressAuditsSummary: egress,
+  };
+
+  return includeDevFields
+    ? fullTrace
+    : sanitizeTraceForBusinessView(fullTrace);
+}
+
+// ============================================================================
+// Exported API Functions (auto-switches between live FastAPI and Mock Adapter)
+// ============================================================================
+
+export const api = {
+  // --- Auth (/api/v1/auth/*) ---
+  // Note: login() and refreshSession() do NOT mutate accessTokenMemory directly.
+  // Callers (AppProvider) atomically commit token + user identity under the same sessionEpoch.
+  async login(
+    payload: LoginRequest
+  ): Promise<{ response: TokenResponse; epoch: number }> {
+    const epoch = advanceSessionEpoch();
+    const signal = getSessionSignal();
+    if (!USE_MOCK) {
+      const data = await apiFetch<TokenResponse>("/auth/login", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        signal,
+      });
+      if (epoch !== sessionEpoch) {
+        throw new DOMException("Session superseded", "AbortError");
+      }
+      return { response: data, epoch };
+    }
+    await delay(280);
+    if (epoch !== sessionEpoch) {
+      throw new DOMException("Session superseded", "AbortError");
+    }
+    const lower = (payload.username ?? "").toLowerCase();
+    const isDevDemo =
+      lower === "lin_dev" ||
+      lower === "lin@company.internal" ||
+      lower === "admin";
+    const baseUser = isDevDemo ? DEMO_DEV_USER : DEMO_USER;
+    return {
+      epoch,
+      response: {
+        access_token: "mock-jwt-access-token",
+        token_type: "bearer",
+        expires_in: 900,
+        user: { ...baseUser, email: payload.username || baseUser.email },
+      },
+    };
+  },
+
+  async refreshSession(
+    expectedEpoch?: number
+  ): Promise<{ response: TokenResponse; epoch: number }> {
+    const epoch = expectedEpoch ?? sessionEpoch;
+    const signal = getSessionSignal();
+    if (!USE_MOCK) {
+      const data = await apiFetch<TokenResponse>("/auth/refresh", {
+        method: "POST",
+        signal,
+      });
+      if (epoch !== sessionEpoch) {
+        throw new DOMException("Session superseded", "AbortError");
+      }
+      return { response: data, epoch };
+    }
+    return {
+      epoch,
+      response: {
+        access_token: "mock-jwt-access-token",
+        token_type: "bearer",
+        expires_in: 900,
+        user: DEMO_USER,
+      },
+    };
+  },
+
+  async logoutRequest(expectedEpoch: number): Promise<{ ok: boolean }> {
+    // Pass expectedEpoch to setAccessToken so an older logout finishing after
+    // a newer login can NEVER wipe the new session's access token.
+    setAccessToken(null, expectedEpoch);
+    try {
+      if (!USE_MOCK) {
+        return await apiFetch<{ ok: boolean }>("/auth/logout", {
+          method: "POST",
+        });
+      }
+      return { ok: true };
+    } finally {
+      setAccessToken(null, expectedEpoch);
+    }
+  },
+
+  async logout(): Promise<{ ok: boolean; epoch: number }> {
+    const epoch = advanceSessionEpoch();
+    const res = await this.logoutRequest(epoch);
+    return { ...res, epoch };
+  },
+
+  async getMe(
+    signal?: AbortSignal,
+    bearerTokenOverride?: string
+  ): Promise<UserProfile> {
+    if (!USE_MOCK) {
+      return apiFetch<UserProfile>("/auth/me", {
+        signal,
+        headers: bearerTokenOverride
+          ? { Authorization: `Bearer ${bearerTokenOverride}` }
+          : undefined,
+      });
+    }
+    return DEMO_USER;
+  },
+
+  // --- Chat Sessions (/api/v1/chat/sessions) ---
+  async createChatSession(
+    params: {
+      title?: string;
+      domain?: DomainKey;
+      dataset_id?: string;
+    },
+    signal?: AbortSignal
+  ): Promise<ChatSessionItem> {
+    if (!USE_MOCK) {
+      return apiFetch<ChatSessionItem>("/chat/sessions", {
+        method: "POST",
+        body: JSON.stringify(params),
+        signal,
+      });
+    }
+    return {
+      id: `sess-demo-${Date.now()}`,
+      title: params.title ?? "新建演示会话",
+      created_at: new Date().toISOString(),
+    };
+  },
+
+  // --- Chat Track 1 Recompute (/api/v1/chat/recompute) ---
+  async recomputeTrack1(req: RecomputeRequest): Promise<RecomputeResponse> {
+    if (!USE_MOCK) {
+      // Send strictly contract-compliant SemanticQuerySpec (extra="forbid")
+      return apiFetch<RecomputeResponse>("/chat/recompute", {
+        method: "POST",
+        body: JSON.stringify(req.spec),
+      });
+    }
+    const start = performance.now();
+    await delay(38);
+    const result = computeTrack1Result(req);
+    result.durationMs = Math.max(24, Math.round(performance.now() - start));
+    return result;
+  },
+
+  // --- Chat SSE Ask (/api/v1/chat/sessions/{id}/ask) ---
+  async *streamAsk(params: {
+    sessionId: string;
+    domain: DomainKey;
+    question: string;
+    anchoredTable?: string | null;
+    simulateError?: boolean;
+    includeDevFields?: boolean;
+    signal?: AbortSignal;
+  }): AsyncGenerator<ChatSSEEvent, void, unknown> {
+    const includeDevFields = params.includeDevFields === true;
+
+    const projectEvent = (evt: ChatSSEEvent): ChatSSEEvent => {
+      if (includeDevFields) return evt;
+      if (evt.event === "interpretation") {
+        return {
+          event: "interpretation",
+          track: evt.track,
+          explanation: safeBusinessInterpretation(evt.track),
+          // Strictly drop sql_preview and spec for non-privileged roles
+        };
+      }
+      if (evt.event === "step_trace") {
+        return {
+          event: "step_trace",
+          step: sanitizeBusinessStep(evt.step),
+        };
+      }
+      if (evt.event === "error") {
+        return {
+          event: "error",
+          code: evt.code,
+          detail: safeBusinessSseError(evt.code),
+          request_id: evt.request_id,
+        };
+      }
+      return evt;
+    };
+
+    if (!USE_MOCK) {
+      const res = await fetch(
+        `${API_BASE_URL}/chat/sessions/${encodeURIComponent(params.sessionId)}/ask`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(accessTokenMemory
+              ? { Authorization: `Bearer ${accessTokenMemory}` }
+              : {}),
+          },
+          credentials: "include",
+          body: JSON.stringify({
+            domain: params.domain,
+            question: params.question,
+            anchored_table: params.anchoredTable ?? undefined,
+          }),
+          signal: params.signal,
+        }
+      );
+      if (!res.ok || !res.body) {
+        const errText = await res.text().catch(() => res.statusText);
+        throw new ApiError(
+          res.status,
+          safeStatusMessage(res.status),
+          undefined,
+          `SSE (${res.status}): ${errText}`
+        );
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      const VALID_DONE_STATUSES = new Set([
+        "completed",
+        "clarification_required",
+        "async_submitted",
+        "failed",
+      ]);
+      let buffer = "";
+      let pendingCR = false;
+      let sawValidDone = false;
+
+      const parseFrame = (chunk: string): ChatSSEEvent | null => {
+        if (!chunk.trim()) return null;
+        let currentEvent = "message";
+        const dataLines: string[] = [];
+        for (const rawLine of chunk.split("\n")) {
+          if (rawLine.startsWith(":")) continue; // SSE comment / keepalive
+          if (rawLine.startsWith("event:")) {
+            currentEvent = rawLine.slice(6).trim();
+          } else if (rawLine.startsWith("data:")) {
+            dataLines.push(rawLine.slice(5).trimStart());
+          }
+        }
+        if (dataLines.length === 0) return null;
+        const rawData = dataLines.join("\n");
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(rawData) as Record<string, unknown>;
+        } catch {
+          return {
+            event: "error",
+            code: "SSE_PARSE_ERROR",
+            detail: "流式事件 JSON 解析失败，已中止展示不完整结果。",
+            request_id: "client_sse_parse",
+          };
+        }
+        if (currentEvent === "done") {
+          const st = String(parsed.status ?? "");
+          if (!VALID_DONE_STATUSES.has(st)) {
+            return {
+              event: "error",
+              code: "SSE_INVALID_DONE",
+              detail: "收到非法的流式结束状态，已中止处理。",
+              request_id: "client_sse_done",
+            };
+          }
+          sawValidDone = true;
+        }
+        return projectEvent({ event: currentEvent, ...parsed } as ChatSSEEvent);
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          let tail = decoder.decode();
+          if (pendingCR) {
+            tail = "\r" + tail;
+            pendingCR = false;
+          }
+          buffer += tail.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+          for (const chunk of buffer.split("\n\n")) {
+            const evt = parseFrame(chunk);
+            if (evt) yield evt;
+          }
+          break;
+        }
+        let text = decoder.decode(value, { stream: true });
+        if (pendingCR) {
+          text = "\r" + text;
+          pendingCR = false;
+        }
+        // Hold a trailing '\r' in case the next chunk starts with '\n'
+        if (text.endsWith("\r")) {
+          pendingCR = true;
+          text = text.slice(0, -1);
+        }
+        buffer += text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        const parts = buffer.split("\n\n");
+        buffer = parts.pop() ?? "";
+        for (const chunk of parts) {
+          const evt = parseFrame(chunk);
+          if (evt) yield evt;
+        }
+      }
+
+      if (!sawValidDone && !params.signal?.aborted) {
+        yield {
+          event: "error",
+          code: "SSE_INCOMPLETE_STREAM",
+          detail: "服务端流式连接在收到 done 事件前中断，请重试查询。",
+          request_id: "client_sse_eof",
+        };
+      }
+      return;
+    }
+
+    // Mock 6-step SSE stream with realistic timings + step_trace
+    const stages = [
+      { stage: "rewrite", message: "意图识别与多轮指代改写", kind: "LLM" as SpanKind, dur: 110 },
+      { stage: "retrieve", message: "权限裁剪与语义检索", kind: "RETRIEVER" as SpanKind, dur: 150 },
+      { stage: "plan", message: "智能体规划 / 生成查询", kind: "LLM" as SpanKind, dur: 480 },
+      { stage: "guardrail", message: "sqlglot AST 安全校验与 RLS 改写", kind: "GUARDRAIL" as SpanKind, dur: 55 },
+      { stage: "execute", message: "只读数据源执行查询", kind: "DB" as SpanKind, dur: 180 },
+      { stage: "summary", message: "生成本地规则模板摘要", kind: "CHAIN" as SpanKind, dur: 85 },
+    ];
+
+    let offset = 0;
+    for (let i = 0; i < stages.length; i++) {
+      if (params.signal?.aborted) return;
+      const st = stages[i];
+      yield { event: "stage", stage: st.stage, message: st.message };
+      await delay(220);
+      if (params.signal?.aborted) return;
+      yield projectEvent({
+        event: "step_trace",
+        step: {
+          id: `live_sp_${i + 1}`,
+          span_kind: st.kind,
+          num: i + 1,
+          name: st.message,
+          category: spanKindCategory(st.kind, "ok"),
+          start: offset,
+          dur: st.dur,
+          status: params.simulateError && i === 3 ? "error" : "ok",
+          color: spanKindColor(
+            st.kind,
+            params.simulateError && i === 3 ? "error" : "ok"
+          ),
+          isLlm: st.kind === "LLM",
+          bizSummary: st.message,
+          kv: [["执行状态", "已完成"], ["耗时", `${st.dur}ms`]],
+        },
+      });
+      offset += st.dur;
+
+      if (params.simulateError && i === 3) {
+        yield {
+          event: "error",
+          code: "AST_VALIDATION_TIMEOUT",
+          detail: "模拟演示：sqlglot AST 校验节点瞬时超时，已保留已完成步骤，请点击重试。",
+          request_id: "req_demo_err_01",
+        };
+        yield { event: "done", status: "failed", query_trace_id: "tr_20251225_51b09" };
+        return;
+      }
+    }
+
+    const isExcel = Boolean(
+      params.domain === "excel" ||
+        params.anchoredTable?.includes("upload_q4_sales")
+    );
+    const isFinance = params.domain === "finance";
+    const isBlocked = /drop\s+table|delete\s+from|薪资/i.test(params.question);
+
+    if (isBlocked) {
+      yield {
+        event: "error",
+        code: "SQL_GUARD_BLOCKED",
+        detail: "AST 网关已阻断：检测到非法 DDL/DML 或跨敏感域无权表访问，已写入安全审计日志（0 行数据暴露）。",
+        request_id: "req_guard_block_51b09",
+      };
+      yield { event: "done", status: "failed", query_trace_id: "tr_20251225_51b09" };
+      return;
+    }
+
+    yield projectEvent({
+      event: "interpretation",
+      track: isExcel ? "file_sandbox" : "track1_spec",
+      explanation: isFinance
+        ? "高敏财务域：强制绑定法人主体 RLS 与 no_egress 防出网策略。"
+        : isExcel
+        ? "本地 DuckDB 沙箱探索性口径（LIMIT 1000），原始明细 0 出网。"
+        : "Track 1 已认证语义口径编译，已强制注入华东大区 RLS。",
+      sql_preview: includeDevFields
+        ? isExcel
+          ? 'SELECT city, COUNT(*) AS store_cnt, ROUND(SUM(gmv_amount), 2) AS total_gmv\nFROM sandbox_u1024."upload_q4_sales"\nGROUP BY city\nORDER BY total_gmv DESC\nLIMIT 1000;'
+          : isFinance
+          ? "SELECT entity_id, ROUND(SUM(gl_credit_amt - gl_debit_amt)/10000.0, 2) AS fin_rev_wan\nFROM dw_fin.dws_gl_rev\nWHERE posting_date BETWEEN '2025-11-01' AND '2025-11-30'\n  AND entity_id IN ('CN01', 'CN02') /* [AST RLS · no_egress] */\nGROUP BY entity_id;"
+          : "SELECT city_name, ROUND(SUM(paid_amt - refund_amt - tax_amt)/10000.0, 1) AS net_rev_wan\nFROM dw_sales.dws_sales_order_day\nWHERE order_date BETWEEN '2025-11-01' AND '2025-11-30'\n  AND region_code = 'EAST_CN' /* [AST RLS Injected] */\nGROUP BY city_name\nORDER BY net_rev_wan DESC\nLIMIT 1000;"
+        : undefined,
+    });
+
+    yield {
+      event: "result",
+      columns: isFinance
+        ? ["法人主体", "确认收入(万元)", "预算达成率(%)"]
+        : isExcel
+        ? ["城市", "异常门店数", "涉及促销额(元)"]
+        : ["城市", "净销售额(万元)", "同比(%)"],
+      column_types: ["string", "number", "number"],
+      rows: isFinance
+        ? [
+            ["CN01 上海主体", 618.0, 103.0],
+            ["CN02 浙江主体", 482.5, 104.9],
+          ]
+        : isExcel
+        ? [
+            ["上海", 4, 645100],
+            ["南京", 3, 512400],
+            ["苏州", 2, 428600],
+            ["杭州", 3, 389200],
+          ]
+        : [
+            ["上海", 462.5, 18.4],
+            ["杭州", 360.2, 21.1],
+            ["南京", 238.6, 12.6],
+            ["苏州", 194.8, 15.2],
+          ],
+      row_count: isFinance ? 2 : 4,
+      truncated: isExcel,
+      duration_ms: isFinance ? 1190 : isExcel ? 1580 : 1420,
+      chart_hint: "bar",
+    };
+
+    yield {
+      event: "summary",
+      content: isFinance
+        ? "本地规则摘要（已禁用外部 AI）：2025-11 授权法人主体合计确认收入 1,100.5 万元，均达成月度预算目标，明细 0 出网。"
+        : isExcel
+        ? includeDevFields
+          ? `本地规则摘要：基于沙箱表 ${params.anchoredTable || "upload_q4_sales"} 共匹配 4 个城市门店汇总，上海涉及促销额最高（645,100 元）；结果已按 LIMIT 1000 保护。`
+          : "本地规则摘要：基于您上传的沙箱数据共匹配 4 个城市门店汇总，上海涉及促销额最高（645,100 元）；结果已受控保护。"
+        : includeDevFields
+        ? "本地规则摘要：华东核心 4 城净销售额合计 1,256.1 万元，杭州同比增速领先（+21.1%）。已自动注入 region_code = 'EAST_CN'。"
+        : "本地规则摘要：华东核心 4 城净销售额合计 1,256.1 万元，杭州同比增速领先（+21.1%），已按权限范围过滤。",
+      dlp_level: isFinance ? "L3" : "L1",
+    };
+
+    yield {
+      event: "done",
+      query_trace_id: isFinance
+        ? "tr_20251225_39d44"
+        : isExcel
+        ? "tr_20251225_74c2e"
+        : "tr_20251225_98a1f",
+      status: "completed",
+    };
+  },
+
+  // --- Data Explorer (strict real datasourceId, no hardcoded "all"/"default") ---
+  async getExplorerTree(datasourceId: string): Promise<ExplorerTable[]> {
+    if (!USE_MOCK) {
+      const res = await apiFetch<ExplorerTreeResponse | ExplorerTable[]>(
+        `/datasources/${encodeURIComponent(datasourceId)}/explorer/tree`
+      );
+      return Array.isArray(res) ? res : res.tables ?? [];
+    }
+    const all = Object.values(EXPLORER_TABLES);
+    return datasourceId === "all"
+      ? all
+      : all.filter((t) => t.dsId === datasourceId);
+  },
+
+  async getExplorerTableSchema(
+    datasourceId: string,
+    tableRef: string
+  ): Promise<ExplorerTableSchemaResponse> {
+    if (!USE_MOCK) {
+      return apiFetch<ExplorerTableSchemaResponse>(
+        `/datasources/${encodeURIComponent(datasourceId)}/explorer/tables/${encodeURIComponent(tableRef)}/schema`
+      );
+    }
+    const table =
+      Object.values(EXPLORER_TABLES).find(
+        (t) => `${t.schema}.${t.id}` === tableRef || t.id === tableRef
+      ) ?? EXPLORER_TABLES.dws_sales_order_day;
+    return {
+      datasource_id: table.dsId,
+      table: `${table.schema}.${table.id}`,
+      columns: table.columns,
+      rows_est: table.rowsEst,
+      guardrail: table.guardrail,
+    };
+  },
+
+  async previewExplorerTable(
+    datasourceId: string,
+    tableRef: string,
+    limit = 50
+  ): Promise<ExplorerPreviewResponse> {
+    if (!USE_MOCK) {
+      const data = await apiFetch<ExplorerPreviewResponse>(
+        `/datasources/${encodeURIComponent(datasourceId)}/explorer/tables/${encodeURIComponent(tableRef)}/preview`,
+        {
+          method: "POST",
+          body: JSON.stringify({ page: 1, page_size: limit, limit }),
+        }
+      );
+      return {
+        ...data,
+        datasourceId,
+        auditWritten: data.auditWritten ?? true,
+      };
+    }
+    const table =
+      Object.values(EXPLORER_TABLES).find(
+        (t) => `${t.schema}.${t.id}` === tableRef || t.id === tableRef
+      ) ?? EXPLORER_TABLES.dws_sales_order_day;
+    return {
+      tableId: table.id,
+      datasourceId: table.dsId,
+      limit,
+      hasMore: table.rows.length >= limit,
+      rows: table.rows.slice(0, limit),
+      durationMs: 42,
+      traceId: "tr_20251225_98a1f",
+      auditWritten: true,
+      executionTrack: "explorer_preview",
+      guardrailStatus: "PASS",
+    };
+  },
+
+  // --- Agent Traces (/api/v1/audit/traces) ---
+  async getTraces(opts?: {
+    includeDevFields?: boolean;
+    signal?: AbortSignal;
+  }): Promise<AgentTrace[]> {
+    const includeDevFields = opts?.includeDevFields === true;
+    if (!USE_MOCK) {
+      const data = await apiFetch<
+        | BackendAuditTraceDetail[]
+        | AgentTrace[]
+        | { items: (BackendAuditTraceDetail | AgentTrace)[] }
+      >("/audit/traces", { signal: opts?.signal });
+      const list = Array.isArray(data) ? data : data.items ?? [];
+      return list.map((item) =>
+        normalizeAuditTraceDetail(item, { includeDevFields })
+      );
+    }
+    return Object.values(INITIAL_TRACES).map((tr) =>
+      includeDevFields ? tr : sanitizeTraceForBusinessView(tr)
+    );
+  },
+
+  async getTraceById(
+    traceId: string,
+    opts?: { includeDevFields?: boolean; signal?: AbortSignal }
+  ): Promise<AgentTrace | null> {
+    const includeDevFields = opts?.includeDevFields === true;
+    if (!USE_MOCK) {
+      const data = await apiFetch<BackendAuditTraceDetail | AgentTrace>(
+        `/audit/traces/${encodeURIComponent(traceId)}`,
+        { signal: opts?.signal }
+      );
+      return normalizeAuditTraceDetail(data, { includeDevFields });
+    }
+    const found = INITIAL_TRACES[traceId];
+    if (!found) return null;
+    return includeDevFields ? found : sanitizeTraceForBusinessView(found);
+  },
+
+  // --- Datasources (/api/v1/datasources) ---
+  async getDatasources(signal?: AbortSignal): Promise<DatasourceItem[]> {
+    if (!USE_MOCK) {
+      const data = await apiFetch<DatasourceItem[] | { items: DatasourceItem[] }>(
+        "/datasources",
+        { signal }
+      );
+      return Array.isArray(data) ? data : data.items ?? [];
+    }
+    return INITIAL_DATASOURCES;
+  },
+
+  async testDatasourceConnection(
+    payload: CreateDatasourcePayload,
+    signal?: AbortSignal
+  ): Promise<DatasourceTestResult> {
+    if (!USE_MOCK) {
+      return apiFetch<DatasourceTestResult>("/datasources/test", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        signal,
+      });
+    }
+    await delay(420);
+    return {
+      ok: true,
+      latency_ms: 19,
+      server_version: `${payload.engine} (演示)`,
+      is_read_only_verified: true,
+    };
+  },
+
+  async testExistingDatasource(
+    id: string,
+    signal?: AbortSignal
+  ): Promise<DatasourceTestResult> {
+    if (!USE_MOCK) {
+      return apiFetch<DatasourceTestResult>(
+        `/datasources/${encodeURIComponent(id)}/test`,
+        { method: "POST", signal }
+      );
+    }
+    await delay(280);
+    return {
+      ok: true,
+      latency_ms: 18,
+      is_read_only_verified: true,
+    };
+  },
+
+  async createDatasource(
+    payload: CreateDatasourcePayload,
+    signal?: AbortSignal
+  ): Promise<DatasourceItem> {
+    if (!USE_MOCK) {
+      return apiFetch<DatasourceItem>("/datasources", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        signal,
+      });
+    }
+    await delay(300);
+    const abbr =
+      payload.engine === "PostgreSQL"
+        ? "PG"
+        : payload.engine === "MySQL"
+        ? "MY"
+        : payload.engine === "ClickHouse"
+        ? "CH"
+        : "SR";
+    return {
+      id: `ds-${Date.now()}`,
+      name: payload.name,
+      engine: payload.engine,
+      cat:
+        payload.engine === "PostgreSQL" || payload.engine === "MySQL"
+          ? "oltp"
+          : "olap",
+      phase: "一期",
+      status: "在线",
+      latency: "19ms",
+      host: `${payload.host}:${payload.port}`,
+      color: "#1D4ED8",
+      bg: "#EFF6FF",
+      abbr,
+      note: `只读账号 ${payload.username} · AES-256-GCM 加密托管`,
+    };
+  },
+
+  // --- File Uploads (/api/v1/files/upload) ---
+  async uploadDataFile(
+    file: File,
+    ttlScope: "session" | "team"
+  ): Promise<FileUploadResponse> {
+    if (!USE_MOCK) {
+      const form = new FormData();
+      form.append("file", file);
+      form.append("ttl_hours", ttlScope === "session" ? "24" : "168");
+      return apiFetch<FileUploadResponse>("/files/upload", {
+        method: "POST",
+        body: form,
+      });
+    }
+    await delay(400);
+    const base = file.name.replace(/\.(csv|xlsx|txt)$/i, "");
+    return {
+      file_id: `file-mock-${Date.now()}`,
+      table_name: base,
+      schema_name: "sandbox_u1024",
+      row_count: 2348,
+      ttl_hours: ttlScope === "session" ? 24 : 168,
+    };
+  },
+
+  // --- Semantic Layer (/api/v1/semantic/*) ---
+  async getSemanticBundle(): Promise<{
+    metrics: SemanticMetric[];
+    dimensions: SemanticDimension[];
+    rules: BusinessRule[];
+    goldenSqls: GoldenSqlItem[];
+  }> {
+    if (!USE_MOCK) {
+      return apiFetch("/semantic/bundle");
+    }
+    return {
+      metrics: INITIAL_METRICS,
+      dimensions: INITIAL_DIMENSIONS,
+      rules: INITIAL_RULES,
+      goldenSqls: INITIAL_GOLDEN_SQLS,
+    };
+  },
+
+  // --- Feedback & Eval (/api/v1/eval/*) ---
+  async getEvalFeedbacks(): Promise<EvalFeedbackItem[]> {
+    if (!USE_MOCK) {
+      return apiFetch<EvalFeedbackItem[]>("/eval/feedbacks");
+    }
+    return INITIAL_EVAL_FEEDBACKS;
+  },
+};

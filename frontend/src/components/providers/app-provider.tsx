@@ -1,0 +1,452 @@
+"use client";
+
+import * as React from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  advanceSessionEpoch,
+  api,
+  getSessionEpoch,
+  setAccessToken,
+  USE_MOCK,
+} from "@/lib/api";
+import {
+  canAccessDevTrace,
+  sanitizeTraceForBusinessView,
+  sanitizeTraceMapForUser,
+} from "@/lib/authz";
+import {
+  DEMO_USER,
+  INITIAL_DATASOURCES,
+  INITIAL_EVAL_FEEDBACKS,
+  INITIAL_TRACES,
+} from "@/lib/mock-data";
+import {
+  INITIAL_DIMENSIONS,
+  INITIAL_GOLDEN_SQLS,
+  INITIAL_METRICS,
+  INITIAL_RULES,
+} from "@/lib/mock-semantic-data";
+import type {
+  AgentTrace,
+  BusinessRule,
+  DatasourceItem,
+  EvalFeedbackItem,
+  GoldenSqlItem,
+  LoginRequest,
+  SemanticDimension,
+  SemanticMetric,
+  UserProfile,
+} from "@/types/contracts";
+
+export interface ToastItem {
+  id: number;
+  message: string;
+}
+
+export interface PopoverState {
+  code: string;
+  rect: { top: number; left: number; bottom: number; right: number };
+}
+
+export type AuthStatus = "loading" | "authenticated" | "unauthenticated";
+export type TraceViewMode = "biz" | "dev";
+
+interface AppContextValue {
+  user: UserProfile | null;
+  setUser: React.Dispatch<React.SetStateAction<UserProfile | null>>;
+  authStatus: AuthStatus;
+  setAuthStatus: React.Dispatch<React.SetStateAction<AuthStatus>>;
+  canViewDevTrace: boolean;
+  resetUserScopedState: () => void;
+  switchUser: (
+    nextUser: UserProfile | null,
+    opts?: { preserveEpoch?: boolean }
+  ) => void;
+  login: (payload: LoginRequest) => Promise<UserProfile | null>;
+  logout: () => Promise<boolean>;
+
+  datasources: DatasourceItem[];
+  setDatasources: React.Dispatch<React.SetStateAction<DatasourceItem[]>>;
+  traces: Record<string, AgentTrace>;
+  upsertTrace: (trace: AgentTrace) => void;
+  evalFeedbacks: EvalFeedbackItem[];
+  addFeedback: (item: Omit<EvalFeedbackItem, "id" | "time" | "status">) => void;
+  updateFeedbackStatus: (id: string, status: EvalFeedbackItem["status"]) => void;
+
+  // Semantic layer shared live state
+  metrics: SemanticMetric[];
+  setMetrics: React.Dispatch<React.SetStateAction<SemanticMetric[]>>;
+  dimensions: SemanticDimension[];
+  setDimensions: React.Dispatch<React.SetStateAction<SemanticDimension[]>>;
+  rules: BusinessRule[];
+  setRules: React.Dispatch<React.SetStateAction<BusinessRule[]>>;
+  goldenSqls: GoldenSqlItem[];
+  setGoldenSqls: React.Dispatch<React.SetStateAction<GoldenSqlItem[]>>;
+  getMetricByCode: (codeOrAlias: string) => SemanticMetric | null;
+
+  // Global overlays
+  traceDrawerId: string | null;
+  traceDrawerInitialMode: TraceViewMode;
+  openTraceDrawer: (traceId: string, mode?: TraceViewMode) => void;
+  closeTraceDrawer: () => void;
+
+  metricPopover: PopoverState | null;
+  openMetricPopover: (el: HTMLElement, codeOrAlias: string) => void;
+  closeMetricPopover: () => void;
+
+  metricDrawerCode: string | null;
+  openMetricDrawer: (codeOrAlias: string) => void;
+  closeMetricDrawer: () => void;
+
+  // Toast
+  toast: (message: string) => void;
+  copyText: (text: string, msg?: string) => void;
+}
+
+const AppContext = React.createContext<AppContextValue | null>(null);
+
+export function useApp() {
+  const ctx = React.useContext(AppContext);
+  if (!ctx) throw new Error("useApp must be used inside AppProvider");
+  return ctx;
+}
+
+export function AppProvider({ children }: { children: React.ReactNode }) {
+  const [queryClient] = React.useState(
+    () =>
+      new QueryClient({
+        defaultOptions: {
+          queries: { staleTime: 30_000, refetchOnWindowFocus: false },
+        },
+      })
+  );
+
+  // In LIVE mode NEVER initialize with demo user or demo data!
+  // In Mock mode, traces are sanitized strictly by DEMO_USER's role (analyst -> NO dev fields in state!).
+  const [user, setUser] = React.useState<UserProfile | null>(
+    USE_MOCK ? DEMO_USER : null
+  );
+  const [authStatus, setAuthStatus] = React.useState<AuthStatus>(
+    USE_MOCK ? "authenticated" : "loading"
+  );
+
+  const [datasources, setDatasources] = React.useState<DatasourceItem[]>(() =>
+    USE_MOCK ? INITIAL_DATASOURCES : []
+  );
+  const [traces, setTraces] = React.useState<Record<string, AgentTrace>>(() =>
+    USE_MOCK ? sanitizeTraceMapForUser(INITIAL_TRACES, DEMO_USER) : {}
+  );
+  const [evalFeedbacks, setEvalFeedbacks] = React.useState<EvalFeedbackItem[]>(
+    () => (USE_MOCK ? INITIAL_EVAL_FEEDBACKS : [])
+  );
+
+  const [metrics, setMetrics] = React.useState<SemanticMetric[]>(() =>
+    USE_MOCK ? INITIAL_METRICS : []
+  );
+  const [dimensions, setDimensions] = React.useState<SemanticDimension[]>(() =>
+    USE_MOCK ? INITIAL_DIMENSIONS : []
+  );
+  const [rules, setRules] = React.useState<BusinessRule[]>(() =>
+    USE_MOCK ? INITIAL_RULES : []
+  );
+  const [goldenSqls, setGoldenSqls] = React.useState<GoldenSqlItem[]>(() =>
+    USE_MOCK ? INITIAL_GOLDEN_SQLS : []
+  );
+
+  const [traceDrawerId, setTraceDrawerId] = React.useState<string | null>(null);
+  const [traceDrawerInitialMode, setTraceDrawerInitialMode] =
+    React.useState<TraceViewMode>("biz");
+  const [metricPopover, setMetricPopover] = React.useState<PopoverState | null>(
+    null
+  );
+  const [metricDrawerCode, setMetricDrawerCode] = React.useState<string | null>(
+    null
+  );
+  const [toasts, setToasts] = React.useState<ToastItem[]>([]);
+  const toastSeq = React.useRef(1);
+  const prevUserIdRef = React.useRef<string | null>(
+    USE_MOCK ? DEMO_USER.id : null
+  );
+
+  const canViewDevTrace = React.useMemo(() => canAccessDevTrace(user), [user]);
+
+  const resetUserScopedState = React.useCallback(() => {
+    setDatasources([]);
+    setTraces({});
+    setEvalFeedbacks([]);
+    setMetrics([]);
+    setDimensions([]);
+    setRules([]);
+    setGoldenSqls([]);
+    setTraceDrawerId(null);
+    setTraceDrawerInitialMode("biz");
+    setMetricPopover(null);
+    setMetricDrawerCode(null);
+    queryClient.clear();
+  }, [queryClient]);
+
+  const switchUser = React.useCallback(
+    (nextUser: UserProfile | null, opts?: { preserveEpoch?: boolean }) => {
+      if (!opts?.preserveEpoch) {
+        advanceSessionEpoch();
+      }
+      // Always wipe previous user's scoped state and cache BEFORE switching
+      resetUserScopedState();
+      prevUserIdRef.current = nextUser?.id ?? null;
+
+      if (!nextUser) {
+        setUser(null);
+        setAuthStatus("unauthenticated");
+        return;
+      }
+
+      setUser(nextUser);
+      setAuthStatus("authenticated");
+
+      if (USE_MOCK) {
+        setDatasources(INITIAL_DATASOURCES);
+        setTraces(sanitizeTraceMapForUser(INITIAL_TRACES, nextUser));
+        setEvalFeedbacks(INITIAL_EVAL_FEEDBACKS);
+        setMetrics(INITIAL_METRICS);
+        setDimensions(INITIAL_DIMENSIONS);
+        setRules(INITIAL_RULES);
+        setGoldenSqls(INITIAL_GOLDEN_SQLS);
+      }
+    },
+    [resetUserScopedState]
+  );
+
+  // Guard against direct setUser() changes across different account IDs
+  React.useEffect(() => {
+    const nextId = user?.id ?? null;
+    if (prevUserIdRef.current !== nextId) {
+      prevUserIdRef.current = nextId;
+      if (!USE_MOCK) {
+        resetUserScopedState();
+      } else if (user) {
+        setTraces(sanitizeTraceMapForUser(INITIAL_TRACES, user));
+      } else {
+        resetUserScopedState();
+      }
+    }
+  }, [resetUserScopedState, user]);
+
+  // Atomic login owned by root AppProvider: even if /login unmounts mid-flight,
+  // access token and user identity are ALWAYS committed together under the exact same sessionEpoch.
+  const login = React.useCallback(
+    async (payload: LoginRequest): Promise<UserProfile | null> => {
+      const { response, epoch } = await api.login(payload);
+      if (epoch !== getSessionEpoch()) {
+        return null;
+      }
+      if (!setAccessToken(response.access_token, epoch)) {
+        return null;
+      }
+      switchUser(response.user, { preserveEpoch: true });
+      return response.user;
+    },
+    [switchUser]
+  );
+
+  // Restore server session in LIVE mode via POST /auth/refresh + GET /auth/me.
+  // Token and user identity are committed atomically ONLY after BOTH succeed under the same sessionEpoch.
+  React.useEffect(() => {
+    if (USE_MOCK) return;
+    let cancelled = false;
+    const epoch = getSessionEpoch();
+    const controller = new AbortController();
+    (async () => {
+      try {
+        const refreshed = await api.refreshSession(epoch);
+        if (cancelled || epoch !== getSessionEpoch()) return;
+        const profile = await api.getMe(
+          controller.signal,
+          refreshed.response.access_token
+        );
+        if (cancelled || epoch !== getSessionEpoch()) return;
+        if (setAccessToken(refreshed.response.access_token, epoch)) {
+          switchUser(profile, { preserveEpoch: true });
+        }
+      } catch {
+        if (cancelled || epoch !== getSessionEpoch()) return;
+        setAccessToken(null, epoch);
+        switchUser(null, { preserveEpoch: true });
+      }
+    })();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [switchUser]);
+
+  const logout = React.useCallback(async (): Promise<boolean> => {
+    const logoutEpoch = advanceSessionEpoch();
+    setAccessToken(null, logoutEpoch);
+    switchUser(null, { preserveEpoch: true });
+    try {
+      await api.logoutRequest(logoutEpoch);
+    } finally {
+      // Only clear if no newer login superseded this logout
+      setAccessToken(null, logoutEpoch);
+    }
+    if (logoutEpoch !== getSessionEpoch()) {
+      return false;
+    }
+    if (USE_MOCK) {
+      switchUser(DEMO_USER, { preserveEpoch: true });
+    }
+    return true;
+  }, [switchUser]);
+
+  const toast = React.useCallback((message: string) => {
+    const id = toastSeq.current++;
+    setToasts((prev) => [...prev.slice(-3), { id, message }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3000);
+  }, []);
+
+  const copyText = React.useCallback(
+    (text: string, msg = "已复制到剪贴板") => {
+      if (typeof navigator !== "undefined" && navigator.clipboard) {
+        navigator.clipboard.writeText(text).catch(() => undefined);
+      }
+      toast(msg);
+    },
+    [toast]
+  );
+
+  // Always sanitize before storing in client state when current role lacks dev privilege
+  const upsertTrace = React.useCallback(
+    (trace: AgentTrace) => {
+      const safeTrace = canAccessDevTrace(user)
+        ? trace
+        : sanitizeTraceForBusinessView(trace);
+      setTraces((prev) => ({ ...prev, [safeTrace.id]: safeTrace }));
+    },
+    [user]
+  );
+
+  const getMetricByCode = React.useCallback(
+    (codeOrAlias: string) => {
+      const found = metrics.find(
+        (m) => m.code === codeOrAlias || m.aliases.includes(codeOrAlias)
+      );
+      return found ?? null;
+    },
+    [metrics]
+  );
+
+  const addFeedback = React.useCallback(
+    (item: Omit<EvalFeedbackItem, "id" | "time" | "status">) => {
+      setEvalFeedbacks((prev) => [
+        {
+          ...item,
+          id: `fb-${Date.now()}`,
+          time: "刚刚",
+          status: "待复核",
+        },
+        ...prev,
+      ]);
+    },
+    []
+  );
+
+  const updateFeedbackStatus = React.useCallback(
+    (id: string, status: EvalFeedbackItem["status"]) => {
+      setEvalFeedbacks((prev) =>
+        prev.map((f) => (f.id === id ? { ...f, status } : f))
+      );
+    },
+    []
+  );
+
+  const openMetricPopover = React.useCallback(
+    (el: HTMLElement, codeOrAlias: string) => {
+      const r = el.getBoundingClientRect();
+      const m = metrics.find(
+        (x) => x.code === codeOrAlias || x.aliases.includes(codeOrAlias)
+      );
+      setMetricPopover({
+        code: m ? m.code : codeOrAlias,
+        rect: {
+          top: r.top,
+          left: r.left,
+          bottom: r.bottom,
+          right: r.right,
+        },
+      });
+    },
+    [metrics]
+  );
+
+  const openTraceDrawer = React.useCallback(
+    (id: string, mode: TraceViewMode = "biz") => {
+      setTraceDrawerInitialMode(canAccessDevTrace(user) ? mode : "biz");
+      setTraceDrawerId(id);
+    },
+    [user]
+  );
+
+  const value: AppContextValue = {
+    user,
+    setUser,
+    authStatus,
+    setAuthStatus,
+    canViewDevTrace,
+    resetUserScopedState,
+    switchUser,
+    login,
+    logout,
+    datasources,
+    setDatasources,
+    traces,
+    upsertTrace,
+    evalFeedbacks,
+    addFeedback,
+    updateFeedbackStatus,
+    metrics,
+    setMetrics,
+    dimensions,
+    setDimensions,
+    rules,
+    setRules,
+    goldenSqls,
+    setGoldenSqls,
+    getMetricByCode,
+    traceDrawerId,
+    traceDrawerInitialMode,
+    openTraceDrawer,
+    closeTraceDrawer: () => setTraceDrawerId(null),
+    metricPopover,
+    openMetricPopover,
+    closeMetricPopover: () => setMetricPopover(null),
+    metricDrawerCode,
+    openMetricDrawer: (code) => {
+      setMetricPopover(null);
+      setMetricDrawerCode(code);
+    },
+    closeMetricDrawer: () => setMetricDrawerCode(null),
+    toast,
+    copyText,
+  };
+
+  return (
+    <QueryClientProvider client={queryClient}>
+      <AppContext.Provider value={value}>
+        {children}
+        {/* Global Toast Stack */}
+        <div className="pointer-events-none fixed bottom-5 right-5 z-[100] flex flex-col gap-2">
+          {toasts.map((t) => (
+            <div
+              key={t.id}
+              className="flex items-center gap-2 rounded-[9px] bg-slate-900 px-3.5 py-2.5 text-[12.5px] text-slate-50 shadow-cb-lg"
+            >
+              <span>{t.message}</span>
+            </div>
+          ))}
+        </div>
+      </AppContext.Provider>
+    </QueryClientProvider>
+  );
+}

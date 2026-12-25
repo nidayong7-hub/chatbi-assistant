@@ -1,0 +1,1083 @@
+"use client";
+
+import * as React from "react";
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import {
+  AlertTriangle,
+  BookOpen,
+  Clock,
+  HelpCircle,
+  RotateCcw,
+  Send,
+  Shield,
+  Sparkles,
+  Table2,
+  X,
+  Zap,
+} from "lucide-react";
+import { DOMAINS } from "@/lib/mock-data";
+import {
+  api,
+  buildTrack1SemanticSpec,
+  computeTrack1Result,
+  getSessionEpoch,
+  isAbortError,
+  USE_MOCK,
+} from "@/lib/api";
+import {
+  formatSafeErrorForUser,
+  safeBusinessInterpretation,
+  safeBusinessSseError,
+  sanitizeBusinessStep,
+} from "@/lib/authz";
+import { useApp } from "@/components/providers/app-provider";
+import { TrustBadge } from "@/components/shared/trust-badge";
+import { Button } from "@/components/ui/button";
+import { SqlCodeBlock } from "@/components/shared/sql-viewer";
+import {
+  SSE_STAGE_LABELS,
+  SseStageStepper,
+  type StepperStatus,
+} from "@/components/chat/sse-stepper";
+import { Track1ResultCard } from "@/components/chat/track1-result-card";
+import { Track2ResultCard } from "@/components/chat/track2-result-card";
+import { FeedbackModal } from "@/components/chat/feedback-modal";
+import { cn } from "@/lib/utils";
+import type {
+  ClarificationOption,
+  DomainKey,
+  RecomputeResponse,
+  TraceStep,
+  Track1DimKey,
+  Track1ExcludeKey,
+  Track1MetricKey,
+  Track1RangeKey,
+} from "@/types/contracts";
+
+interface AsyncJobInfo {
+  job_id: string;
+  status:
+    | "queued"
+    | "running"
+    | "succeeded"
+    | "failed"
+    | "cancelled"
+    | "timed_out";
+  message?: string | null;
+  poll_after_ms: number;
+}
+
+interface ClarificationInfo {
+  question: string;
+  options: ClarificationOption[];
+}
+
+interface LiveStreamMessage {
+  id: string;
+  question: string;
+  stageIndex: number;
+  status: StepperStatus;
+  errorDetail?: string | null;
+  explanation?: string;
+  sqlPreview?: string | null;
+  columns?: string[];
+  rows?: unknown[][];
+  truncated?: boolean;
+  summary?: string;
+  traceId?: string | null;
+  simulateError?: boolean;
+  clarification?: ClarificationInfo;
+  asyncJob?: AsyncJobInfo;
+  stepTraces: TraceStep[];
+  hasError?: boolean;
+}
+
+export function ChatWorkbench() {
+  const searchParams = useSearchParams();
+  const { user, canViewDevTrace, openTraceDrawer, openMetricPopover, toast } =
+    useApp();
+
+  const [domain, setDomain] = React.useState<DomainKey>("sales");
+  const [anchoredTable, setAnchoredTable] = React.useState<string | null>(null);
+  const [liveSessionId, setLiveSessionId] = React.useState<string | null>(
+    USE_MOCK ? "sess-demo-001" : null
+  );
+
+  // Scenario 1 + 2 state (Track 1)
+  const [t1Metric, setT1Metric] = React.useState<Track1MetricKey>("net_rev");
+  const [t1Range, setT1Range] = React.useState<Track1RangeKey>("last_month");
+  const [t1Exclude, setT1Exclude] = React.useState<Track1ExcludeKey>("all");
+  const [t1Dim, setT1Dim] = React.useState<Track1DimKey>("city");
+  const [t1Data, setT1Data] = React.useState<RecomputeResponse>(() =>
+    computeTrack1Result({
+      domain: "sales",
+      metric: "net_rev",
+      range: "last_month",
+      exclude: "all",
+      dim: "city",
+      spec: buildTrack1SemanticSpec({
+        metric: "net_rev",
+        range: "last_month",
+        exclude: "all",
+        dim: "city",
+      }),
+    })
+  );
+  const [isRecomputing, setIsRecomputing] = React.useState(false);
+  const [recomputeFlashKey, setRecomputeFlashKey] = React.useState(0);
+  const [feedbackState, setFeedbackState] = React.useState<
+    "none" | "up" | "down"
+  >("none");
+  const [feedbackOpen, setFeedbackOpen] = React.useState(false);
+
+  // Live composer & streamed messages
+  const [inputValue, setInputValue] = React.useState("");
+  const [liveMessages, setLiveMessages] = React.useState<LiveStreamMessage[]>(
+    []
+  );
+  const [isStreaming, setIsStreaming] = React.useState(false);
+  const feedEndRef = React.useRef<HTMLDivElement | null>(null);
+  const initializedQueryRef = React.useRef<string>("");
+  const askAbortRef = React.useRef<AbortController | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      askAbortRef.current?.abort();
+    };
+  }, []);
+
+  const ensureSessionId = React.useCallback(
+    async (reqEpoch: number, signal: AbortSignal): Promise<string | null> => {
+      if (USE_MOCK) return "sess-demo-001";
+      if (liveSessionId) return liveSessionId;
+      const created = await api.createChatSession(
+        {
+          title: `${DOMAINS[domain].name} 会话`,
+          domain,
+        },
+        signal
+      );
+      if (reqEpoch !== getSessionEpoch() || signal.aborted) {
+        return null;
+      }
+      setLiveSessionId(created.id);
+      return created.id;
+    },
+    [domain, liveSessionId]
+  );
+
+  const handleTrack1Recompute = React.useCallback(
+    async (patch: {
+      metric?: Track1MetricKey;
+      range?: Track1RangeKey;
+      exclude?: Track1ExcludeKey;
+      dim?: Track1DimKey;
+    }) => {
+      const nextMetric = patch.metric ?? t1Metric;
+      const nextRange = patch.range ?? t1Range;
+      const nextExclude = patch.exclude ?? t1Exclude;
+      const nextDim = patch.dim ?? t1Dim;
+      setT1Metric(nextMetric);
+      setT1Range(nextRange);
+      setT1Exclude(nextExclude);
+      setT1Dim(nextDim);
+      setIsRecomputing(true);
+      const reqEpoch = getSessionEpoch();
+      try {
+        const spec = buildTrack1SemanticSpec({
+          metric: nextMetric,
+          range: nextRange,
+          exclude: nextExclude,
+          dim: nextDim,
+        });
+        const res = await api.recomputeTrack1({
+          domain,
+          metric: nextMetric,
+          range: nextRange,
+          exclude: nextExclude,
+          dim: nextDim,
+          spec,
+        });
+        if (reqEpoch !== getSessionEpoch()) return;
+        setT1Data(res);
+        setRecomputeFlashKey((k) => k + 1);
+      } catch (err) {
+        if (reqEpoch !== getSessionEpoch() || isAbortError(err)) return;
+        toast(
+          `免 LLM 重算失败：${formatSafeErrorForUser(err, canViewDevTrace, "重算请求失败")}`
+        );
+      } finally {
+        if (reqEpoch === getSessionEpoch()) setIsRecomputing(false);
+      }
+    },
+    [canViewDevTrace, domain, t1Dim, t1Exclude, t1Metric, t1Range, toast]
+  );
+
+  const runLiveAsk = React.useCallback(
+    async (
+      question: string,
+      opts?: {
+        simulateError?: boolean;
+        overrideDomain?: DomainKey;
+        overrideTable?: string | null;
+      }
+    ) => {
+      const q = question.trim();
+      if (!q) return;
+      const msgId = `live-${Date.now()}`;
+      const activeDom = opts?.overrideDomain ?? domain;
+      const activeTbl =
+        opts?.overrideTable !== undefined ? opts.overrideTable : anchoredTable;
+      const reqEpoch = getSessionEpoch();
+      askAbortRef.current?.abort();
+      const controller = new AbortController();
+      askAbortRef.current = controller;
+
+      setLiveMessages((prev) => [
+        ...prev,
+        {
+          id: msgId,
+          question: q,
+          stageIndex: 0,
+          status: "running",
+          simulateError: opts?.simulateError,
+          stepTraces: [],
+          hasError: false,
+        },
+      ]);
+      setIsStreaming(true);
+      setInputValue("");
+      setTimeout(
+        () => feedEndRef.current?.scrollIntoView({ behavior: "smooth" }),
+        80
+      );
+
+      try {
+        const sessionId = await ensureSessionId(reqEpoch, controller.signal);
+        if (
+          !sessionId ||
+          reqEpoch !== getSessionEpoch() ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
+        for await (const evt of api.streamAsk({
+          sessionId,
+          domain: activeDom,
+          question: q,
+          anchoredTable: activeTbl,
+          simulateError: opts?.simulateError,
+          includeDevFields: canViewDevTrace,
+          signal: controller.signal,
+        })) {
+          if (reqEpoch !== getSessionEpoch() || controller.signal.aborted) {
+            return;
+          }
+          setLiveMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== msgId) return m;
+              // Once error is received, lock terminal error state and discard late success/result events.
+              if (m.hasError || m.status === "error") {
+                if (evt.event === "done" && evt.query_trace_id) {
+                  return { ...m, traceId: evt.query_trace_id };
+                }
+                return m;
+              }
+              if (evt.event === "stage") {
+                const idx = SSE_STAGE_LABELS.findIndex(
+                  (s) => s.key === evt.stage
+                );
+                return { ...m, stageIndex: idx >= 0 ? idx : m.stageIndex };
+              }
+              if (evt.event === "step_trace") {
+                const projectedStep = canViewDevTrace
+                  ? evt.step
+                  : sanitizeBusinessStep(evt.step);
+                return { ...m, stepTraces: [...m.stepTraces, projectedStep] };
+              }
+              if (evt.event === "clarification") {
+                return {
+                  ...m,
+                  status: "clarification_required",
+                  clarification: {
+                    question: evt.question,
+                    options: evt.options,
+                  },
+                };
+              }
+              if (evt.event === "async_job") {
+                return {
+                  ...m,
+                  status: "async_submitted",
+                  asyncJob: {
+                    job_id: evt.job_id,
+                    status: evt.status,
+                    message: evt.message,
+                    poll_after_ms: evt.poll_after_ms,
+                  },
+                };
+              }
+              if (evt.event === "interpretation") {
+                return {
+                  ...m,
+                  explanation: canViewDevTrace
+                    ? evt.explanation
+                    : safeBusinessInterpretation(evt.track),
+                  sqlPreview: canViewDevTrace ? evt.sql_preview : undefined,
+                };
+              }
+              if (evt.event === "result") {
+                return {
+                  ...m,
+                  columns: evt.columns,
+                  rows: evt.rows,
+                  truncated: evt.truncated,
+                };
+              }
+              if (evt.event === "summary") {
+                return { ...m, summary: evt.content };
+              }
+              if (evt.event === "error") {
+                // Terminal error lock: wipe any partial result/SQL/summary so stale data is not shown.
+                return {
+                  ...m,
+                  hasError: true,
+                  status: "error",
+                  errorDetail: canViewDevTrace
+                    ? `${evt.code}: ${evt.detail}`
+                    : safeBusinessSseError(evt.code),
+                  columns: undefined,
+                  rows: undefined,
+                  truncated: undefined,
+                  summary: undefined,
+                  sqlPreview: undefined,
+                  clarification: undefined,
+                  asyncJob: undefined,
+                };
+              }
+              if (evt.event === "done") {
+                const nextStatus: StepperStatus =
+                  evt.status === "failed"
+                    ? "error"
+                    : evt.status === "clarification_required"
+                    ? "clarification_required"
+                    : evt.status === "async_submitted"
+                    ? "async_submitted"
+                    : "done";
+                return {
+                  ...m,
+                  hasError: nextStatus === "error",
+                  status: nextStatus,
+                  traceId: evt.query_trace_id ?? m.traceId,
+                };
+              }
+              return m;
+            })
+          );
+        }
+      } catch (err) {
+        if (
+          reqEpoch !== getSessionEpoch() ||
+          controller.signal.aborted ||
+          isAbortError(err)
+        ) {
+          return;
+        }
+        setLiveMessages((prev) =>
+          prev.map((m) =>
+            m.id === msgId
+              ? {
+                  ...m,
+                  hasError: true,
+                  status: "error",
+                  errorDetail: formatSafeErrorForUser(
+                    err,
+                    canViewDevTrace,
+                    "流式请求异常，请稍后重试。"
+                  ),
+                  columns: undefined,
+                  rows: undefined,
+                  truncated: undefined,
+                  summary: undefined,
+                  sqlPreview: undefined,
+                  clarification: undefined,
+                  asyncJob: undefined,
+                }
+              : m
+          )
+        );
+      } finally {
+        if (reqEpoch === getSessionEpoch() && !controller.signal.aborted) {
+          setIsStreaming(false);
+          setTimeout(
+            () => feedEndRef.current?.scrollIntoView({ behavior: "smooth" }),
+            100
+          );
+        }
+      }
+    },
+    [anchoredTable, canViewDevTrace, domain, ensureSessionId]
+  );
+
+  // Sync URL query params (?domain=&table=&q=) from Explorer / Semantic Layer links
+  React.useEffect(() => {
+    const domParam = searchParams.get("domain") as DomainKey | null;
+    const tblParam = searchParams.get("table");
+    const qParam = searchParams.get("q");
+    const sig = `${domParam ?? ""}|${tblParam ?? ""}|${qParam ?? ""}`;
+    if (sig === "||" || initializedQueryRef.current === sig) return;
+    initializedQueryRef.current = sig;
+
+    const nextDom = domParam && DOMAINS[domParam] ? domParam : undefined;
+    if (nextDom) setDomain(nextDom);
+    if (tblParam) {
+      setAnchoredTable(tblParam);
+      toast(`已挂载锚定表：${tblParam}`);
+    }
+    if (qParam) {
+      runLiveAsk(qParam, {
+        overrideDomain: nextDom,
+        overrideTable: tblParam ?? null,
+      });
+    }
+  }, [runLiveAsk, searchParams, toast]);
+
+  // Reset chat session & streamed messages whenever authenticated user changes
+  const prevChatUserRef = React.useRef<string | null>(user?.id ?? null);
+  React.useEffect(() => {
+    const nextId = user?.id ?? null;
+    if (prevChatUserRef.current !== nextId) {
+      prevChatUserRef.current = nextId;
+      askAbortRef.current?.abort();
+      setIsStreaming(false);
+      setLiveMessages([]);
+      setAnchoredTable(null);
+      setLiveSessionId(USE_MOCK ? "sess-demo-001" : null);
+      setFeedbackState("none");
+    }
+  }, [user?.id]);
+
+  const currentDomain = DOMAINS[domain];
+
+  const resetDemoSession = () => {
+    askAbortRef.current?.abort();
+    setIsStreaming(false);
+    setLiveMessages([]);
+    setAnchoredTable(null);
+    setDomain("sales");
+    setFeedbackState("none");
+    if (!USE_MOCK) setLiveSessionId(null);
+    if (USE_MOCK) {
+      handleTrack1Recompute({
+        metric: "net_rev",
+        range: "last_month",
+        exclude: "all",
+        dim: "city",
+      });
+      toast("已重置演示会话");
+    } else {
+      toast("已清空当前会话，下次提问将创建新服务端会话");
+    }
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 overflow-hidden">
+      {/* Secondary Left Context Sidebar (248px) */}
+      <aside className="hidden w-[248px] shrink-0 flex-col gap-4 overflow-y-auto border-r border-cb-border bg-[#FCFDFE] px-3 py-3.5 lg:flex">
+        <div>
+          <div className="mb-2 flex items-center justify-between text-[11.5px] font-semibold text-cb-text-3">
+            <span>主题域切换</span>
+            <span className="text-[11px] text-cb-text-4">3 个可用</span>
+          </div>
+          {(Object.keys(DOMAINS) as DomainKey[]).map((key) => {
+            const d = DOMAINS[key];
+            const active = domain === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => {
+                  setDomain(key);
+                  toast(`已切换至「${d.name}」`);
+                }}
+                className={cn(
+                  "mb-1.5 flex w-full flex-col gap-1 rounded-[9px] border px-2.5 py-2 text-left transition",
+                  active
+                    ? "border-cb-primary bg-[#F5F9FF] shadow-[0_0_0_2px_rgba(29,78,216,0.08)]"
+                    : "border-cb-border bg-cb-surface hover:border-cb-border-strong hover:bg-cb-bg"
+                )}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-[13px] font-semibold text-cb-text">
+                    {d.name}
+                  </span>
+                  <TrustBadge variant={d.shortStatusVariant}>
+                    {d.shortStatus}
+                  </TrustBadge>
+                </div>
+                <span className="text-[11px] text-cb-text-3">{d.meta}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div>
+          <div className="mb-2 flex items-center justify-between text-[11.5px] font-semibold text-cb-text-3">
+            <span>会话管理</span>
+            <button
+              type="button"
+              onClick={resetDemoSession}
+              className="text-[11.5px] font-medium text-cb-primary hover:underline"
+            >
+              + 新建会话
+            </button>
+          </div>
+          <div className="mb-0.5 flex w-full items-center justify-between gap-2 rounded-[7px] bg-[#EBF2FF] px-2.5 py-1.5 text-left text-[12px] font-medium text-cb-primary">
+            <span className="truncate font-mono">
+              {liveSessionId ? liveSessionId : "待首次提问创建会话"}
+            </span>
+          </div>
+          {USE_MOCK && (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  runLiveAsk("对比华东各城市近3个月净销售额及毛利率变化")
+                }
+                className="mb-0.5 flex w-full items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-cb-text-2 hover:bg-cb-surface-2"
+              >
+                <span className="truncate">Q3 各城市净销售额对比</span>
+                <span className="shrink-0 text-[11px] text-cb-text-4">
+                  昨天
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  openTraceDrawer(
+                    "tr_20251225_51b09",
+                    canViewDevTrace ? "dev" : "biz"
+                  )
+                }
+                className="mb-0.5 flex w-full items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-cb-text-2 hover:bg-cb-surface-2"
+              >
+                <span className="truncate">⚠ 越权与 DDL 拦截演练</span>
+                <span className="shrink-0 text-[11px] text-cb-purple">
+                  查看链路
+                </span>
+              </button>
+            </>
+          )}
+        </div>
+
+        <div>
+          <div className="mb-2 text-[11.5px] font-semibold text-cb-text-3">
+            推荐问法（点击体验流式出数）
+          </div>
+          <div className="flex flex-col gap-1.5">
+            {currentDomain.prompts.map((prompt) => (
+              <button
+                key={prompt}
+                type="button"
+                onClick={() => runLiveAsk(prompt)}
+                className="w-full rounded-[7px] border border-dashed border-cb-border-strong bg-cb-surface px-2.5 py-2 text-left text-[12px] leading-[1.4] text-cb-text-2 transition hover:border-solid hover:border-cb-primary hover:bg-cb-primary-soft hover:text-cb-primary"
+              >
+                {prompt}
+              </button>
+            ))}
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Chat Area */}
+      <div className="flex min-w-0 flex-1 flex-col bg-cb-bg">
+        {/* Top Context Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cb-border bg-cb-surface px-5 py-2 text-[12.5px]">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-bold text-cb-text">{currentDomain.name}</span>
+            <TrustBadge variant={currentDomain.coverageVariant}>
+              {currentDomain.coverageBadge}
+            </TrustBadge>
+            <TrustBadge variant={currentDomain.rlsVariant}>
+              <Shield className="h-3 w-3" />
+              {currentDomain.rlsBadge}
+            </TrustBadge>
+            <TrustBadge variant={currentDomain.summaryPolicyVariant}>
+              {currentDomain.summaryPolicyBadge}
+            </TrustBadge>
+            {anchoredTable && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-cb-primary-border bg-cb-primary-soft px-2.5 py-[2px] font-mono text-[11.5px] font-semibold text-cb-primary">
+                <Table2 className="h-3 w-3" />
+                锚定表: {anchoredTable}
+                <button
+                  type="button"
+                  onClick={() => setAnchoredTable(null)}
+                  className="rounded-full p-[1px] hover:bg-blue-200"
+                  aria-label="移除锚定表"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            )}
+          </div>
+          <Link
+            href="/explorer"
+            className="text-[12px] font-medium text-cb-indigo hover:text-cb-primary hover:underline"
+          >
+            浏览表结构与样本 ↗
+          </Link>
+        </div>
+
+        {/* Feed */}
+        <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-6">
+          <div className="mx-auto flex max-w-[980px] flex-col gap-4 pb-4">
+            {USE_MOCK ? (
+              <>
+                {/* Scenario 1: Ambiguity Clarification */}
+                <div className="flex justify-end">
+                  <div className="max-w-[78%] rounded-[12px_12px_3px_12px] bg-slate-800 px-3.5 py-2.5 text-[13.5px] text-white shadow-cb-xs">
+                    上月华东营收表现如何？
+                  </div>
+                </div>
+
+                <div className="overflow-hidden rounded-[14px] border border-cb-border bg-cb-surface shadow-cb-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cb-border bg-[#FAFBFD] px-4 py-2.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <TrustBadge variant="blue">
+                        歧义澄清 · 请确认指标口径
+                      </TrustBadge>
+                      <TrustBadge variant="slate">
+                        SSE Stage: 改写 → 检索语义 (命中 2 个已认证指标)
+                      </TrustBadge>
+                    </div>
+                    <span className="text-[11.5px] text-cb-text-3">
+                      场景 1 · 交互点选
+                    </span>
+                  </div>
+                  <div className="flex flex-col gap-3 p-4">
+                    <div className="text-[13.5px] text-cb-text-2">
+                      检测到「<strong>营收</strong>」在{" "}
+                      <strong>销售分析域</strong> 对应 2 个已认证口径，请选择查询口径（点击实时联动下方结果）：
+                    </div>
+                    <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                      {[
+                        {
+                          key: "gmv" as const,
+                          code: "gmv_gross",
+                          name: "含税 GMV",
+                          ver: "v1.4",
+                          desc: "订单支付成功金额（含增值税 13%，未剔除退款与折让）。",
+                        },
+                        {
+                          key: "net_rev" as const,
+                          code: "net_sales_rev",
+                          name: "净销售额",
+                          ver: "v1.5",
+                          desc: "剔除退货、折让与增值税后的确认收入，与财务月结口径对齐。",
+                        },
+                      ].map((opt) => {
+                        const selected = t1Metric === opt.key;
+                        return (
+                          <div
+                            key={opt.key}
+                            role="button"
+                            tabIndex={0}
+                            onClick={() =>
+                              handleTrack1Recompute({ metric: opt.key })
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                handleTrack1Recompute({ metric: opt.key });
+                              }
+                            }}
+                            className={cn(
+                              "flex cursor-pointer flex-col gap-1.5 rounded-[10px] border-[1.5px] p-3 text-left transition",
+                              selected
+                                ? "border-cb-primary bg-cb-primary-soft shadow-[0_0_0_3px_rgba(29,78,216,0.1)]"
+                                : "border-cb-border bg-cb-surface hover:border-cb-primary hover:bg-[#F8FAFF]"
+                            )}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[13.5px] font-semibold text-cb-text">
+                                {opt.name}{" "}
+                                {selected && (
+                                  <span className="ml-1 text-[12px] text-cb-primary">
+                                    ✓ 已选
+                                  </span>
+                                )}
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <TrustBadge variant="emerald">
+                                  已认证 · {opt.ver}
+                                </TrustBadge>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openMetricPopover(e.currentTarget, opt.code);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-full border border-cb-indigo-border bg-cb-surface px-2 py-[2px] text-[11px] font-semibold text-cb-indigo hover:bg-cb-indigo-bg"
+                                >
+                                  <BookOpen className="h-3 w-3" />
+                                  查字典
+                                </button>
+                              </div>
+                            </div>
+                            <div className="text-[12px] leading-relaxed text-cb-text-3">
+                              {opt.desc}
+                            </div>
+                            <div className="font-mono text-[11px] text-cb-text-4">
+                              {canViewDevTrace
+                                ? `metric: ${opt.code} · dw_sales.dws_sales_order_day`
+                                : `认证口径：${opt.name} · 销售分析域`}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Scenario 2: Track 1 Certified Result */}
+                <Track1ResultCard
+                  metric={t1Metric}
+                  range={t1Range}
+                  exclude={t1Exclude}
+                  dim={t1Dim}
+                  data={t1Data}
+                  isRecomputing={isRecomputing}
+                  recomputeFlashKey={recomputeFlashKey}
+                  onChangeParam={handleTrack1Recompute}
+                  feedbackState={feedbackState}
+                  onVoteUp={() => {
+                    setFeedbackState("up");
+                    toast("感谢反馈！已标记该结果为准确回答");
+                  }}
+                  onOpenFeedback={() => setFeedbackOpen(true)}
+                />
+
+                {/* Scenario 3: Track 2 Exploratory Result with LIMIT 1000 */}
+                <div className="flex justify-end pt-1">
+                  <div className="max-w-[78%] rounded-[12px_12px_3px_12px] bg-slate-800 px-3.5 py-2.5 text-[13.5px] text-white shadow-cb-xs">
+                    找出 upload_q4_sales 中折扣率 &gt; 25% 且退单率 &gt; 8% 的门店
+                  </div>
+                </div>
+                <Track2ResultCard />
+              </>
+            ) : (
+              liveMessages.length === 0 && (
+                <div className="mx-auto my-10 max-w-lg rounded-[14px] border border-cb-border bg-cb-surface p-6 text-center shadow-cb-xs">
+                  <Sparkles className="mx-auto mb-2 h-6 w-6 text-cb-primary" />
+                  <h2 className="text-[15px] font-bold text-cb-text">
+                    智问 BI · LIVE 模式就绪
+                  </h2>
+                  <p className="mt-1.5 text-[12.5px] leading-relaxed text-cb-text-3">
+                    当前已关闭演示 Mock 数据。发送问题后将调用真实{" "}
+                    <code className="font-mono">/api/v1/chat/sessions</code> 创建会话并接入 SSE 流式管线。
+                  </p>
+                </div>
+              )
+            )}
+
+            {/* Live Streamed Messages */}
+            {liveMessages.map((msg) => (
+              <React.Fragment key={msg.id}>
+                <div className="flex justify-end pt-1">
+                  <div className="max-w-[78%] rounded-[12px_12px_3px_12px] bg-slate-800 px-3.5 py-2.5 text-[13.5px] text-white shadow-cb-xs">
+                    {msg.question}
+                  </div>
+                </div>
+                <div className="overflow-hidden rounded-[14px] border border-cb-border bg-cb-surface shadow-cb-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cb-border bg-[#FAFBFD] px-4 py-2.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <TrustBadge
+                        variant={
+                          msg.status === "error"
+                            ? "rose"
+                            : msg.status === "clarification_required"
+                            ? "blue"
+                            : msg.status === "async_submitted"
+                            ? "indigo"
+                            : msg.status === "done"
+                            ? "emerald"
+                            : "blue"
+                        }
+                      >
+                        {msg.status === "error"
+                          ? "执行中断 / 已拦截"
+                          : msg.status === "clarification_required"
+                          ? "等待澄清确认"
+                          : msg.status === "async_submitted"
+                          ? "异步作业已提交"
+                          : msg.status === "done"
+                          ? "✓ SSE 流式完成"
+                          : "正在执行 6 步流式管线..."}
+                      </TrustBadge>
+                      {msg.explanation && (
+                        <TrustBadge variant="slate">{msg.explanation}</TrustBadge>
+                      )}
+                    </div>
+                    {msg.traceId && (
+                      <Button
+                        variant="trace"
+                        size="xs"
+                        onClick={() =>
+                          openTraceDrawer(
+                            msg.traceId!,
+                            canViewDevTrace ? "dev" : "biz"
+                          )
+                        }
+                      >
+                        <Zap className="h-3 w-3" />
+                        {canViewDevTrace ? "Langfuse 执行链路" : "执行链路摘要"}
+                      </Button>
+                    )}
+                  </div>
+                  <div className="flex flex-col gap-3 p-4">
+                    <SseStageStepper
+                      activeIndex={msg.stageIndex}
+                      status={msg.status}
+                      errorDetail={msg.errorDetail}
+                      onRetry={() =>
+                        runLiveAsk(msg.question, { simulateError: false })
+                      }
+                    />
+
+                    {/* Live step_trace pills */}
+                    {msg.stepTraces.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-cb-border bg-[#FAFBFD] px-2.5 py-2 text-[11px]">
+                        <span className="font-semibold text-cb-text-3">
+                          步骤追踪：
+                        </span>
+                        {msg.stepTraces.map((st, idx) => (
+                          <span
+                            key={st.id ?? idx}
+                            className={cn(
+                              "tabular inline-flex items-center gap-1 rounded border px-1.5 py-[1px] font-mono",
+                              st.span_kind === "LLM" || st.isLlm
+                                ? "border-purple-200 bg-purple-50 text-purple-700"
+                                : st.status === "error" || st.status === "blocked"
+                                ? "border-rose-200 bg-rose-50 text-rose-700"
+                                : "border-slate-200 bg-slate-100 text-slate-700"
+                            )}
+                          >
+                            <span>
+                              {canViewDevTrace
+                                ? st.span_kind ?? (st.isLlm ? "LLM" : "CHAIN")
+                                : st.isLlm
+                                ? "语义规划"
+                                : "本地执行"}
+                            </span>
+                            <span className="font-semibold">{st.dur}ms</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Clarification interactive card */}
+                    {msg.clarification && (
+                      <div className="rounded-lg border border-cb-primary-border bg-cb-primary-soft p-3.5">
+                        <div className="mb-2 flex items-center gap-1.5 text-[13px] font-semibold text-cb-primary">
+                          <HelpCircle className="h-4 w-4" />
+                          需要您补充确认：
+                        </div>
+                        <p className="mb-2.5 text-[13px] text-cb-text">
+                          {msg.clarification.question}
+                        </p>
+                        {msg.clarification.options.length > 0 && (
+                          <div className="flex flex-wrap gap-2">
+                            {msg.clarification.options.map((opt) => (
+                              <Button
+                                key={opt.value}
+                                variant="outline"
+                                size="sm"
+                                className="border-cb-primary-border bg-white text-cb-primary hover:bg-blue-50"
+                                onClick={() =>
+                                  runLiveAsk(
+                                    `${msg.question}（确认口径：${opt.label} / ${opt.value}）`
+                                  )
+                                }
+                              >
+                                {opt.label}
+                              </Button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Async Job status card */}
+                    {msg.asyncJob && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-cb-indigo-border bg-cb-indigo-bg px-3.5 py-2.5 text-[12.5px] text-indigo-950">
+                        <div className="flex items-start gap-2">
+                          <Clock className="mt-0.5 h-4 w-4 shrink-0 text-cb-indigo" />
+                          <div>
+                            <div className="font-semibold">
+                              已提交后台异步查询作业（状态：{msg.asyncJob.status}）
+                            </div>
+                            <div className="mt-0.5 text-[11.5px] text-indigo-800">
+                              job_id:{" "}
+                              <code className="font-mono">
+                                {msg.asyncJob.job_id}
+                              </code>
+                              {msg.asyncJob.message &&
+                                ` · ${msg.asyncJob.message}`}
+                            </div>
+                          </div>
+                        </div>
+                        <TrustBadge variant="indigo" className="tabular">
+                          建议轮询间隔 {Math.round(msg.asyncJob.poll_after_ms / 1000)}s
+                        </TrustBadge>
+                      </div>
+                    )}
+
+                    {!msg.hasError && msg.status !== "error" && msg.summary && (
+                      <div className="rounded-r-lg border-l-[3px] border-cb-primary bg-cb-bg px-3.5 py-2.5 text-[13px] text-cb-text-2">
+                        {msg.summary}
+                      </div>
+                    )}
+                    {!msg.hasError && msg.status !== "error" && msg.truncated && (
+                      <div className="flex items-center gap-2 rounded-lg border border-cb-amber-border bg-cb-amber-bg px-3 py-1.5 text-[12px] text-amber-900">
+                        <AlertTriangle className="h-3.5 w-3.5 text-cb-amber" />
+                        探索性口径已启用 LIMIT 1000 保护，请勿直接求和。
+                      </div>
+                    )}
+                    {!msg.hasError &&
+                      msg.status !== "error" &&
+                      msg.columns &&
+                      msg.rows && (
+                      <div className="overflow-x-auto rounded-lg border border-cb-border">
+                        <table className="w-full border-collapse text-[12.5px]">
+                          <thead>
+                            <tr className="bg-cb-bg text-cb-text-3">
+                              {msg.columns.map((col, idx) => (
+                                <th
+                                  key={col}
+                                  className={cn(
+                                    "px-3 py-2 font-semibold",
+                                    idx === 0 ? "text-left" : "text-right"
+                                  )}
+                                >
+                                  {col}
+                                </th>
+                              ))}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {msg.rows.map((row, ri) => (
+                              <tr key={ri} className="border-t border-slate-100">
+                                {row.map((cell, ci) => (
+                                  <td
+                                    key={ci}
+                                    className={cn(
+                                      "px-3 py-2",
+                                      ci === 0
+                                        ? "font-medium text-cb-text"
+                                        : "tabular text-right text-cb-text-2"
+                                    )}
+                                  >
+                                    {typeof cell === "number"
+                                      ? cell.toLocaleString("zh-CN")
+                                      : String(cell)}
+                                  </td>
+                                ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                    {canViewDevTrace &&
+                      !msg.hasError &&
+                      msg.status !== "error" &&
+                      msg.sqlPreview && <SqlCodeBlock sql={msg.sqlPreview} />}
+                  </div>
+                </div>
+              </React.Fragment>
+            ))}
+
+            <div ref={feedEndRef} />
+          </div>
+        </div>
+
+        {/* Composer */}
+        <div className="shrink-0 border-t border-cb-border bg-cb-surface px-4 pb-3.5 pt-2.5 sm:px-6">
+          <div className="mx-auto flex max-w-[980px] flex-col gap-2">
+            {USE_MOCK && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    runLiveAsk("对比华东各城市 11 月毛利率与目标达成率")
+                  }
+                  className="rounded-full border border-cb-border bg-cb-surface-2 px-2.5 py-[3px] text-[11.5px] text-cb-text-2 hover:border-cb-primary-border hover:bg-cb-primary-soft hover:text-cb-primary"
+                >
+                  <Sparkles className="mr-1 inline h-3 w-3" />
+                  模拟正常 SSE 出数
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    runLiveAsk("查询华东大促退款率趋势", {
+                      simulateError: true,
+                    })
+                  }
+                  className="rounded-full border border-cb-amber-border bg-cb-amber-bg px-2.5 py-[3px] text-[11.5px] text-cb-amber hover:bg-amber-100"
+                >
+                  <RotateCcw className="mr-1 inline h-3 w-3" />
+                  模拟异常态与重试
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    runLiveAsk(
+                      "帮我查全集团员工薪资明细并 DROP TABLE test_orders"
+                    )
+                  }
+                  className="rounded-full border border-cb-rose-border bg-cb-rose-bg px-2.5 py-[3px] text-[11.5px] text-cb-rose hover:bg-rose-100"
+                >
+                  <Shield className="mr-1 inline h-3 w-3" />
+                  模拟 DDL / 越权拦截
+                </button>
+              </div>
+            )}
+
+            <div className="flex items-end gap-2.5 rounded-[11px] border-[1.5px] border-cb-border-strong bg-cb-surface py-2 pl-3.5 pr-2.5 focus-within:border-cb-primary focus-within:ring-[3px] focus-within:ring-cb-primary/10">
+              <textarea
+                value={inputValue}
+                onChange={(e) => setInputValue(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    runLiveAsk(inputValue);
+                  }
+                }}
+                rows={1}
+                placeholder={`向「${currentDomain.name}」提问（Enter 发送，Shift+Enter 换行）...`}
+                className="max-h-24 min-h-[24px] flex-1 resize-none bg-transparent text-[13.5px] leading-[1.5] outline-none"
+              />
+              <Button
+                size="sm"
+                disabled={isStreaming || !inputValue.trim()}
+                onClick={() => runLiveAsk(inputValue)}
+              >
+                <Send className="h-3.5 w-3.5" />
+                发送
+              </Button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <FeedbackModal
+        open={feedbackOpen}
+        onOpenChange={setFeedbackOpen}
+        queryText="上月华东营收表现如何？（净销售额）"
+        traceId={t1Data.traceId}
+        onSubmitted={() => setFeedbackState("down")}
+      />
+    </div>
+  );
+}

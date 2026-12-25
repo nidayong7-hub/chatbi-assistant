@@ -1,0 +1,468 @@
+// ============================================================================
+// TypeScript contracts strictly aligned with backend OpenAPI + v1.1 delta
+// ============================================================================
+
+// --- Auth (implemented in backend/app/modules/auth) ---
+export interface LoginRequest {
+  username: string;
+  password: string;
+}
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  username: string;
+  display_name: string;
+  is_active: boolean;
+  roles: string[];
+  attributes_json: Record<string, unknown>;
+  last_login_at: string | null;
+}
+
+export interface TokenResponse {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
+  user: UserProfile;
+}
+
+export interface LogoutResponse {
+  ok: boolean;
+}
+
+// --- Track 1 SemanticQuerySpec & SSE (backend/app/modules/nl2sql/contracts.py) ---
+export type FilterOp =
+  | "eq"
+  | "neq"
+  | "gt"
+  | "gte"
+  | "lt"
+  | "lte"
+  | "in"
+  | "not_in"
+  | "between"
+  | "like"
+  | "is_null"
+  | "is_not_null";
+
+export type TimeGranularity =
+  | "hour"
+  | "day"
+  | "week"
+  | "month"
+  | "quarter"
+  | "year";
+
+export type SortDirection = "asc" | "desc";
+export type QueryTrack = "track1_spec" | "track2_sql" | "file_sandbox";
+export type DlpLevel = "L1" | "L2" | "L3";
+
+export interface SemanticFilter {
+  field: string;
+  op: FilterOp;
+  value?: unknown;
+}
+
+export interface TimeRangeSpec {
+  column: string;
+  start?: string | null;
+  end?: string | null;
+  relative?: string | null;
+  granularity?: TimeGranularity | null;
+}
+
+export interface OrderBySpec {
+  field: string;
+  direction: SortDirection;
+}
+
+export interface SemanticQuerySpec {
+  dataset: string;
+  metrics: string[];
+  dimensions: string[];
+  filters: SemanticFilter[];
+  time_range?: TimeRangeSpec | null;
+  order_by: OrderBySpec[];
+  limit: number;
+}
+
+export interface ClarificationOption {
+  label: string;
+  value: string;
+}
+
+export type ChatSSEEvent =
+  | { event: "stage"; stage: string; message: string }
+  | { event: "step_trace"; step: TraceStep }
+  | { event: "clarification"; question: string; options: ClarificationOption[] }
+  | {
+      event: "interpretation";
+      track: QueryTrack;
+      explanation: string;
+      sql_preview?: string | null;
+      spec?: SemanticQuerySpec | null;
+    }
+  | {
+      event: "result";
+      columns: string[];
+      column_types: string[];
+      rows: unknown[][];
+      row_count: number;
+      truncated: boolean;
+      duration_ms: number;
+      chart_hint?: string | null;
+    }
+  | {
+      event: "async_job";
+      job_id: string;
+      status:
+        | "queued"
+        | "running"
+        | "succeeded"
+        | "failed"
+        | "cancelled"
+        | "timed_out";
+      message?: string | null;
+      poll_after_ms: number;
+    }
+  | { event: "summary"; content: string; dlp_level: DlpLevel }
+  | { event: "error"; code: string; detail: string; request_id: string }
+  | {
+      event: "done";
+      query_trace_id?: string | null;
+      status:
+        | "completed"
+        | "clarification_required"
+        | "async_submitted"
+        | "failed";
+    };
+
+// --- Workbench Domain Models ---
+export type DomainKey = "sales" | "finance" | "excel";
+
+export interface DomainConfig {
+  key: DomainKey;
+  name: string;
+  shortStatus: string;
+  shortStatusVariant: "emerald" | "rose" | "blue";
+  meta: string;
+  coverageBadge: string;
+  coverageVariant: "emerald" | "rose" | "blue";
+  rlsBadge: string;
+  rlsVariant: "indigo" | "amber";
+  summaryPolicyBadge: string;
+  summaryPolicyVariant: "slate" | "rose";
+  prompts: string[];
+}
+
+export type Track1MetricKey = "net_rev" | "gmv";
+export type Track1RangeKey = "last_month" | "last_3m" | "q4_ytd";
+export type Track1ExcludeKey = "all" | "no_clearance" | "no_sample";
+export type Track1DimKey = "city" | "category";
+export type ChartViewMode = "kpi" | "bar" | "line" | "pie" | "table";
+
+export interface RecomputeRequest {
+  domain: DomainKey;
+  metric: Track1MetricKey;
+  range: Track1RangeKey;
+  exclude: Track1ExcludeKey;
+  dim: Track1DimKey;
+  spec?: SemanticQuerySpec;
+}
+
+export interface Track1Row {
+  name: string;
+  val: number;
+  target: number;
+  achievePct: number;
+  yoy: number;
+  mom: number;
+}
+
+export interface RecomputeResponse {
+  metric: Track1MetricKey;
+  metricLabel: string;
+  metricCode: string;
+  metricVersion: string;
+  rangeLabel: string;
+  excludeLabel: string;
+  dimLabel: string;
+  rows: Track1Row[];
+  totalVal: number;
+  totalTarget: number;
+  totalAchievePct: number;
+  avgYoy: number;
+  trendLabels: string[];
+  trendValues: number[];
+  summaryText: string;
+  sql: string;
+  durationMs: number;
+  traceId: string;
+}
+
+export interface Track2Row {
+  store: string;
+  city: string;
+  date: string;
+  gmv: number;
+  discount: number;
+  ret: number;
+}
+
+// --- Data Explorer (v1.1 delta) ---
+export type ClsStatus = "normal" | "masked" | "denied";
+
+export interface ExplorerColumn {
+  name: string;
+  cn: string;
+  type: string;
+  key: string;
+  cls: ClsStatus;
+  semantic: string;
+}
+
+export interface ExplorerMetricRef {
+  code: string;
+  name: string;
+  expr: string;
+}
+
+export interface ExplorerGoldenSqlRef {
+  q: string;
+  sql: string;
+}
+
+export interface ExplorerTable {
+  id: string;
+  dsId: string;
+  dsName: string;
+  schema: string;
+  type: "TABLE" | "VIEW" | "TEMP TABLE";
+  cnName: string;
+  rowsEst: string;
+  domain: string;
+  domainKey: DomainKey;
+  certified: boolean;
+  guardrail: string;
+  columns: ExplorerColumn[];
+  rows: Record<string, string | number>[];
+  metrics: ExplorerMetricRef[];
+  goldenSqls: ExplorerGoldenSqlRef[];
+}
+
+export interface ExplorerPreviewResponse {
+  tableId: string;
+  limit: number;
+  hasMore: boolean;
+  rows: Record<string, string | number>[];
+  durationMs: number;
+  traceId: string;
+}
+
+// --- Agent Execution Trace (v1.1 delta) ---
+export type TraceStatus = "success" | "repaired" | "blocked" | "disliked";
+export type TraceStepStatus = "ok" | "repair" | "blocked";
+export type TraceStepCategory =
+  | "prep"
+  | "retrieval"
+  | "llm"
+  | "ast"
+  | "db"
+  | "summary"
+  | "repair"
+  | "blocked";
+
+export interface TraceSqlDiff {
+  before: string;
+  after: string;
+}
+
+export interface TraceStep {
+  num: number;
+  name: string;
+  category: TraceStepCategory;
+  start: number;
+  dur: number;
+  status: TraceStepStatus;
+  color: string;
+  bizSummary: string;
+  kv: [string, string][];
+  devPayload?: string;
+  sqlDiff?: TraceSqlDiff;
+}
+
+export interface AgentTrace {
+  id: string;
+  time: string;
+  user: string;
+  query: string;
+  track: string;
+  status: TraceStatus;
+  statusLabel: string;
+  totalMs: number;
+  tokensIn: number;
+  tokensOut: number;
+  dlpCount: string;
+  rlsSummary: string;
+  rowsReturned: string;
+  steps: TraceStep[];
+}
+
+// --- Semantic Layer v1.3 (4 Tabs) ---
+export type MetricStatus = "已认证" | "草稿" | "已废弃";
+
+export interface MetricConfusedRef {
+  targetCode: string;
+  targetName: string;
+  diff: string;
+}
+
+export interface MetricSamplePoint {
+  name: string;
+  val: number;
+  target: number;
+}
+
+export interface SemanticMetric {
+  code: string;
+  aliases: string[];
+  name: string;
+  domain: string;
+  domainKey: DomainKey;
+  status: MetricStatus;
+  version: string;
+  noEgress: boolean;
+  unit: string;
+  table: string;
+  timeField: string;
+  timeDesc: string;
+  synonyms: string[];
+  bizDef: string;
+  formula: string;
+  expr: string;
+  defaultFilter: string;
+  dims: string[];
+  owner: string;
+  team: string;
+  updatedAt: string;
+  changeNote: string;
+  replacedBy?: string;
+  confusedWith: MetricConfusedRef[];
+  goldenSqls: ExplorerGoldenSqlRef[];
+  sampleSeries: MetricSamplePoint[];
+}
+
+export type DimensionType = "time" | "hierarchy" | "enum";
+
+export interface DimensionEnumItem {
+  code: string;
+  label: string;
+  alias: string;
+  note: string;
+}
+
+export interface SemanticDimension {
+  code: string;
+  name: string;
+  domain: string;
+  type: DimensionType;
+  table: string;
+  column: string;
+  synonyms: string[];
+  hierarchy: string[];
+  allowGroup: boolean;
+  allowFilter: boolean;
+  pgTrgmLocal: boolean;
+  trgmThreshold: number;
+  noEgressEntity: boolean;
+  desc: string;
+  enumValues: DimensionEnumItem[];
+  linkedMetrics: string[];
+  owner: string;
+  updatedAt: string;
+}
+
+export type BusinessRuleType =
+  | "default_filter"
+  | "metric_policy"
+  | "terminology";
+
+export interface BusinessRule {
+  id: string;
+  name: string;
+  type: BusinessRuleType;
+  domain: string;
+  priority: "P0 强制" | "P1 高" | "P2 中";
+  enabled: boolean;
+  triggers: string[];
+  desc: string;
+  sqlExpr: string;
+  owner: string;
+  updatedAt: string;
+}
+
+export type GoldenSqlSource = "人工录入" | "反馈池晋升";
+export type GoldenSqlStatus = "已验证" | "待复核";
+
+export interface GoldenSqlItem {
+  id: string;
+  question: string;
+  variants: string[];
+  domain: string;
+  domainKey: DomainKey;
+  metricCodes: string[];
+  source: GoldenSqlSource;
+  status: GoldenSqlStatus;
+  hits: number;
+  verifiedAt: string;
+  author: string;
+  sql: string;
+}
+
+// --- Datasources ---
+export type DatasourceCategory = "oltp" | "olap" | "file" | "phase2";
+
+export interface DatasourceItem {
+  id: string;
+  name: string;
+  engine: string;
+  cat: DatasourceCategory;
+  phase: "一期" | "二期规划";
+  status: "在线" | "运行中" | "异步作业";
+  latency: string;
+  host: string;
+  color: string;
+  bg: string;
+  abbr: string;
+  note: string;
+  defaultTable?: string;
+}
+
+export interface DatasourceTestResult {
+  ok: boolean;
+  latency_ms: number;
+  server_version?: string;
+  is_read_only_verified?: boolean;
+  error_message?: string;
+}
+
+// --- Excel Upload ---
+export interface ExcelSchemaColumn {
+  raw: string;
+  clean: string;
+  type: "VARCHAR" | "DATE" | "DECIMAL(18,2)" | "DOUBLE" | "INTEGER";
+  role: "维度" | "指标" | "时间字段";
+  sample: string;
+}
+
+// --- Feedback & Eval ---
+export interface EvalFeedbackItem {
+  id: string;
+  time: string;
+  user: string;
+  query: string;
+  tags: string[];
+  note: string;
+  status: "待复核" | "已转权限组" | "已晋升 Golden SQL";
+  traceId: string;
+}

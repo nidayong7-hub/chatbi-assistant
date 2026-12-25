@@ -1,0 +1,103 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --cb-bg: #F8FAFC;
+  --cb-surface: #FFFFFF;
+  --cb-surface-2: #F1F5F9;
+  --cb-border: #E2E8F0;
+  --cb-border-strong: #CBD5E1;
+
+  --cb-text: #0F172A;
+  --cb-text-2: #334155;
+  --cb-text-3: #64748B;
+  --cb-text-4: #94A3B8;
+
+  --cb-primary: #1D4ED8;
+  --cb-primary-hover: #1E40AF;
+  --cb-primary-soft: #EFF6FF;
+  --cb-primary-border: #BFDBFE;
+
+  --cb-emerald: #047857;
+  --cb-emerald-bg: #ECFDF5;
+  --cb-emerald-border: #A7F3D0;
+
+  --cb-amber: #B45309;
+  --cb-amber-bg: #FFFBEB;
+  --cb-amber-border: #FDE68A;
+
+  --cb-indigo: #3730A3;
+  --cb-indigo-bg: #EEF2FF;
+  --cb-indigo-border: #C7D2FE;
+
+  --cb-purple: #6D28D9;
+  --cb-purple-bg: #F5F3FF;
+  --cb-purple-border: #DDD6FE;
+
+  --cb-rose: #BE123C;
+  --cb-rose-bg: #FFF1F2;
+  --cb-rose-border: #FECDD3;
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+    border-color: var(--cb-border);
+  }
+
+  html,
+  body {
+    height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
+      "Microsoft YaHei", "Noto Sans SC", "Inter", system-ui, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--cb-text);
+    background: var(--cb-bg);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font-family: inherit;
+  }
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #CBD5E1;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94A3B8;
+}
+
+@keyframes pulseSoft {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+.animate-pulse-soft {
+  animation: pulseSoft 1.4s ease-in-out infinite;
+}
+
+@keyframes recomputeFlash {
+  0% { background-color: #A7F3D0; transform: scale(1.04); }
+  100% { background-color: #ECFDF5; transform: scale(1); }
+}
+.animate-recompute-flash {
+  animation: recomputeFlash 0.65s ease-out;
+}

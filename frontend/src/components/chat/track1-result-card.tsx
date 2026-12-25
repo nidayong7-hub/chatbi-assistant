@@ -279,7 +279,8 @@ export function Track1ResultCard({
   feedbackState: "none" | "up" | "down";
   onVoteUp: () => void;
 }) {
-  const { openTraceDrawer, openMetricPopover, copyText } = useApp();
+  const { canViewDevTrace, openTraceDrawer, openMetricPopover, copyText } =
+    useApp();
   const [viewMode, setViewMode] = React.useState<ChartViewMode>("bar");
   const [sqlOpen, setSqlOpen] = React.useState(false);
 
@@ -506,7 +507,9 @@ export function Track1ResultCard({
           <button
             type="button"
             key={recomputeFlashKey}
-            onClick={() => openTraceDrawer(data.traceId, "dev")}
+            onClick={() =>
+              openTraceDrawer(data.traceId, canViewDevTrace ? "dev" : "biz")
+            }
             title="点击查看免 LLM 重算（0 次 LLM 调用）完整链路"
             className={cn(
               "tabular inline-flex cursor-pointer items-center gap-1 rounded-full border border-cb-emerald-border bg-cb-emerald-bg px-2.5 py-[3px] text-[11.5px] font-semibold text-cb-emerald transition hover:bg-emerald-100",

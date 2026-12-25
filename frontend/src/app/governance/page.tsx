@@ -20,7 +20,8 @@ function traceStatusBadge(status: TraceStatus, label: string) {
 }
 
 export default function GovernancePage() {
-  const { traces, upsertTrace, openTraceDrawer } = useApp();
+  const { user, canViewDevTrace, traces, upsertTrace, openTraceDrawer } =
+    useApp();
   const [statusFilter, setStatusFilter] = React.useState<"all" | TraceStatus>(
     "all"
   );
@@ -32,10 +33,11 @@ export default function GovernancePage() {
   React.useEffect(() => {
     if (USE_MOCK) return;
     let cancelled = false;
+    setLiveTraces([]);
     setLoading(true);
     setLoadError(null);
     api
-      .getTraces()
+      .getTraces({ includeDevFields: canViewDevTrace })
       .then((list) => {
         if (cancelled) return;
         setLiveTraces(list);
@@ -43,6 +45,7 @@ export default function GovernancePage() {
       })
       .catch((err) => {
         if (cancelled) return;
+        setLiveTraces([]);
         setLoadError(
           err instanceof Error ? err.message : "加载审计链路列表失败"
         );
@@ -53,7 +56,7 @@ export default function GovernancePage() {
     return () => {
       cancelled = true;
     };
-  }, [upsertTrace]);
+  }, [canViewDevTrace, upsertTrace, user?.id]);
 
   const traceList = React.useMemo(() => {
     const source = USE_MOCK ? Object.values(traces) : liveTraces;
@@ -69,6 +72,8 @@ export default function GovernancePage() {
     });
   }, [keyword, liveTraces, statusFilter, traces]);
 
+  const targetMode = canViewDevTrace ? "dev" : "biz";
+
   return (
     <div className="flex-1 overflow-y-auto px-5 py-5 sm:px-6">
       <div className="mx-auto max-w-[1280px] space-y-4">
@@ -78,7 +83,9 @@ export default function GovernancePage() {
               权限审计与智能体链路追踪（Langfuse 观测版）
             </h1>
             <p className="mt-1 text-[13px] text-cb-text-3">
-              点击任意查询记录打开双视角链路抽屉：业务视角隐去调试细节，研发排错视角呈现 Langfuse 嵌套 Span 树、LLM Token/DLP 脱敏占位符、SQL 自修复与免 LLM 重算对比。
+              {canViewDevTrace
+                ? "当前为研发/管理员视角：点击任意记录可进入 Langfuse 嵌套 Span 树、LLM Token/DLP 脱敏占位符与 SQL Diff 检查器。"
+                : "当前为业务/分析师视角：已按权限隐藏 Prompt、SQL Diff 与调试载荷，仅展示脱敏业务执行摘要（研发视图仅限 admin/developer/engineer）。"}
             </p>
           </div>
           {USE_MOCK && (
@@ -86,7 +93,9 @@ export default function GovernancePage() {
               <Button
                 variant="trace"
                 size="sm"
-                onClick={() => openTraceDrawer("tr_20251225_74c2e", "dev")}
+                onClick={() =>
+                  openTraceDrawer("tr_20251225_74c2e", targetMode)
+                }
               >
                 <Zap className="h-3.5 w-3.5" />
                 SQL 自修复（3 LLM）
@@ -95,14 +104,18 @@ export default function GovernancePage() {
                 variant="outline"
                 size="sm"
                 className="border-cb-emerald-border bg-cb-emerald-bg text-cb-emerald hover:bg-emerald-100"
-                onClick={() => openTraceDrawer("tr_20251225_recomp", "dev")}
+                onClick={() =>
+                  openTraceDrawer("tr_20251225_recomp", targetMode)
+                }
               >
                 ⚡ 查看免 LLM 重算（0 LLM）
               </Button>
               <Button
                 variant="danger"
                 size="sm"
-                onClick={() => openTraceDrawer("tr_20251225_51b09", "dev")}
+                onClick={() =>
+                  openTraceDrawer("tr_20251225_51b09", targetMode)
+                }
               >
                 <Shield className="h-3.5 w-3.5" />
                 查看越权/DDL拦截
@@ -166,7 +179,7 @@ export default function GovernancePage() {
                     <th className="px-3 py-2 font-semibold">时间 / Trace ID</th>
                     <th className="px-3 py-2 font-semibold">用户</th>
                     <th className="px-3 py-2 font-semibold">提问内容</th>
-                    <th className="px-3 py-2 font-semibold">轨道 / RLS</th>
+                    <th className="px-3 py-2 font-semibold">轨道 / 权限</th>
                     <th className="px-3 py-2 text-center font-semibold">
                       LLM 调用次数
                     </th>
@@ -212,7 +225,9 @@ export default function GovernancePage() {
                               {t.track}
                             </div>
                             <div className="font-mono text-[11px] text-cb-indigo">
-                              {t.rlsSummary}
+                              {canViewDevTrace
+                                ? t.rlsSummary
+                                : "已按角色权限过滤"}
                             </div>
                           </td>
                           <td className="px-3 py-2.5 text-center">
@@ -238,9 +253,9 @@ export default function GovernancePage() {
                             <Button
                               variant="trace"
                               size="xs"
-                              onClick={() => openTraceDrawer(t.id, "dev")}
+                              onClick={() => openTraceDrawer(t.id, targetMode)}
                             >
-                              查看全链路
+                              {canViewDevTrace ? "查看全链路" : "查看业务摘要"}
                             </Button>
                           </td>
                         </tr>

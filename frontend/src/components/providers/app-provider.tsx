@@ -4,6 +4,11 @@ import * as React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { api, USE_MOCK } from "@/lib/api";
 import {
+  canAccessDevTrace,
+  sanitizeTraceForBusinessView,
+  sanitizeTraceMapForUser,
+} from "@/lib/authz";
+import {
   DEMO_USER,
   INITIAL_DATASOURCES,
   INITIAL_EVAL_FEEDBACKS,
@@ -44,6 +49,9 @@ interface AppContextValue {
   setUser: React.Dispatch<React.SetStateAction<UserProfile | null>>;
   authStatus: AuthStatus;
   setAuthStatus: React.Dispatch<React.SetStateAction<AuthStatus>>;
+  canViewDevTrace: boolean;
+  resetUserScopedState: () => void;
+  switchUser: (nextUser: UserProfile | null) => void;
   logout: () => Promise<void>;
 
   datasources: DatasourceItem[];
@@ -103,6 +111,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   // In LIVE mode NEVER initialize with demo user or demo data!
+  // In Mock mode, traces are sanitized strictly by DEMO_USER's role (analyst -> NO dev fields in state!).
   const [user, setUser] = React.useState<UserProfile | null>(
     USE_MOCK ? DEMO_USER : null
   );
@@ -110,26 +119,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     USE_MOCK ? "authenticated" : "loading"
   );
 
-  const [datasources, setDatasources] = React.useState<DatasourceItem[]>(
+  const [datasources, setDatasources] = React.useState<DatasourceItem[]>(() =>
     USE_MOCK ? INITIAL_DATASOURCES : []
   );
-  const [traces, setTraces] = React.useState<Record<string, AgentTrace>>(
-    USE_MOCK ? INITIAL_TRACES : {}
+  const [traces, setTraces] = React.useState<Record<string, AgentTrace>>(() =>
+    USE_MOCK ? sanitizeTraceMapForUser(INITIAL_TRACES, DEMO_USER) : {}
   );
   const [evalFeedbacks, setEvalFeedbacks] = React.useState<EvalFeedbackItem[]>(
-    USE_MOCK ? INITIAL_EVAL_FEEDBACKS : []
+    () => (USE_MOCK ? INITIAL_EVAL_FEEDBACKS : [])
   );
 
-  const [metrics, setMetrics] = React.useState<SemanticMetric[]>(
+  const [metrics, setMetrics] = React.useState<SemanticMetric[]>(() =>
     USE_MOCK ? INITIAL_METRICS : []
   );
-  const [dimensions, setDimensions] = React.useState<SemanticDimension[]>(
+  const [dimensions, setDimensions] = React.useState<SemanticDimension[]>(() =>
     USE_MOCK ? INITIAL_DIMENSIONS : []
   );
-  const [rules, setRules] = React.useState<BusinessRule[]>(
+  const [rules, setRules] = React.useState<BusinessRule[]>(() =>
     USE_MOCK ? INITIAL_RULES : []
   );
-  const [goldenSqls, setGoldenSqls] = React.useState<GoldenSqlItem[]>(
+  const [goldenSqls, setGoldenSqls] = React.useState<GoldenSqlItem[]>(() =>
     USE_MOCK ? INITIAL_GOLDEN_SQLS : []
   );
 
@@ -144,6 +153,69 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
   const [toasts, setToasts] = React.useState<ToastItem[]>([]);
   const toastSeq = React.useRef(1);
+  const prevUserIdRef = React.useRef<string | null>(
+    USE_MOCK ? DEMO_USER.id : null
+  );
+
+  const canViewDevTrace = React.useMemo(() => canAccessDevTrace(user), [user]);
+
+  const resetUserScopedState = React.useCallback(() => {
+    setDatasources([]);
+    setTraces({});
+    setEvalFeedbacks([]);
+    setMetrics([]);
+    setDimensions([]);
+    setRules([]);
+    setGoldenSqls([]);
+    setTraceDrawerId(null);
+    setTraceDrawerInitialMode("biz");
+    setMetricPopover(null);
+    setMetricDrawerCode(null);
+    queryClient.clear();
+  }, [queryClient]);
+
+  const switchUser = React.useCallback(
+    (nextUser: UserProfile | null) => {
+      // Always wipe previous user's scoped state and cache BEFORE switching
+      resetUserScopedState();
+      prevUserIdRef.current = nextUser?.id ?? null;
+
+      if (!nextUser) {
+        setUser(null);
+        setAuthStatus("unauthenticated");
+        return;
+      }
+
+      setUser(nextUser);
+      setAuthStatus("authenticated");
+
+      if (USE_MOCK) {
+        setDatasources(INITIAL_DATASOURCES);
+        setTraces(sanitizeTraceMapForUser(INITIAL_TRACES, nextUser));
+        setEvalFeedbacks(INITIAL_EVAL_FEEDBACKS);
+        setMetrics(INITIAL_METRICS);
+        setDimensions(INITIAL_DIMENSIONS);
+        setRules(INITIAL_RULES);
+        setGoldenSqls(INITIAL_GOLDEN_SQLS);
+      }
+    },
+    [resetUserScopedState]
+  );
+
+  // Guard against direct setUser() changes across different account IDs
+  React.useEffect(() => {
+    const nextId = user?.id ?? null;
+    if (prevUserIdRef.current !== nextId) {
+      prevUserIdRef.current = nextId;
+      if (!USE_MOCK) {
+        resetUserScopedState();
+      } else if (user) {
+        setTraces(sanitizeTraceMapForUser(INITIAL_TRACES, user));
+      } else {
+        resetUserScopedState();
+      }
+    }
+  }, [resetUserScopedState, user]);
 
   // Restore server session in LIVE mode via POST /auth/refresh + GET /auth/me
   React.useEffect(() => {
@@ -154,35 +226,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         await api.refreshSession();
         const profile = await api.getMe();
         if (!cancelled) {
-          setUser(profile);
-          setAuthStatus("authenticated");
+          switchUser(profile);
         }
       } catch {
         if (!cancelled) {
-          setUser(null);
-          setAuthStatus("unauthenticated");
+          switchUser(null);
         }
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [switchUser]);
 
   const logout = React.useCallback(async () => {
     try {
       await api.logout();
     } finally {
       if (USE_MOCK) {
-        setUser(DEMO_USER);
-        setAuthStatus("authenticated");
+        switchUser(DEMO_USER);
       } else {
-        setUser(null);
-        setAuthStatus("unauthenticated");
-        queryClient.clear();
+        switchUser(null);
       }
     }
-  }, [queryClient]);
+  }, [switchUser]);
 
   const toast = React.useCallback((message: string) => {
     const id = toastSeq.current++;
@@ -202,9 +269,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [toast]
   );
 
-  const upsertTrace = React.useCallback((trace: AgentTrace) => {
-    setTraces((prev) => ({ ...prev, [trace.id]: trace }));
-  }, []);
+  // Always sanitize before storing in client state when current role lacks dev privilege
+  const upsertTrace = React.useCallback(
+    (trace: AgentTrace) => {
+      const safeTrace = canAccessDevTrace(user)
+        ? trace
+        : sanitizeTraceForBusinessView(trace);
+      setTraces((prev) => ({ ...prev, [safeTrace.id]: safeTrace }));
+    },
+    [user]
+  );
 
   const getMetricByCode = React.useCallback(
     (codeOrAlias: string) => {
@@ -261,10 +335,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const openTraceDrawer = React.useCallback(
     (id: string, mode: TraceViewMode = "biz") => {
-      setTraceDrawerInitialMode(mode);
+      setTraceDrawerInitialMode(canAccessDevTrace(user) ? mode : "biz");
       setTraceDrawerId(id);
     },
-    []
+    [user]
   );
 
   const value: AppContextValue = {
@@ -272,6 +346,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setUser,
     authStatus,
     setAuthStatus,
+    canViewDevTrace,
+    resetUserScopedState,
+    switchUser,
     logout,
     datasources,
     setDatasources,

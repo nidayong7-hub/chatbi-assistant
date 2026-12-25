@@ -11,6 +11,7 @@ import {
   Lock,
   Plus,
   Shield,
+  XCircle,
   Zap,
 } from "lucide-react";
 import { useApp } from "@/components/providers/app-provider";
@@ -38,7 +39,7 @@ const DEFAULT_PORTS: Record<string, string> = {
 
 export default function DatasourcesPage() {
   const router = useRouter();
-  const { datasources, setDatasources, toast } = useApp();
+  const { user, datasources, setDatasources, toast } = useApp();
   const [catFilter, setCatFilter] = React.useState<"all" | DatasourceCategory>(
     "all"
   );
@@ -64,10 +65,39 @@ export default function DatasourcesPage() {
   const [formError, setFormError] = React.useState<string | null>(null);
   const [testResult, setTestResult] =
     React.useState<DatasourceTestResult | null>(null);
+  const [verifiedFingerprint, setVerifiedFingerprint] = React.useState<
+    string | null
+  >(null);
 
+  const formFingerprint = React.useMemo(
+    () =>
+      JSON.stringify([
+        dsType,
+        dsName.trim(),
+        dsHost.trim(),
+        dsPort.trim(),
+        dsDb.trim(),
+        dsUser.trim(),
+        dsPassword,
+      ]),
+    [dsDb, dsHost, dsName, dsPassword, dsPort, dsType, dsUser]
+  );
+
+  // Strictly require BOTH ok === true AND is_read_only_verified === true for current config
+  const isCurrentConfigVerified =
+    testResult?.ok === true &&
+    testResult?.is_read_only_verified === true &&
+    verifiedFingerprint === formFingerprint;
+
+  // Clear stale datasources and form verification whenever account identity changes
   React.useEffect(() => {
+    setTestResult(null);
+    setVerifiedFingerprint(null);
+    setFormError(null);
+    setDrawerOpen(false);
     if (USE_MOCK) return;
     let cancelled = false;
+    setDatasources([]);
     setLoading(true);
     setLoadError(null);
     setBackendUnavailable(false);
@@ -78,6 +108,8 @@ export default function DatasourcesPage() {
       })
       .catch((err) => {
         if (cancelled) return;
+        // Ensure zero residual datasources from any previous account on 403/error
+        setDatasources([]);
         if (isEndpointUnavailable(err)) {
           setBackendUnavailable(true);
         }
@@ -91,7 +123,12 @@ export default function DatasourcesPage() {
     return () => {
       cancelled = true;
     };
-  }, [setDatasources]);
+  }, [setDatasources, user?.id]);
+
+  const invalidateVerification = () => {
+    setTestResult(null);
+    setVerifiedFingerprint(null);
+  };
 
   const filtered = React.useMemo(() => {
     if (catFilter === "all") return datasources;
@@ -111,13 +148,26 @@ export default function DatasourcesPage() {
   });
 
   const handleTest = async () => {
+    if (!dsHost.trim() || !dsDb.trim() || !dsUser.trim()) {
+      setFormError("请先填写内网主机、数据库和只读用户名后再测试连接");
+      return;
+    }
+    const testedFingerprint = formFingerprint;
     setTesting(true);
     setTestResult(null);
+    setVerifiedFingerprint(null);
     setFormError(null);
     try {
       const res = await api.testDatasourceConnection(buildPayload());
       setTestResult(res);
+      if (res.ok === true && res.is_read_only_verified === true) {
+        setVerifiedFingerprint(testedFingerprint);
+      } else {
+        setVerifiedFingerprint(null);
+      }
     } catch (err) {
+      setTestResult(null);
+      setVerifiedFingerprint(null);
       setFormError(
         isEndpointUnavailable(err)
           ? "后端数据源连通测试端点 (/api/v1/datasources/test) 尚未就绪"
@@ -135,13 +185,19 @@ export default function DatasourcesPage() {
       setFormError("请完整填写数据源名称、内网主机、数据库和只读用户名");
       return;
     }
+    if (!isCurrentConfigVerified) {
+      setFormError(
+        "当前配置尚未通过只读权限校验：请先点击「测试连接与只读权限」并确保连接成功且只读已验证"
+      );
+      return;
+    }
     setSaving(true);
     setFormError(null);
     try {
       const saved = await api.createDatasource(buildPayload());
       setDatasources((prev) => [saved, ...prev]);
       setDrawerOpen(false);
-      setTestResult(null);
+      invalidateVerification();
       setDsPassword("");
       toast(`已加密保存数据源「${saved.name}」`);
     } catch (err) {
@@ -161,10 +217,16 @@ export default function DatasourcesPage() {
   const handleProbeExisting = async (id: string, name: string) => {
     try {
       const res = await api.testExistingDatasource(id);
-      if (res.ok) {
-        toast(`${name} 只读连通检测通过（${res.latency_ms}ms）`);
+      if (res.ok !== true) {
+        toast(
+          `${name} 连接失败：${res.error_message ?? "后端未返回成功标志"}`
+        );
+      } else if (res.is_read_only_verified !== true) {
+        toast(
+          `${name} 已连接（${res.latency_ms}ms），但只读权限未验证，请联系管理员核查`
+        );
       } else {
-        toast(`${name} 连通异常：${res.error_message ?? "未知错误"}`);
+        toast(`${name} 只读校验通过（${res.latency_ms}ms）`);
       }
     } catch (err) {
       toast(
@@ -203,7 +265,7 @@ export default function DatasourcesPage() {
               }
               onClick={() => {
                 setFormError(null);
-                setTestResult(null);
+                invalidateVerification();
                 setDrawerOpen(true);
               }}
             >
@@ -225,7 +287,7 @@ export default function DatasourcesPage() {
 
         {loadError && !backendUnavailable && (
           <div className="mb-4 rounded-lg border border-cb-rose-border bg-cb-rose-bg px-3.5 py-2.5 text-[12.5px] text-rose-900">
-            加载数据源失败：{loadError}
+            加载数据源失败（已清空本地缓存以避免账号间串数据）：{loadError}
           </div>
         )}
 
@@ -301,6 +363,8 @@ export default function DatasourcesPage() {
           <div className="rounded-[12px] border border-dashed border-cb-border-strong bg-cb-surface py-12 text-center text-[13px] text-cb-text-3">
             {backendUnavailable
               ? "后端数据源管理端点尚未落地，暂无可展示记录"
+              : loadError
+              ? "当前账号无法获取数据源列表，未展示任何缓存记录"
               : "暂无匹配的数据源"}
           </div>
         ) : (
@@ -380,7 +444,16 @@ export default function DatasourcesPage() {
       </div>
 
       {/* New Datasource Drawer */}
-      <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
+      <Sheet
+        open={drawerOpen}
+        onOpenChange={(open) => {
+          setDrawerOpen(open);
+          if (!open) {
+            setFormError(null);
+            invalidateVerification();
+          }
+        }}
+      >
         <SheetContent widthClass="w-[460px]" aria-describedby={undefined}>
           <SheetHeader>
             <SheetTitle className="text-[15px] font-semibold text-cb-text">
@@ -393,7 +466,7 @@ export default function DatasourcesPage() {
               <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cb-amber" />
               <div>
                 <strong>只读账号强提醒：</strong>请配置仅含{" "}
-                <code className="font-mono">SELECT</code> 权限的只读账号，AST 网关同时在 SQL 层拦截全部写操作。
+                <code className="font-mono">SELECT</code> 权限的只读账号；保存前必须通过当前配置的连接与只读权限校验。
               </div>
             </div>
             <div className="mb-4 flex items-start gap-2 rounded-lg border border-cb-indigo-border bg-cb-indigo-bg px-3 py-2 text-[12px] text-indigo-950">
@@ -414,6 +487,7 @@ export default function DatasourcesPage() {
                     const next = e.target.value;
                     setDsType(next);
                     setDsPort(DEFAULT_PORTS[next] ?? "5432");
+                    invalidateVerification();
                   }}
                   className="w-full rounded-[7px] border border-cb-border-strong bg-cb-surface px-2.5 py-1.5 outline-none focus:border-cb-primary"
                 >
@@ -429,7 +503,10 @@ export default function DatasourcesPage() {
                 </label>
                 <input
                   value={dsName}
-                  onChange={(e) => setDsName(e.target.value)}
+                  onChange={(e) => {
+                    setDsName(e.target.value);
+                    invalidateVerification();
+                  }}
                   className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 outline-none focus:border-cb-primary"
                 />
               </div>
@@ -440,7 +517,10 @@ export default function DatasourcesPage() {
                   </label>
                   <input
                     value={dsHost}
-                    onChange={(e) => setDsHost(e.target.value)}
+                    onChange={(e) => {
+                      setDsHost(e.target.value);
+                      invalidateVerification();
+                    }}
                     className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 font-mono text-[12.5px] outline-none focus:border-cb-primary"
                   />
                 </div>
@@ -450,7 +530,10 @@ export default function DatasourcesPage() {
                   </label>
                   <input
                     value={dsPort}
-                    onChange={(e) => setDsPort(e.target.value)}
+                    onChange={(e) => {
+                      setDsPort(e.target.value);
+                      invalidateVerification();
+                    }}
                     className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 font-mono text-[12.5px] outline-none focus:border-cb-primary"
                   />
                 </div>
@@ -462,7 +545,10 @@ export default function DatasourcesPage() {
                   </label>
                   <input
                     value={dsDb}
-                    onChange={(e) => setDsDb(e.target.value)}
+                    onChange={(e) => {
+                      setDsDb(e.target.value);
+                      invalidateVerification();
+                    }}
                     className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 font-mono text-[12.5px] outline-none focus:border-cb-primary"
                   />
                 </div>
@@ -472,7 +558,10 @@ export default function DatasourcesPage() {
                   </label>
                   <input
                     value={dsUser}
-                    onChange={(e) => setDsUser(e.target.value)}
+                    onChange={(e) => {
+                      setDsUser(e.target.value);
+                      invalidateVerification();
+                    }}
                     className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 font-mono text-[12.5px] outline-none focus:border-cb-primary"
                   />
                 </div>
@@ -484,7 +573,10 @@ export default function DatasourcesPage() {
                 <input
                   type="password"
                   value={dsPassword}
-                  onChange={(e) => setDsPassword(e.target.value)}
+                  onChange={(e) => {
+                    setDsPassword(e.target.value);
+                    invalidateVerification();
+                  }}
                   className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 outline-none focus:border-cb-primary"
                 />
               </div>
@@ -496,19 +588,50 @@ export default function DatasourcesPage() {
                 </div>
               )}
 
-              {testResult && (
+              {/* Strict 3-state connection & read-only verification display */}
+              {testResult && testResult.ok !== true && (
+                <div className="flex items-start gap-2 rounded-lg border border-cb-rose-border bg-cb-rose-bg px-3 py-2 text-[12px] text-rose-900">
+                  <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-cb-rose" />
+                  <div>
+                    <strong>连接失败：</strong>
+                    {testResult.error_message ??
+                      "目标数据库无法连接或认证失败（已阻止保存）"}
+                  </div>
+                </div>
+              )}
+
+              {testResult &&
+                testResult.ok === true &&
+                testResult.is_read_only_verified !== true && (
+                  <div className="flex items-start gap-2 rounded-lg border border-cb-amber-border bg-cb-amber-bg px-3 py-2 text-[12px] text-amber-950">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-cb-amber" />
+                    <div>
+                      <strong>已连接但只读未验证：</strong>
+                      {testResult.server_version
+                        ? `${testResult.server_version} · `
+                        : ""}
+                      延迟{" "}
+                      <span className="tabular font-semibold">
+                        {testResult.latency_ms}ms
+                      </span>{" "}
+                      。后端未确认该账号为只读权限，已禁止保存。
+                    </div>
+                  </div>
+                )}
+
+              {isCurrentConfigVerified && testResult && (
                 <div className="flex items-start gap-2 rounded-lg border border-cb-emerald-border bg-cb-emerald-bg px-3 py-2 text-[12px] text-emerald-950">
                   <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-cb-emerald" />
                   <div>
-                    <strong>连通与只读校验通过：</strong>
-                    {testResult.server_version} · 延迟{" "}
+                    <strong>只读校验通过：</strong>
+                    {testResult.server_version
+                      ? `${testResult.server_version} · `
+                      : ""}
+                    延迟{" "}
                     <span className="tabular font-semibold">
                       {testResult.latency_ms}ms
                     </span>{" "}
-                    ·{" "}
-                    {testResult.is_read_only_verified
-                      ? "已确认只读权限"
-                      : "等待权限复核"}
+                    · 已确认只读权限，可加密保存。
                   </div>
                 </div>
               )}
@@ -516,10 +639,22 @@ export default function DatasourcesPage() {
           </div>
 
           <div className="flex items-center justify-end gap-2 border-t border-cb-border bg-[#FAFBFD] px-[18px] py-3">
-            <Button variant="outline" disabled={testing || saving} onClick={handleTest}>
+            <Button
+              variant="outline"
+              disabled={testing || saving}
+              onClick={handleTest}
+            >
               {testing ? "检测中..." : "测试连接与只读权限"}
             </Button>
-            <Button disabled={saving || testing} onClick={handleSave}>
+            <Button
+              disabled={saving || testing || !isCurrentConfigVerified}
+              title={
+                !isCurrentConfigVerified
+                  ? "请先测试当前配置并通过只读权限校验后再保存"
+                  : undefined
+              }
+              onClick={handleSave}
+            >
               {saving ? "保存中..." : "加密并保存"}
             </Button>
           </div>

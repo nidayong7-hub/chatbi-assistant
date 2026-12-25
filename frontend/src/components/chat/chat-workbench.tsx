@@ -86,7 +86,8 @@ interface LiveStreamMessage {
 
 export function ChatWorkbench() {
   const searchParams = useSearchParams();
-  const { openTraceDrawer, openMetricPopover, toast } = useApp();
+  const { user, canViewDevTrace, openTraceDrawer, openMetricPopover, toast } =
+    useApp();
 
   const [domain, setDomain] = React.useState<DomainKey>("sales");
   const [anchoredTable, setAnchoredTable] = React.useState<string | null>(null);
@@ -355,6 +356,19 @@ export function ChatWorkbench() {
     }
   }, [runLiveAsk, searchParams, toast]);
 
+  // Reset chat session & streamed messages whenever authenticated user changes
+  const prevChatUserRef = React.useRef<string | null>(user?.id ?? null);
+  React.useEffect(() => {
+    const nextId = user?.id ?? null;
+    if (prevChatUserRef.current !== nextId) {
+      prevChatUserRef.current = nextId;
+      setLiveMessages([]);
+      setAnchoredTable(null);
+      setLiveSessionId(USE_MOCK ? "sess-demo-001" : null);
+      setFeedbackState("none");
+    }
+  }, [user?.id]);
+
   const currentDomain = DOMAINS[domain];
 
   const resetDemoSession = () => {
@@ -449,7 +463,12 @@ export function ChatWorkbench() {
               </button>
               <button
                 type="button"
-                onClick={() => openTraceDrawer("tr_20251225_51b09", "dev")}
+                onClick={() =>
+                  openTraceDrawer(
+                    "tr_20251225_51b09",
+                    canViewDevTrace ? "dev" : "biz"
+                  )
+                }
                 className="mb-0.5 flex w-full items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-cb-text-2 hover:bg-cb-surface-2"
               >
                 <span className="truncate">⚠ 越权与 DDL 拦截演练</span>
@@ -711,10 +730,15 @@ export function ChatWorkbench() {
                       <Button
                         variant="trace"
                         size="xs"
-                        onClick={() => openTraceDrawer(msg.traceId!, "dev")}
+                        onClick={() =>
+                          openTraceDrawer(
+                            msg.traceId!,
+                            canViewDevTrace ? "dev" : "biz"
+                          )
+                        }
                       >
                         <Zap className="h-3 w-3" />
-                        Langfuse 执行链路
+                        {canViewDevTrace ? "Langfuse 执行链路" : "执行链路摘要"}
                       </Button>
                     )}
                   </div>

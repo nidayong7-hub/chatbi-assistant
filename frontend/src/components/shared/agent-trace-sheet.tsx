@@ -25,34 +25,17 @@ import {
 } from "@/components/shared/langfuse-span-inspector";
 import { useApp, type TraceViewMode } from "@/components/providers/app-provider";
 import { api, USE_MOCK } from "@/lib/api";
+import {
+  canAccessDevTrace,
+  sanitizeTraceForBusinessView,
+} from "@/lib/authz";
 import { cn } from "@/lib/utils";
-import type { AgentTrace, TraceSpan, TraceStatus, UserProfile } from "@/types/contracts";
+import type { AgentTrace, TraceSpan, TraceStatus } from "@/types/contracts";
 
 function statusBadgeVariant(status: TraceStatus) {
   if (status === "success" || status === "recompute") return "emerald" as const;
   if (status === "repaired") return "amber" as const;
   return "rose" as const;
-}
-
-function canAccessDevTrace(user: UserProfile | null): boolean {
-  if (!user) return false;
-  const roles = (user.roles ?? []).map((r) => r.toLowerCase());
-  const isPrivileged = roles.some((r) =>
-    [
-      "admin",
-      "developer",
-      "engineer",
-      "security_auditor",
-      "auditor",
-      "superadmin",
-      "owner",
-    ].includes(r)
-  );
-  if (isPrivileged) return true;
-  // Strictly lock viewer role out of dev trace view / SQL Diff / raw payloads
-  if (roles.includes("viewer")) return false;
-  // In mock mode allow regional_manager/analyst demo user to inspect Langfuse view
-  return USE_MOCK;
 }
 
 function computeLatencyBreakdown(trace: AgentTrace) {
@@ -166,6 +149,12 @@ export function AgentTraceSheet() {
   }, [allowDev, traceDrawerId, traceDrawerInitialMode]);
 
   React.useEffect(() => {
+    setLiveTrace(null);
+    setLoadError(null);
+    setLoading(false);
+  }, [user?.id]);
+
+  React.useEffect(() => {
     if (!traceDrawerId) {
       setLiveTrace(null);
       setLoadError(null);
@@ -179,19 +168,23 @@ export function AgentTraceSheet() {
     let cancelled = false;
     setLoading(true);
     setLoadError(null);
+    setLiveTrace(null);
     api
-      .getTraceById(traceDrawerId)
+      .getTraceById(traceDrawerId, { includeDevFields: allowDev })
       .then((res) => {
         if (cancelled) return;
         if (res) {
-          setLiveTrace(res);
-          upsertTrace(res);
+          const safe = allowDev ? res : sanitizeTraceForBusinessView(res);
+          setLiveTrace(safe);
+          upsertTrace(safe);
         } else {
+          setLiveTrace(null);
           setLoadError("未找到对应执行链路记录");
         }
       })
       .catch((err) => {
         if (cancelled) return;
+        setLiveTrace(null);
         setLoadError(
           err instanceof Error ? err.message : "查询执行链路失败"
         );
@@ -202,13 +195,17 @@ export function AgentTraceSheet() {
     return () => {
       cancelled = true;
     };
-  }, [traceDrawerId, upsertTrace]);
+  }, [allowDev, traceDrawerId, upsertTrace, user?.id]);
 
-  const trace: AgentTrace | null = traceDrawerId
+  const rawTrace: AgentTrace | null = traceDrawerId
     ? USE_MOCK
       ? traces[traceDrawerId] ?? null
-      : liveTrace ?? traces[traceDrawerId] ?? null
+      : liveTrace
     : null;
+  const trace: AgentTrace | null = React.useMemo(() => {
+    if (!rawTrace) return null;
+    return allowDev ? rawTrace : sanitizeTraceForBusinessView(rawTrace);
+  }, [allowDev, rawTrace]);
 
   React.useEffect(() => {
     if (!trace) return;
@@ -374,7 +371,7 @@ export function AgentTraceSheet() {
               </button>
             ) : (
               <span
-                title="当前角色（如 viewer）无研发排错权限，已锁定为业务脱敏视角，不展示 SQL Diff 或调试载荷"
+                title="仅 admin / developer / engineer 等授权角色可访问研发排错视图；当前角色已锁定为业务脱敏视角，不保留或展示 Prompt、SQL Diff 或原始调试载荷"
                 className="inline-flex cursor-not-allowed items-center gap-1 rounded-md px-2.5 py-1 text-[11.5px] text-cb-text-4"
               >
                 <Lock className="h-3 w-3" />

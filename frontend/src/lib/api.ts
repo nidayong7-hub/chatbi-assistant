@@ -3,6 +3,11 @@
 // Default API_BASE_URL is same-origin "/api/v1" for Nginx/Compose deployment.
 // ============================================================================
 import {
+  sanitizeBusinessText,
+  sanitizeTraceForBusinessView,
+} from "@/lib/authz";
+import {
+  DEMO_DEV_USER,
   DEMO_USER,
   EXCLUDE_META,
   EXPLORER_TABLES,
@@ -358,15 +363,21 @@ function formatTraceStatus(
 }
 
 export function normalizeAuditTraceDetail(
-  raw: BackendAuditTraceDetail | AgentTrace
+  raw: BackendAuditTraceDetail | AgentTrace,
+  opts?: { includeDevFields?: boolean }
 ): AgentTrace {
+  const includeDevFields = opts?.includeDevFields === true;
+
   if (!("trace" in raw)) {
     // Already normalized AgentTrace shape
     const existingSpans = raw.spans ?? [];
     const llmCount =
       raw.llmCount ??
       existingSpans.filter((s) => (s.type ?? s.span_kind) === "LLM").length;
-    return { ...raw, llmCount };
+    const normalized: AgentTrace = { ...raw, llmCount };
+    return includeDevFields
+      ? normalized
+      : sanitizeTraceForBusinessView(normalized);
   }
 
   const tr = raw.trace;
@@ -409,16 +420,18 @@ export function normalizeAuditTraceDetail(
     const isLlm = kind === "LLM";
     if (isLlm) llmSeq += 1;
 
-    const dlpMasks = s.dlp_masks ?? [];
+    const dlpMasks = includeDevFields ? s.dlp_masks ?? [] : undefined;
     const outputStr =
-      typeof s.output_payload === "string"
+      !includeDevFields
+        ? undefined
+        : typeof s.output_payload === "string"
         ? s.output_payload
         : s.output_payload !== undefined
         ? JSON.stringify(s.output_payload, null, 2)
         : undefined;
 
     const sqlDiff =
-      s.before_sql || s.after_sql
+      includeDevFields && (s.before_sql || s.after_sql)
         ? {
             before: s.before_sql ?? tr.generated_sql ?? "",
             after: s.after_sql ?? tr.guarded_sql ?? "",
@@ -426,7 +439,7 @@ export function normalizeAuditTraceDetail(
         : undefined;
 
     const dbMeta =
-      kind === "DB"
+      includeDevFields && kind === "DB"
         ? {
             engine: tr.dialect ?? "Read-Only DB",
             conn: "backend_ro_pool",
@@ -441,6 +454,10 @@ export function normalizeAuditTraceDetail(
           }
         : undefined;
 
+    const safeSummary = includeDevFields
+      ? s.summary ?? s.error_message ?? `${kind} 阶段执行完成`
+      : sanitizeBusinessText(s.summary ?? `${kind} 阶段执行完成`);
+
     return {
       id,
       parentId: s.parent_step_id ?? null,
@@ -453,32 +470,36 @@ export function normalizeAuditTraceDetail(
       dur,
       status,
       badgeText: isLlm ? undefined : s.error_code ?? undefined,
-      summary: s.summary ?? s.error_message ?? `${kind} 阶段执行完成`,
+      summary: safeSummary,
       llmSeq: isLlm ? llmSeq : undefined,
-      model: s.model_name ?? undefined,
-      temperature: s.temperature ?? undefined,
-      maxTokens: s.max_tokens ?? undefined,
-      ttft: s.ttft_ms ?? undefined,
-      tokensIn: isLlm ? tokensIn : 0,
-      tokensOut: isLlm ? tokensOut : 0,
+      model: includeDevFields ? s.model_name ?? undefined : undefined,
+      temperature: includeDevFields ? s.temperature ?? undefined : undefined,
+      maxTokens: includeDevFields ? s.max_tokens ?? undefined : undefined,
+      ttft: includeDevFields ? s.ttft_ms ?? undefined : undefined,
+      tokensIn: includeDevFields && isLlm ? tokensIn : 0,
+      tokensOut: includeDevFields && isLlm ? tokensOut : 0,
       cost:
-        s.cost_usd !== null && s.cost_usd !== undefined
+        includeDevFields && s.cost_usd !== null && s.cost_usd !== undefined
           ? typeof s.cost_usd === "number"
             ? `$${s.cost_usd.toFixed(4)}`
             : String(s.cost_usd)
           : undefined,
       dlpMasks,
-      messages: s.messages,
-      outputFormat: s.output_format,
+      messages: includeDevFields ? s.messages : undefined,
+      outputFormat: includeDevFields ? s.output_format : undefined,
       output: outputStr,
       sqlDiff,
       dbMeta,
-      rawAttrs: s.attributes ?? {},
+      rawAttrs: includeDevFields ? s.attributes ?? {} : undefined,
     };
   });
 
-  // Fallback synthetic root/guardrail spans if backend returned flat trace without steps
-  if (spans.length === 0 && (tr.generated_sql || tr.guarded_sql)) {
+  // Fallback synthetic root/guardrail spans ONLY for privileged dev view
+  if (
+    includeDevFields &&
+    spans.length === 0 &&
+    (tr.generated_sql || tr.guarded_sql)
+  ) {
     spans.push({
       id: `${tr.id}_gr`,
       parentId: null,
@@ -500,7 +521,7 @@ export function normalizeAuditTraceDetail(
 
   const steps: TraceStep[] = spans.map((sp, idx) => ({
     id: sp.id,
-    parent_step_id: sp.parent_step_id,
+    parent_step_id: includeDevFields ? sp.parent_step_id : undefined,
     span_kind: sp.type,
     num: idx + 1,
     name: sp.name,
@@ -515,8 +536,8 @@ export function normalizeAuditTraceDetail(
       ["类型", sp.type === "LLM" ? "模型规划" : "本地确定性执行"],
       ["耗时", `${sp.dur} ms`],
     ],
-    devPayload: sp.output,
-    sqlDiff: sp.sqlDiff,
+    devPayload: includeDevFields ? sp.output : undefined,
+    sqlDiff: includeDevFields ? sp.sqlDiff : undefined,
   }));
 
   const tokensIn =
@@ -544,7 +565,7 @@ export function normalizeAuditTraceDetail(
     ? new Date(tr.created_at).toLocaleTimeString("zh-CN", { hour12: false })
     : "—";
 
-  return {
+  const fullTrace: AgentTrace = {
     id: tr.id,
     time: timeStr,
     user: tr.user_name ?? tr.user_id ?? "未知用户",
@@ -577,6 +598,10 @@ export function normalizeAuditTraceDetail(
     repairHistory: repairs,
     egressAuditsSummary: egress,
   };
+
+  return includeDevFields
+    ? fullTrace
+    : sanitizeTraceForBusinessView(fullTrace);
 }
 
 // ============================================================================
@@ -597,11 +622,15 @@ export const api = {
     await delay(280);
     const token = "mock-jwt-access-token";
     setAccessToken(token);
+    const lower = (payload.username ?? "").toLowerCase();
+    const isDevDemo =
+      lower === "lin_dev" || lower === "lin@company.internal" || lower === "admin";
+    const baseUser = isDevDemo ? DEMO_DEV_USER : DEMO_USER;
     return {
       access_token: token,
       token_type: "bearer",
       expires_in: 900,
-      user: { ...DEMO_USER, email: payload.username || DEMO_USER.email },
+      user: { ...baseUser, email: payload.username || baseUser.email },
     };
   },
 
@@ -711,28 +740,84 @@ export const api = {
       }
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
+      const VALID_DONE_STATUSES = new Set([
+        "completed",
+        "clarification_required",
+        "async_submitted",
+        "failed",
+      ]);
       let buffer = "";
+      let sawValidDone = false;
+
+      const parseFrame = (chunk: string): ChatSSEEvent | null => {
+        if (!chunk.trim()) return null;
+        let currentEvent = "message";
+        const dataLines: string[] = [];
+        for (const rawLine of chunk.split("\n")) {
+          if (rawLine.startsWith(":")) continue; // SSE comment / keepalive
+          if (rawLine.startsWith("event:")) {
+            currentEvent = rawLine.slice(6).trim();
+          } else if (rawLine.startsWith("data:")) {
+            dataLines.push(rawLine.slice(5).trimStart());
+          }
+        }
+        if (dataLines.length === 0) return null;
+        const rawData = dataLines.join("\n");
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(rawData) as Record<string, unknown>;
+        } catch {
+          return {
+            event: "error",
+            code: "SSE_PARSE_ERROR",
+            detail: "流式事件 JSON 解析失败，已中止展示不完整结果。",
+            request_id: "client_sse_parse",
+          };
+        }
+        if (currentEvent === "done") {
+          const st = String(parsed.status ?? "");
+          if (!VALID_DONE_STATUSES.has(st)) {
+            return {
+              event: "error",
+              code: "SSE_INVALID_DONE",
+              detail: `收到非法的流式结束状态：${st || "空"}`,
+              request_id: "client_sse_done",
+            };
+          }
+          sawValidDone = true;
+        }
+        return { event: currentEvent, ...parsed } as ChatSSEEvent;
+      };
+
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done) {
+          buffer += decoder.decode();
+          // Normalize CRLF / CR for trailing frame
+          const tail = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+          for (const chunk of tail.split("\n\n")) {
+            const evt = parseFrame(chunk);
+            if (evt) yield evt;
+          }
+          break;
+        }
         buffer += decoder.decode(value, { stream: true });
+        buffer = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
         const parts = buffer.split("\n\n");
         buffer = parts.pop() ?? "";
         for (const chunk of parts) {
-          let currentEvent = "message";
-          let dataLine = "";
-          for (const line of chunk.split("\n")) {
-            if (line.startsWith("event:")) {
-              currentEvent = line.slice(6).trim();
-            } else if (line.startsWith("data:")) {
-              dataLine += line.slice(5).trim();
-            }
-          }
-          if (dataLine) {
-            const parsed = JSON.parse(dataLine);
-            yield { event: currentEvent, ...parsed } as ChatSSEEvent;
-          }
+          const evt = parseFrame(chunk);
+          if (evt) yield evt;
         }
+      }
+
+      if (!sawValidDone && !params.signal?.aborted) {
+        yield {
+          event: "error",
+          code: "SSE_INCOMPLETE_STREAM",
+          detail: "服务端流式连接在收到 done 事件前中断，请重试查询。",
+          request_id: "client_sse_eof",
+        };
       }
       return;
     }
@@ -947,7 +1032,8 @@ export const api = {
   },
 
   // --- Agent Traces (/api/v1/audit/traces) ---
-  async getTraces(): Promise<AgentTrace[]> {
+  async getTraces(opts?: { includeDevFields?: boolean }): Promise<AgentTrace[]> {
+    const includeDevFields = opts?.includeDevFields === true;
     if (!USE_MOCK) {
       const data = await apiFetch<
         | BackendAuditTraceDetail[]
@@ -955,19 +1041,29 @@ export const api = {
         | { items: (BackendAuditTraceDetail | AgentTrace)[] }
       >("/audit/traces");
       const list = Array.isArray(data) ? data : data.items ?? [];
-      return list.map(normalizeAuditTraceDetail);
+      return list.map((item) =>
+        normalizeAuditTraceDetail(item, { includeDevFields })
+      );
     }
-    return Object.values(INITIAL_TRACES);
+    return Object.values(INITIAL_TRACES).map((tr) =>
+      includeDevFields ? tr : sanitizeTraceForBusinessView(tr)
+    );
   },
 
-  async getTraceById(traceId: string): Promise<AgentTrace | null> {
+  async getTraceById(
+    traceId: string,
+    opts?: { includeDevFields?: boolean }
+  ): Promise<AgentTrace | null> {
+    const includeDevFields = opts?.includeDevFields === true;
     if (!USE_MOCK) {
       const data = await apiFetch<BackendAuditTraceDetail | AgentTrace>(
         `/audit/traces/${encodeURIComponent(traceId)}`
       );
-      return normalizeAuditTraceDetail(data);
+      return normalizeAuditTraceDetail(data, { includeDevFields });
     }
-    return INITIAL_TRACES[traceId] ?? null;
+    const found = INITIAL_TRACES[traceId];
+    if (!found) return null;
+    return includeDevFields ? found : sanitizeTraceForBusinessView(found);
   },
 
   // --- Datasources (/api/v1/datasources) ---

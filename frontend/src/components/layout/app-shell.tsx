@@ -41,6 +41,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const {
     user,
     authStatus,
+    canViewDevTrace,
     logout,
     datasources,
     metrics,
@@ -225,11 +226,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <Button
               variant="trace"
               size="sm"
-              onClick={() => openTraceDrawer("tr_20251225_74c2e", "dev")}
-              title="打开 Langfuse 风格研发排错观测视图（含 LLM 调用瀑布树与检查器）"
+              onClick={() =>
+                openTraceDrawer(
+                  "tr_20251225_74c2e",
+                  canViewDevTrace ? "dev" : "biz"
+                )
+              }
+              title={
+                canViewDevTrace
+                  ? "打开 Langfuse 风格研发排错观测视图（含 LLM 调用瀑布树与检查器）"
+                  : "以当前业务分析师身份查看脱敏执行摘要（研发排错视图仅限 admin/developer/engineer）"
+              }
             >
               <Zap className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Langfuse 链路观测</span>
+              <span className="hidden sm:inline">
+                {canViewDevTrace ? "Langfuse 链路观测" : "执行链路摘要"}
+              </span>
             </Button>
           )}
           <Button

@@ -61,7 +61,7 @@ function ClsBadge({ status }: { status: ClsStatus }) {
 export function DataExplorer() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { openMetricDrawer, openMetricPopover, toast } = useApp();
+  const { user, openMetricDrawer, openMetricPopover, toast } = useApp();
 
   // Real datasource list in LIVE mode (no hardcoded "all" / "default")
   const [liveDatasources, setLiveDatasources] = React.useState<DatasourceItem[]>(
@@ -99,10 +99,19 @@ export function DataExplorer() {
   const [previewLoading, setPreviewLoading] = React.useState(false);
   const [previewError, setPreviewError] = React.useState<string | null>(null);
 
-  // 1. Load real datasources in LIVE mode
+  // 1. Load real datasources in LIVE mode (reset completely on user switch or error)
   React.useEffect(() => {
     if (USE_MOCK) return;
     let cancelled = false;
+    setLiveDatasources([]);
+    setSelectedDsId("");
+    setTables([]);
+    setActiveTableId("");
+    setSchemaCols(null);
+    setPreviewResult(null);
+    setTreeError(null);
+    setSchemaError(null);
+    setPreviewError(null);
     setDsLoading(true);
     setDsError(null);
     api
@@ -119,6 +128,10 @@ export function DataExplorer() {
       })
       .catch((err) => {
         if (cancelled) return;
+        setLiveDatasources([]);
+        setSelectedDsId("");
+        setTables([]);
+        setActiveTableId("");
         setDsError(
           err instanceof Error ? err.message : "加载数据源列表失败"
         );
@@ -129,7 +142,7 @@ export function DataExplorer() {
     return () => {
       cancelled = true;
     };
-  }, [searchParams]);
+  }, [searchParams, user?.id]);
 
   // 2. Load table tree when selectedDsId changes
   React.useEffect(() => {

@@ -31,6 +31,22 @@ export const DEMO_USER: UserProfile = {
   last_login_at: "2025-12-25T14:15:00+08:00",
 };
 
+export const DEMO_DEV_USER: UserProfile = {
+  id: "u-9001-lindev",
+  email: "lin@company.internal",
+  username: "lin_dev",
+  display_name: "林工",
+  is_active: true,
+  roles: ["developer", "admin"],
+  attributes_json: {
+    region_code: "ALL",
+    region_name: "全集团",
+    title: "平台研发 / 管理员",
+    entity_ids: ["CN01", "CN02"],
+  },
+  last_login_at: "2025-12-25T14:20:00+08:00",
+};
+
 export const DOMAINS: Record<DomainKey, DomainConfig> = {
   sales: {
     key: "sales",

@@ -3,14 +3,15 @@
 import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, Shield, Terminal } from "lucide-react";
 import { api, USE_MOCK } from "@/lib/api";
+import { DEMO_DEV_USER, DEMO_USER } from "@/lib/mock-data";
 import { useApp } from "@/components/providers/app-provider";
 import { Button } from "@/components/ui/button";
 
 export default function LoginPage() {
   const router = useRouter();
-  const { setUser, setAuthStatus, toast } = useApp();
+  const { switchUser, toast } = useApp();
   const [username, setUsername] = React.useState(
     USE_MOCK ? "wangming@company.internal" : ""
   );
@@ -18,17 +19,17 @@ export default function LoginPage() {
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
 
-  const handleLogin = async (providerLabel?: string) => {
-    if (!username.trim() || !password) {
+  const handleLogin = async (providerLabel?: string, overrideUsername?: string) => {
+    const targetUser = (overrideUsername ?? username).trim();
+    if (!targetUser || !password) {
       setError("请输入用户名/企业邮箱和密码");
       return;
     }
     setLoading(true);
     setError(null);
     try {
-      const res = await api.login({ username: username.trim(), password });
-      setUser(res.user);
-      setAuthStatus("authenticated");
+      const res = await api.login({ username: targetUser, password });
+      switchUser(res.user);
       toast(
         providerLabel
           ? `已通过「${providerLabel}」登录：${res.user.display_name}`
@@ -36,7 +37,7 @@ export default function LoginPage() {
       );
       router.push("/");
     } catch (err) {
-      setAuthStatus("unauthenticated");
+      switchUser(null);
       setError(
         err instanceof Error ? err.message : "登录失败，请检查账号密码或后端连接"
       );
@@ -50,7 +51,7 @@ export default function LoginPage() {
       <div className="flex items-center justify-between gap-2 bg-slate-900 px-5 py-2 text-[12.5px] text-slate-100">
         <span>
           {USE_MOCK
-            ? "当前处于演示模式（支持企业账号与 OIDC / 企微 / 飞书 SSO 交互）"
+            ? "当前处于演示模式（支持切换业务分析师 / 平台研发角色验证权限边界）"
             : "已连接后端鉴权服务 /api/v1/auth/login（HttpOnly Refresh Cookie 会话）"}
         </span>
         {USE_MOCK && (
@@ -102,9 +103,9 @@ export default function LoginPage() {
               </div>
             </div>
             <div className="rounded-[10px] border border-white/10 bg-white/5 p-3.5">
-              <div className="text-[13px] font-semibold">Langfuse 全链路追踪</div>
+              <div className="text-[13px] font-semibold">角色隔离全链路追踪</div>
               <div className="mt-1 text-[12px] text-slate-400">
-                DLP 脱敏 / SQL 改写 / 自修复全透明
+                仅研发/管理员可检视调试载荷
               </div>
             </div>
           </div>
@@ -112,13 +113,59 @@ export default function LoginPage() {
 
         {/* Right Login Form */}
         <div className="grid place-items-center bg-cb-bg p-8">
-          <div className="w-full max-w-[400px] rounded-2xl border border-cb-border bg-cb-surface p-7 shadow-cb-sm">
+          <div className="w-full max-w-[420px] rounded-2xl border border-cb-border bg-cb-surface p-7 shadow-cb-sm">
             <h2 className="text-[20px] font-bold text-cb-text">
               登录智问 BI 工作台
             </h2>
             <p className="mb-4 mt-1 text-[12.5px] text-cb-text-3">
               请使用企业统一身份认证或域账号登录
             </p>
+
+            {USE_MOCK && (
+              <div className="mb-4 rounded-xl border border-cb-border bg-cb-bg p-3">
+                <div className="mb-2 text-[11.5px] font-semibold text-cb-text-2">
+                  演示模式角色快速切换（验证 Trace 权限边界）
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() =>
+                      handleLogin("业务分析师演示身份", DEMO_USER.email)
+                    }
+                    className="flex w-full items-center gap-2 rounded-lg border border-cb-border-strong bg-cb-surface px-3 py-2 text-left text-[12px] hover:border-cb-primary hover:bg-cb-primary-soft"
+                  >
+                    <Shield className="h-4 w-4 shrink-0 text-cb-primary" />
+                    <div>
+                      <div className="font-semibold text-cb-text">
+                        {DEMO_USER.display_name} · 华东大区经理 / 分析师
+                      </div>
+                      <div className="text-[11px] text-cb-text-3">
+                        仅业务脱敏摘要（禁止进入 Langfuse 研发视图）
+                      </div>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() =>
+                      handleLogin("平台研发演示身份", DEMO_DEV_USER.email)
+                    }
+                    className="flex w-full items-center gap-2 rounded-lg border border-purple-200 bg-purple-50/70 px-3 py-2 text-left text-[12px] hover:border-purple-400 hover:bg-purple-50"
+                  >
+                    <Terminal className="h-4 w-4 shrink-0 text-purple-700" />
+                    <div>
+                      <div className="font-semibold text-purple-950">
+                        {DEMO_DEV_USER.display_name} · 平台研发 / 管理员
+                      </div>
+                      <div className="text-[11px] text-purple-700">
+                        含 Langfuse 嵌套 Span 树、Prompt 与 SQL Diff 权限
+                      </div>
+                    </div>
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className="flex flex-col gap-2">
               <button

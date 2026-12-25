@@ -10,18 +10,25 @@ import { Button } from "@/components/ui/button";
 
 export default function LoginPage() {
   const router = useRouter();
-  const { setUser, toast } = useApp();
-  const [username, setUsername] = React.useState("wangming@company.internal");
-  const [password, setPassword] = React.useState("demo-password");
+  const { setUser, setAuthStatus, toast } = useApp();
+  const [username, setUsername] = React.useState(
+    USE_MOCK ? "wangming@company.internal" : ""
+  );
+  const [password, setPassword] = React.useState(USE_MOCK ? "demo-password" : "");
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
 
   const handleLogin = async (providerLabel?: string) => {
+    if (!username.trim() || !password) {
+      setError("请输入用户名/企业邮箱和密码");
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
-      const res = await api.login({ username, password });
+      const res = await api.login({ username: username.trim(), password });
       setUser(res.user);
+      setAuthStatus("authenticated");
       toast(
         providerLabel
           ? `已通过「${providerLabel}」登录：${res.user.display_name}`
@@ -29,6 +36,7 @@ export default function LoginPage() {
       );
       router.push("/");
     } catch (err) {
+      setAuthStatus("unauthenticated");
       setError(
         err instanceof Error ? err.message : "登录失败，请检查账号密码或后端连接"
       );
@@ -43,14 +51,16 @@ export default function LoginPage() {
         <span>
           {USE_MOCK
             ? "当前处于演示模式（支持企业账号与 OIDC / 企微 / 飞书 SSO 交互）"
-            : "已连接后端鉴权服务 /api/v1/auth/login"}
+            : "已连接后端鉴权服务 /api/v1/auth/login（HttpOnly Refresh Cookie 会话）"}
         </span>
-        <Button asChild size="xs" className="bg-blue-600 hover:bg-blue-500">
-          <Link href="/">
-            <ArrowLeft className="h-3.5 w-3.5" />
-            返回问数工作台
-          </Link>
-        </Button>
+        {USE_MOCK && (
+          <Button asChild size="xs" className="bg-blue-600 hover:bg-blue-500">
+            <Link href="/">
+              <ArrowLeft className="h-3.5 w-3.5" />
+              返回问数工作台
+            </Link>
+          </Button>
+        )}
       </div>
 
       <div className="grid flex-1 grid-cols-1 lg:grid-cols-[1.05fr_0.95fr]">
@@ -80,7 +90,7 @@ export default function LoginPage() {
               企业级自然语言 BI 引擎
             </h1>
             <p className="mt-3.5 max-w-[440px] text-[14px] leading-[1.7] text-slate-300">
-              轻量语义层 + sqlglot AST 权限网关 + 全链路执行可观测，确保每一次问数口径清晰、权限受控、明细不离内网。
+              轻量语义层 + sqlglot AST 权限网关 + Langfuse 风格全链路执行可观测，确保每一次问数口径清晰、权限受控、明细不离内网。
             </p>
           </div>
 
@@ -92,9 +102,9 @@ export default function LoginPage() {
               </div>
             </div>
             <div className="rounded-[10px] border border-white/10 bg-white/5 p-3.5">
-              <div className="text-[13px] font-semibold">全链路执行追踪</div>
+              <div className="text-[13px] font-semibold">Langfuse 全链路追踪</div>
               <div className="mt-1 text-[12px] text-slate-400">
-                DLP/SQL 改写/自修复全透明
+                DLP 脱敏 / SQL 改写 / 自修复全透明
               </div>
             </div>
           </div>
@@ -113,36 +123,39 @@ export default function LoginPage() {
             <div className="flex flex-col gap-2">
               <button
                 type="button"
-                disabled={loading}
-                onClick={() => handleLogin("企业微信 SSO")}
-                className="flex w-full items-center justify-center gap-2 rounded-lg border border-cb-border-strong bg-cb-surface px-3 py-2 text-[13px] font-medium hover:border-cb-primary hover:bg-cb-surface-2"
+                disabled={loading || !USE_MOCK}
+                title={USE_MOCK ? undefined : "SSO 端点尚未在后端启用"}
+                onClick={() => USE_MOCK && handleLogin("企业微信 SSO")}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-cb-border-strong bg-cb-surface px-3 py-2 text-[13px] font-medium hover:border-cb-primary hover:bg-cb-surface-2 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <span className="grid h-[18px] w-[18px] place-items-center rounded bg-[#07C160] text-[11px] font-bold text-white">
                   微
                 </span>
-                企业微信 SSO 一键登录
+                {USE_MOCK ? "企业微信 SSO 一键登录" : "企业微信 SSO（待后端接入）"}
               </button>
               <button
                 type="button"
-                disabled={loading}
-                onClick={() => handleLogin("飞书 SSO")}
-                className="flex w-full items-center justify-center gap-2 rounded-lg border border-cb-border-strong bg-cb-surface px-3 py-2 text-[13px] font-medium hover:border-cb-primary hover:bg-cb-surface-2"
+                disabled={loading || !USE_MOCK}
+                title={USE_MOCK ? undefined : "SSO 端点尚未在后端启用"}
+                onClick={() => USE_MOCK && handleLogin("飞书 SSO")}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-cb-border-strong bg-cb-surface px-3 py-2 text-[13px] font-medium hover:border-cb-primary hover:bg-cb-surface-2 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <span className="grid h-[18px] w-[18px] place-items-center rounded bg-[#3370FF] text-[11px] font-bold text-white">
                   飞
                 </span>
-                飞书 SSO 一键登录
+                {USE_MOCK ? "飞书 SSO 一键登录" : "飞书 SSO（待后端接入）"}
               </button>
               <button
                 type="button"
-                disabled={loading}
-                onClick={() => handleLogin("OIDC 统一认证")}
-                className="flex w-full items-center justify-center gap-2 rounded-lg border border-cb-border-strong bg-cb-surface px-3 py-2 text-[13px] font-medium hover:border-cb-primary hover:bg-cb-surface-2"
+                disabled={loading || !USE_MOCK}
+                title={USE_MOCK ? undefined : "OIDC 端点尚未在后端启用"}
+                onClick={() => USE_MOCK && handleLogin("OIDC 统一认证")}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-cb-border-strong bg-cb-surface px-3 py-2 text-[13px] font-medium hover:border-cb-primary hover:bg-cb-surface-2 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <span className="grid h-[18px] w-[18px] place-items-center rounded bg-slate-700 text-[10px] font-bold text-white">
                   ID
                 </span>
-                企业 OIDC / LDAP 登录
+                {USE_MOCK ? "企业 OIDC / LDAP 登录" : "OIDC / LDAP（待后端接入）"}
               </button>
             </div>
 
@@ -165,6 +178,8 @@ export default function LoginPage() {
                 </label>
                 <input
                   value={username}
+                  autoComplete="username"
+                  placeholder="请输入用户名或企业邮箱"
                   onChange={(e) => setUsername(e.target.value)}
                   className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-2 text-[13px] outline-none focus:border-cb-primary focus:ring-2 focus:ring-cb-primary/10"
                 />
@@ -176,6 +191,8 @@ export default function LoginPage() {
                 <input
                   type="password"
                   value={password}
+                  autoComplete="current-password"
+                  placeholder="请输入密码"
                   onChange={(e) => setPassword(e.target.value)}
                   className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-2 text-[13px] outline-none focus:border-cb-primary focus:ring-2 focus:ring-cb-primary/10"
                 />

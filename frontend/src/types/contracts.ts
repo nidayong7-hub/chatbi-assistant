@@ -167,7 +167,7 @@ export interface RecomputeRequest {
   range: Track1RangeKey;
   exclude: Track1ExcludeKey;
   dim: Track1DimKey;
-  spec?: SemanticQuerySpec;
+  spec: SemanticQuerySpec;
 }
 
 export interface Track1Row {
@@ -252,16 +252,27 @@ export interface ExplorerTable {
 
 export interface ExplorerPreviewResponse {
   tableId: string;
+  datasourceId?: string;
+  columns?: string[];
   limit: number;
   hasMore: boolean;
   rows: Record<string, string | number>[];
   durationMs: number;
   traceId: string;
+  auditWritten?: boolean;
+  executionTrack?: string;
+  guardrailStatus?: string;
 }
 
-// --- Agent Execution Trace (v1.1 delta) ---
-export type TraceStatus = "success" | "repaired" | "blocked" | "disliked";
-export type TraceStepStatus = "ok" | "repair" | "blocked";
+// --- Agent Execution Trace (v1.4 Langfuse Hierarchical Spans + Backend Audit) ---
+export type TraceStatus =
+  | "success"
+  | "repaired"
+  | "blocked"
+  | "disliked"
+  | "recompute";
+export type TraceStepStatus = "ok" | "repair" | "blocked" | "error";
+export type SpanKind = "LLM" | "RETRIEVER" | "GUARDRAIL" | "DB" | "CHAIN";
 export type TraceStepCategory =
   | "prep"
   | "retrieval"
@@ -277,7 +288,78 @@ export interface TraceSqlDiff {
   after: string;
 }
 
+export interface TraceSpanMessage {
+  role: "SYSTEM" | "USER" | "ASSISTANT";
+  content: string;
+}
+
+export interface TraceSpanGuardrailCheck {
+  label: string;
+  pass: boolean;
+}
+
+export interface TraceSpanRetrieverMatch {
+  name: string;
+  score: number;
+  note?: string;
+}
+
+export interface TraceSpanRetrieverMeta {
+  engine: string;
+  visibleTables: string[];
+  prunedTables: string[];
+  matches: TraceSpanRetrieverMatch[];
+  entities: string[];
+}
+
+export interface TraceSpanDbMeta {
+  engine: string;
+  conn: string;
+  rows: string;
+  truncated: string;
+  clsMasked: string;
+  errorStack?: string;
+  sql?: string;
+}
+
+export interface TraceSpan {
+  id: string;
+  parentId: string | null;
+  parent_step_id?: string | null;
+  depth: number;
+  type: SpanKind;
+  span_kind?: SpanKind;
+  name: string;
+  start: number;
+  dur: number;
+  status: TraceStepStatus;
+  badgeText?: string;
+  summary: string;
+  // LLM-only metadata
+  llmSeq?: number;
+  model?: string;
+  temperature?: number;
+  maxTokens?: number;
+  ttft?: number;
+  tokensIn?: number;
+  tokensOut?: number;
+  cost?: string;
+  dlpMasks?: string[];
+  messages?: TraceSpanMessage[];
+  outputFormat?: string;
+  output?: string;
+  // Non-LLM specialized metadata
+  guardrailChecks?: TraceSpanGuardrailCheck[];
+  sqlDiff?: TraceSqlDiff;
+  dbMeta?: TraceSpanDbMeta;
+  retrieverMeta?: TraceSpanRetrieverMeta;
+  rawAttrs?: Record<string, unknown>;
+}
+
 export interface TraceStep {
+  id?: string;
+  parent_step_id?: string | null;
+  span_kind?: SpanKind;
   num: number;
   name: string;
   category: TraceStepCategory;
@@ -285,10 +367,34 @@ export interface TraceStep {
   dur: number;
   status: TraceStepStatus;
   color: string;
+  isLlm?: boolean;
   bizSummary: string;
   kv: [string, string][];
   devPayload?: string;
   sqlDiff?: TraceSqlDiff;
+}
+
+export interface EgressAuditSummaryItem {
+  id?: string;
+  provider: string;
+  model_name: string;
+  dlp_level: DlpLevel;
+  allowed: boolean;
+  redaction_count: number;
+  matched_rules?: string[];
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  latency_ms?: number | null;
+  block_reason?: string | null;
+}
+
+export interface RepairHistoryItem {
+  attempt: number;
+  error_code?: string;
+  error_message?: string;
+  before_sql?: string;
+  after_sql?: string;
+  succeeded: boolean;
 }
 
 export interface AgentTrace {
@@ -299,13 +405,126 @@ export interface AgentTrace {
   track: string;
   status: TraceStatus;
   statusLabel: string;
+  isRecompute?: boolean;
   totalMs: number;
+  llmCount: number;
   tokensIn: number;
   tokensOut: number;
+  estCost?: string;
   dlpCount: string;
   rlsSummary: string;
   rowsReturned: string;
+  defaultFocusSpan?: string;
+  spans?: TraceSpan[];
   steps: TraceStep[];
+  repairHistory?: RepairHistoryItem[];
+  egressAuditsSummary?: EgressAuditSummaryItem[];
+}
+
+// --- Backend Audit Trace Detail API contract (/api/v1/audit/traces/{id}) ---
+export interface BackendAuditTraceStep {
+  id?: string;
+  step_id?: string;
+  parent_step_id?: string | null;
+  span_kind?: string;
+  step_type?: string;
+  name?: string;
+  stage?: string;
+  status?: string;
+  started_at?: string | null;
+  start_offset_ms?: number;
+  duration_ms?: number;
+  model_name?: string | null;
+  temperature?: number | null;
+  max_tokens?: number | null;
+  ttft_ms?: number | null;
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  tokens_in?: number | null;
+  tokens_out?: number | null;
+  cost_usd?: number | string | null;
+  dlp_masks?: string[];
+  redaction_count?: number;
+  summary?: string;
+  messages?: TraceSpanMessage[];
+  input_payload?: unknown;
+  output_payload?: unknown;
+  output_format?: string;
+  before_sql?: string | null;
+  after_sql?: string | null;
+  error_code?: string | null;
+  error_message?: string | null;
+  attributes?: Record<string, unknown>;
+}
+
+export interface BackendAuditTraceDetail {
+  trace: {
+    id: string;
+    request_id?: string;
+    user_id?: string;
+    user_name?: string;
+    question: string;
+    track: string;
+    spec_json?: Record<string, unknown> | null;
+    generated_sql?: string | null;
+    guarded_sql?: string | null;
+    dialect?: string | null;
+    guard_status?: string;
+    guard_notes_json?: string[];
+    execution_status: string;
+    row_count?: number | null;
+    duration_ms?: number | null;
+    error_code?: string | null;
+    error_message?: string | null;
+    llm_call_count?: number;
+    is_recompute?: boolean;
+    created_at?: string;
+  };
+  steps?: BackendAuditTraceStep[];
+  repair_history?: RepairHistoryItem[];
+  egress_audits_summary?: EgressAuditSummaryItem[];
+}
+
+export interface ChatSessionItem {
+  id: string;
+  title?: string;
+  domain_id?: string | null;
+  dataset_id?: string | null;
+  created_at?: string;
+}
+
+export interface CreateDatasourcePayload {
+  name: string;
+  engine: string;
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  password: string;
+}
+
+export interface ExplorerTreeResponse {
+  datasource_id: string;
+  datasource_name?: string;
+  tables: ExplorerTable[];
+}
+
+export interface ExplorerTableSchemaResponse {
+  datasource_id: string;
+  table: string;
+  columns: ExplorerColumn[];
+  rows_est?: string;
+  guardrail?: string;
+}
+
+export interface FileUploadResponse {
+  file_id: string;
+  table_name: string;
+  schema_name?: string;
+  row_count: number;
+  columns?: ExcelSchemaColumn[];
+  sample_rows?: string[][];
+  ttl_hours?: number;
 }
 
 // --- Semantic Layer v1.3 (4 Tabs) ---

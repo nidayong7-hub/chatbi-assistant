@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { api, USE_MOCK } from "@/lib/api";
 import {
   DEMO_USER,
   INITIAL_DATASOURCES,
@@ -35,12 +36,20 @@ export interface PopoverState {
   rect: { top: number; left: number; bottom: number; right: number };
 }
 
+export type AuthStatus = "loading" | "authenticated" | "unauthenticated";
+export type TraceViewMode = "biz" | "dev";
+
 interface AppContextValue {
-  user: UserProfile;
-  setUser: React.Dispatch<React.SetStateAction<UserProfile>>;
+  user: UserProfile | null;
+  setUser: React.Dispatch<React.SetStateAction<UserProfile | null>>;
+  authStatus: AuthStatus;
+  setAuthStatus: React.Dispatch<React.SetStateAction<AuthStatus>>;
+  logout: () => Promise<void>;
+
   datasources: DatasourceItem[];
   setDatasources: React.Dispatch<React.SetStateAction<DatasourceItem[]>>;
   traces: Record<string, AgentTrace>;
+  upsertTrace: (trace: AgentTrace) => void;
   evalFeedbacks: EvalFeedbackItem[];
   addFeedback: (item: Omit<EvalFeedbackItem, "id" | "time" | "status">) => void;
   updateFeedbackStatus: (id: string, status: EvalFeedbackItem["status"]) => void;
@@ -58,7 +67,8 @@ interface AppContextValue {
 
   // Global overlays
   traceDrawerId: string | null;
-  openTraceDrawer: (traceId: string) => void;
+  traceDrawerInitialMode: TraceViewMode;
+  openTraceDrawer: (traceId: string, mode?: TraceViewMode) => void;
   closeTraceDrawer: () => void;
 
   metricPopover: PopoverState | null;
@@ -92,23 +102,40 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       })
   );
 
-  const [user, setUser] = React.useState<UserProfile>(DEMO_USER);
-  const [datasources, setDatasources] =
-    React.useState<DatasourceItem[]>(INITIAL_DATASOURCES);
-  const [traces] = React.useState<Record<string, AgentTrace>>(INITIAL_TRACES);
-  const [evalFeedbacks, setEvalFeedbacks] = React.useState<EvalFeedbackItem[]>(
-    INITIAL_EVAL_FEEDBACKS
+  // In LIVE mode NEVER initialize with demo user or demo data!
+  const [user, setUser] = React.useState<UserProfile | null>(
+    USE_MOCK ? DEMO_USER : null
+  );
+  const [authStatus, setAuthStatus] = React.useState<AuthStatus>(
+    USE_MOCK ? "authenticated" : "loading"
   );
 
-  const [metrics, setMetrics] =
-    React.useState<SemanticMetric[]>(INITIAL_METRICS);
-  const [dimensions, setDimensions] =
-    React.useState<SemanticDimension[]>(INITIAL_DIMENSIONS);
-  const [rules, setRules] = React.useState<BusinessRule[]>(INITIAL_RULES);
-  const [goldenSqls, setGoldenSqls] =
-    React.useState<GoldenSqlItem[]>(INITIAL_GOLDEN_SQLS);
+  const [datasources, setDatasources] = React.useState<DatasourceItem[]>(
+    USE_MOCK ? INITIAL_DATASOURCES : []
+  );
+  const [traces, setTraces] = React.useState<Record<string, AgentTrace>>(
+    USE_MOCK ? INITIAL_TRACES : {}
+  );
+  const [evalFeedbacks, setEvalFeedbacks] = React.useState<EvalFeedbackItem[]>(
+    USE_MOCK ? INITIAL_EVAL_FEEDBACKS : []
+  );
+
+  const [metrics, setMetrics] = React.useState<SemanticMetric[]>(
+    USE_MOCK ? INITIAL_METRICS : []
+  );
+  const [dimensions, setDimensions] = React.useState<SemanticDimension[]>(
+    USE_MOCK ? INITIAL_DIMENSIONS : []
+  );
+  const [rules, setRules] = React.useState<BusinessRule[]>(
+    USE_MOCK ? INITIAL_RULES : []
+  );
+  const [goldenSqls, setGoldenSqls] = React.useState<GoldenSqlItem[]>(
+    USE_MOCK ? INITIAL_GOLDEN_SQLS : []
+  );
 
   const [traceDrawerId, setTraceDrawerId] = React.useState<string | null>(null);
+  const [traceDrawerInitialMode, setTraceDrawerInitialMode] =
+    React.useState<TraceViewMode>("biz");
   const [metricPopover, setMetricPopover] = React.useState<PopoverState | null>(
     null
   );
@@ -117,6 +144,45 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
   const [toasts, setToasts] = React.useState<ToastItem[]>([]);
   const toastSeq = React.useRef(1);
+
+  // Restore server session in LIVE mode via POST /auth/refresh + GET /auth/me
+  React.useEffect(() => {
+    if (USE_MOCK) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        await api.refreshSession();
+        const profile = await api.getMe();
+        if (!cancelled) {
+          setUser(profile);
+          setAuthStatus("authenticated");
+        }
+      } catch {
+        if (!cancelled) {
+          setUser(null);
+          setAuthStatus("unauthenticated");
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const logout = React.useCallback(async () => {
+    try {
+      await api.logout();
+    } finally {
+      if (USE_MOCK) {
+        setUser(DEMO_USER);
+        setAuthStatus("authenticated");
+      } else {
+        setUser(null);
+        setAuthStatus("unauthenticated");
+        queryClient.clear();
+      }
+    }
+  }, [queryClient]);
 
   const toast = React.useCallback((message: string) => {
     const id = toastSeq.current++;
@@ -135,6 +201,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     },
     [toast]
   );
+
+  const upsertTrace = React.useCallback((trace: AgentTrace) => {
+    setTraces((prev) => ({ ...prev, [trace.id]: trace }));
+  }, []);
 
   const getMetricByCode = React.useCallback(
     (codeOrAlias: string) => {
@@ -189,12 +259,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [metrics]
   );
 
+  const openTraceDrawer = React.useCallback(
+    (id: string, mode: TraceViewMode = "biz") => {
+      setTraceDrawerInitialMode(mode);
+      setTraceDrawerId(id);
+    },
+    []
+  );
+
   const value: AppContextValue = {
     user,
     setUser,
+    authStatus,
+    setAuthStatus,
+    logout,
     datasources,
     setDatasources,
     traces,
+    upsertTrace,
     evalFeedbacks,
     addFeedback,
     updateFeedbackStatus,
@@ -208,7 +290,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setGoldenSqls,
     getMetricByCode,
     traceDrawerId,
-    openTraceDrawer: (id) => setTraceDrawerId(id),
+    traceDrawerInitialMode,
+    openTraceDrawer,
     closeTraceDrawer: () => setTraceDrawerId(null),
     metricPopover,
     openMetricPopover,

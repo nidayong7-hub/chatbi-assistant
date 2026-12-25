@@ -44,7 +44,7 @@ export function FeedbackModal({
 
   const handleSubmit = () => {
     addFeedback({
-      user: user.display_name,
+      user: user?.display_name ?? "未知用户",
       query: queryText,
       tags: selectedTags.length > 0 ? selectedTags : ["其他问题"],
       note: comment.trim() || "用户提交点踩反馈，待语义层团队复核。",

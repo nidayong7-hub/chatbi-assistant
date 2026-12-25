@@ -2,14 +2,16 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import {
   Activity,
   BookOpen,
   Database,
   FileSpreadsheet,
+  Loader2,
   Lock,
   LogIn,
+  LogOut,
   MessageSquare,
   Shield,
   Table2,
@@ -35,8 +37,11 @@ interface NavItem {
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const router = useRouter();
   const {
     user,
+    authStatus,
+    logout,
     datasources,
     metrics,
     dimensions,
@@ -46,8 +51,29 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     openTraceDrawer,
   } = useApp();
 
+  // Redirect unauthenticated users in LIVE mode to /login
+  React.useEffect(() => {
+    if (!USE_MOCK && pathname !== "/login" && authStatus === "unauthenticated") {
+      router.replace("/login");
+    }
+  }, [authStatus, pathname, router]);
+
   if (pathname === "/login") {
     return <>{children}</>;
+  }
+
+  // Block protected UI render while LIVE session is pending/unauthenticated
+  if (!USE_MOCK && authStatus !== "authenticated") {
+    return (
+      <div className="flex h-screen flex-col items-center justify-center gap-3 bg-cb-bg text-cb-text-2">
+        <Loader2 className="h-6 w-6 animate-spin text-cb-primary" />
+        <div className="text-[13.5px] font-medium">
+          {authStatus === "loading"
+            ? "正在验证服务端会话..."
+            : "会话未授权，正在跳转登录页..."}
+        </div>
+      </div>
+    );
   }
 
   const semanticTotal =
@@ -59,7 +85,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const primaryNav: NavItem[] = [
     { href: "/", label: "智能问数", icon: MessageSquare },
     { href: "/explorer", label: "数据浏览", icon: Table2, badge: "NEW" },
-    { href: "/uploads", label: "Excel 上传", icon: FileSpreadsheet, count: 2 },
+    {
+      href: "/uploads",
+      label: "Excel 上传",
+      icon: FileSpreadsheet,
+      count: USE_MOCK ? 2 : undefined,
+    },
   ];
 
   const governanceNav: NavItem[] = [
@@ -67,21 +98,21 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       href: "/datasources",
       label: "数据源管理",
       icon: Database,
-      count: datasources.length,
+      count: datasources.length || undefined,
     },
     {
       href: "/semantic",
       label: "语义层管理",
       icon: BookOpen,
-      count: semanticTotal,
+      count: semanticTotal || undefined,
       badge: "v1.3",
     },
-    { href: "/governance", label: "权限与链路", icon: Lock, badge: "NEW" },
+    { href: "/governance", label: "权限与链路", icon: Lock, badge: "v1.4" },
     {
       href: "/evaluation",
       label: "评测看板",
       icon: Activity,
-      count: pendingEvalCount,
+      count: pendingEvalCount || undefined,
     },
   ];
 
@@ -130,12 +161,29 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     );
   };
 
+  const displayName = user?.display_name ?? "未登录";
+  const displayTitle = String(
+    user?.attributes_json?.title ?? user?.roles?.[0] ?? "业务用户"
+  );
+
+  const handleLogoutOrSwitch = async () => {
+    if (!USE_MOCK) {
+      await logout();
+      router.replace("/login");
+    } else {
+      router.push("/login");
+    }
+  };
+
   return (
     <div className="flex h-screen min-h-[640px] flex-col overflow-hidden bg-cb-bg">
       {/* Top global security bar (52px) */}
       <header className="z-20 flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-cb-border bg-cb-surface px-4">
         <div className="flex min-w-0 items-center gap-2.5">
-          <Link href="/" className="flex items-center gap-2 whitespace-nowrap font-bold text-[15px] text-cb-text">
+          <Link
+            href="/"
+            className="flex items-center gap-2 whitespace-nowrap font-bold text-[15px] text-cb-text"
+          >
             <span className="grid h-7 w-7 place-items-center rounded-[7px] bg-gradient-to-br from-blue-900 to-blue-600 text-white shadow-[0_2px_6px_rgba(29,78,216,0.28)]">
               <svg
                 width="15"
@@ -151,7 +199,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </span>
             <span>智问 BI</span>
             <span className="rounded border border-cb-primary-border bg-cb-primary-soft px-1.5 py-[1px] text-[11px] font-semibold text-cb-primary">
-              {USE_MOCK ? "v1.3 演示" : "LIVE API"}
+              {USE_MOCK ? "v1.4 演示" : "LIVE API"}
             </span>
           </Link>
           <div className="hidden h-[18px] w-px bg-cb-border sm:block" />
@@ -173,29 +221,36 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               语义层管理
             </Link>
           </Button>
+          {USE_MOCK && (
+            <Button
+              variant="trace"
+              size="sm"
+              onClick={() => openTraceDrawer("tr_20251225_74c2e", "dev")}
+              title="打开 Langfuse 风格研发排错观测视图（含 LLM 调用瀑布树与检查器）"
+            >
+              <Zap className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Langfuse 链路观测</span>
+            </Button>
+          )}
           <Button
-            variant="trace"
+            variant="outline"
             size="sm"
-            onClick={() => openTraceDrawer("tr_20251225_74c2e")}
-            title="快速体验含 SQL 自修复的智能体全链路追踪"
+            onClick={handleLogoutOrSwitch}
+            className="hidden sm:inline-flex"
           >
-            <Zap className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">体验链路追踪</span>
-          </Button>
-          <Button asChild variant="outline" size="sm" className="hidden sm:inline-flex">
-            <Link href="/login">登录页</Link>
+            {USE_MOCK ? "登录页" : "退出登录"}
           </Button>
           <div
             className="flex items-center gap-2 rounded-full border border-cb-border bg-cb-surface py-[3px] pl-1 pr-2.5 text-[12.5px]"
             title="当前登录用户及 RLS 身份属性"
           >
             <span className="grid h-6 w-6 place-items-center rounded-full bg-slate-800 text-[11px] font-semibold text-white">
-              {user.display_name.slice(0, 1)}
+              {displayName.slice(0, 1)}
             </span>
             <div className="hidden leading-tight sm:block">
-              <div className="font-semibold text-cb-text">{user.display_name}</div>
+              <div className="font-semibold text-cb-text">{displayName}</div>
               <div className="text-[11px] text-cb-text-3">
-                {String(user.attributes_json.title ?? "业务分析师")} · RLS
+                {displayTitle} · RLS
               </div>
             </div>
           </div>
@@ -221,14 +276,21 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="border-t border-cb-border pt-2.5">
-            <Link
-              href="/login"
-              title="切换登录页"
+            <button
+              type="button"
+              onClick={handleLogoutOrSwitch}
+              title={USE_MOCK ? "切换登录页" : "退出登录"}
               className="flex w-full items-center justify-center gap-2 rounded-lg px-2 py-2 text-[13px] font-medium text-cb-text-2 hover:bg-cb-surface-2 hover:text-cb-text md:justify-start md:px-2.5"
             >
-              <LogIn className="h-4 w-4 shrink-0" />
-              <span className="hidden md:inline">切换登录页</span>
-            </Link>
+              {USE_MOCK ? (
+                <LogIn className="h-4 w-4 shrink-0" />
+              ) : (
+                <LogOut className="h-4 w-4 shrink-0" />
+              )}
+              <span className="hidden md:inline">
+                {USE_MOCK ? "切换登录页" : "退出登录"}
+              </span>
+            </button>
           </div>
         </nav>
 

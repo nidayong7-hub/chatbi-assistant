@@ -503,15 +503,18 @@ export function Track1ResultCard({
             </label>
           </div>
 
-          <span
+          <button
+            type="button"
             key={recomputeFlashKey}
+            onClick={() => openTraceDrawer(data.traceId, "dev")}
+            title="点击查看免 LLM 重算（0 次 LLM 调用）完整链路"
             className={cn(
-              "tabular inline-flex items-center gap-1 rounded-full border border-cb-emerald-border bg-cb-emerald-bg px-2.5 py-[3px] text-[11.5px] font-semibold text-cb-emerald",
+              "tabular inline-flex cursor-pointer items-center gap-1 rounded-full border border-cb-emerald-border bg-cb-emerald-bg px-2.5 py-[3px] text-[11.5px] font-semibold text-cb-emerald transition hover:bg-emerald-100",
               recomputeFlashKey > 0 && "animate-recompute-flash"
             )}
           >
-            ⚡ 已免 LLM 重算 · {data.durationMs}ms
-          </span>
+            ⚡ 已免 LLM 重算 · {data.durationMs}ms · 查看 0-LLM 链路 ↗
+          </button>
         </div>
 
         {/* Summary */}

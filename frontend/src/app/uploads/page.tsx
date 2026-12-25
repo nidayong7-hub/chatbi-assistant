@@ -8,39 +8,56 @@ import {
   useReactTable,
   type ColumnDef,
 } from "@tanstack/react-table";
-import { FileSpreadsheet, Shield, Upload, Zap } from "lucide-react";
+import { AlertTriangle, FileSpreadsheet, Shield, Upload, Zap } from "lucide-react";
 import { SAMPLE_EXCEL_SCHEMA, TRACK2_ROWS } from "@/lib/mock-data";
+import { api, isEndpointUnavailable, USE_MOCK } from "@/lib/api";
 import { useApp } from "@/components/providers/app-provider";
 import { Button } from "@/components/ui/button";
 import { TrustBadge } from "@/components/shared/trust-badge";
 import { cn } from "@/lib/utils";
-import type { ExcelSchemaColumn } from "@/types/contracts";
+import type { ExcelSchemaColumn, FileUploadResponse } from "@/types/contracts";
 
 export default function UploadsPage() {
   const router = useRouter();
   const { toast } = useApp();
 
-  const [fileName, setFileName] = React.useState("upload_q4_sales.csv");
-  const [rowCount, setRowCount] = React.useState(2348);
-  const [cleanLog, setCleanLog] = React.useState(
-    "✓ 自动跳过前 2 行合并标题 · 清理多余空格 · 明细仅留存本地 DuckDB 沙箱"
+  const [selectedFile, setSelectedFile] = React.useState<File | null>(null);
+  const [fileName, setFileName] = React.useState(
+    USE_MOCK ? "upload_q4_sales.csv" : ""
   );
-  const [schemaCols, setSchemaCols] =
-    React.useState<ExcelSchemaColumn[]>(SAMPLE_EXCEL_SCHEMA);
+  const [rowCount, setRowCount] = React.useState(USE_MOCK ? 2348 : 0);
+  const [cleanLog, setCleanLog] = React.useState(
+    USE_MOCK
+      ? "✓ 演示样例：自动跳过前 2 行合并标题 · 清理多余空格 · 明细仅留存本地 DuckDB 沙箱"
+      : "请选择本地 CSV 文件进行表头解析预览（上传入库需连接后端 /api/v1/files/upload）"
+  );
+  const [schemaCols, setSchemaCols] = React.useState<ExcelSchemaColumn[]>(
+    USE_MOCK ? SAMPLE_EXCEL_SCHEMA : []
+  );
   const [sampleRows, setSampleRows] = React.useState<string[][]>(() =>
-    TRACK2_ROWS.map((r) => [
-      r.store,
-      r.city,
-      r.date,
-      r.gmv.toLocaleString("zh-CN"),
-      `${r.discount}%`,
-      (r.ret / 100).toFixed(3),
-    ])
+    USE_MOCK
+      ? TRACK2_ROWS.map((r) => [
+          r.store,
+          r.city,
+          r.date,
+          r.gmv.toLocaleString("zh-CN"),
+          `${r.discount}%`,
+          (r.ret / 100).toFixed(3),
+        ])
+      : []
   );
   const [ttl, setTtl] = React.useState<"session" | "team">("session");
   const [dragover, setDragover] = React.useState(false);
 
+  // LIVE upload state (never fake ingest success!)
+  const [uploading, setUploading] = React.useState(false);
+  const [uploadError, setUploadError] = React.useState<string | null>(null);
+  const [uploadedInfo, setUploadedInfo] =
+    React.useState<FileUploadResponse | null>(null);
+
   const loadSample = () => {
+    if (!USE_MOCK) return;
+    setSelectedFile(null);
     setFileName("upload_q4_sales.csv");
     setRowCount(2348);
     setSchemaCols(SAMPLE_EXCEL_SCHEMA);
@@ -55,19 +72,22 @@ export default function UploadsPage() {
       ])
     );
     setCleanLog(
-      "✓ 自动跳过前 2 行合并标题 · 清理多余空格 · 明细仅留存本地 DuckDB 沙箱"
+      "✓ 演示样例：自动跳过前 2 行合并标题 · 清理多余空格 · 明细仅留存本地 DuckDB 沙箱"
     );
     toast("已载入示例销售报表 upload_q4_sales.csv");
   };
 
   const parseCsvFile = (file: File) => {
+    setSelectedFile(file);
+    setUploadedInfo(null);
+    setUploadError(null);
     const rd = new FileReader();
     rd.onload = () => {
       const lines = String(rd.result ?? "")
         .split(/\r?\n/)
         .filter((l) => l.trim());
       if (lines.length < 2) {
-        loadSample();
+        setUploadError("CSV 文件至少需要表头行与 1 行数据");
         return;
       }
       const headers = lines[0].split(",").map((s) => s.trim());
@@ -92,10 +112,42 @@ export default function UploadsPage() {
         }))
       );
       setSampleRows(body);
-      setCleanLog(`✓ 本地解析完成：${file.name}（零出网）`);
+      setCleanLog(
+        USE_MOCK
+          ? `✓ 本地解析完成：${file.name}（零出网演示）`
+          : `ℹ 本地解析预览：${file.name}（尚未上传入库至后端 DuckDB 沙箱）`
+      );
       toast(`已解析本地 CSV：${file.name}`);
     };
     rd.readAsText(file);
+  };
+
+  const handleBackendUpload = async () => {
+    if (!selectedFile) {
+      setUploadError("请先选择一个本地 CSV / Excel 文件");
+      return;
+    }
+    setUploading(true);
+    setUploadError(null);
+    try {
+      const res = await api.uploadDataFile(selectedFile, ttl);
+      setUploadedInfo(res);
+      setCleanLog(
+        `✓ 已上传至后端沙箱表 ${res.schema_name ? `${res.schema_name}.` : ""}${res.table_name}（${res.row_count.toLocaleString("zh-CN")} 行）`
+      );
+      toast("文件已安全入库后端 DuckDB 沙箱");
+    } catch (err) {
+      setUploadedInfo(null);
+      setUploadError(
+        isEndpointUnavailable(err)
+          ? "后端文件沙箱上传端点 (/api/v1/files/upload) 尚未就绪，未执行入库"
+          : err instanceof Error
+          ? err.message
+          : "文件上传入库失败"
+      );
+    } finally {
+      setUploading(false);
+    }
   };
 
   const updateCol = React.useCallback(
@@ -203,7 +255,13 @@ export default function UploadsPage() {
     getCoreRowModel: getCoreRowModel(),
   });
 
-  const tableShort = fileName.replace(/\.(csv|xlsx|txt)$/i, "");
+  const tableShort = fileName
+    ? fileName.replace(/\.(csv|xlsx|txt)$/i, "")
+    : "";
+  const canQueryUploaded = USE_MOCK || Boolean(uploadedInfo);
+  const targetTableFull = uploadedInfo
+    ? `${uploadedInfo.schema_name ? `${uploadedInfo.schema_name}.` : ""}${uploadedInfo.table_name}`
+    : `sandbox_u1024.${tableShort}`;
 
   return (
     <div className="flex-1 overflow-y-auto px-5 py-5 sm:px-6">
@@ -217,10 +275,12 @@ export default function UploadsPage() {
               自动表头去噪与字段类型推断，托管于私有 DuckDB 沙箱，支持即传即问与数据浏览且明细零出网。
             </p>
           </div>
-          <Button variant="outline" size="sm" onClick={loadSample}>
-            <Zap className="h-3.5 w-3.5" />
-            一键载入示例销售报表 CSV
-          </Button>
+          {USE_MOCK && (
+            <Button variant="outline" size="sm" onClick={loadSample}>
+              <Zap className="h-3.5 w-3.5" />
+              一键载入示例销售报表 CSV
+            </Button>
+          )}
         </div>
 
         <div className="flex items-start gap-2 rounded-lg border border-cb-indigo-border bg-cb-indigo-bg px-3.5 py-2.5 text-[12.5px] leading-relaxed text-indigo-950">
@@ -229,6 +289,17 @@ export default function UploadsPage() {
             <strong>隐私与隔离承诺：</strong>文件解析与 DuckDB 计算完全运行于企业内网，外部大模型仅接收列名与字段类型元数据，业务明细 0 出网；到达 TTL 自动物理销毁。
           </div>
         </div>
+
+        {!USE_MOCK && (
+          <div className="flex items-start gap-2 rounded-lg border border-cb-amber-border bg-cb-amber-bg px-3.5 py-2.5 text-[12.5px] text-amber-950">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-cb-amber" />
+            <div>
+              <strong>LIVE 模式说明：</strong>前端已对接{" "}
+              <code className="font-mono">POST /api/v1/files/upload</code>。只有后端实际返回{" "}
+              <code className="font-mono">table_name</code> 入库成功后，才允许跳转至问数工作台；本地 CSV 解析仅用于预览。
+            </div>
+          </div>
+        )}
 
         <div
           onDragOver={(e) => {
@@ -269,107 +340,142 @@ export default function UploadsPage() {
                 }}
               />
             </label>
-            <Button size="sm" onClick={loadSample}>
-              载入示例销售报表 CSV
-            </Button>
+            {USE_MOCK && (
+              <Button size="sm" onClick={loadSample}>
+                载入示例销售报表 CSV
+              </Button>
+            )}
           </div>
         </div>
 
-        <div className="rounded-[14px] border border-cb-border bg-cb-surface p-4 shadow-cb-xs">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <div className="flex flex-wrap items-center gap-2 text-[14.5px] font-semibold text-cb-text">
-                <FileSpreadsheet className="h-4 w-4 text-cb-emerald" />
-                <span>{fileName}</span>
-                <TrustBadge variant="emerald">清洗完成</TrustBadge>
-                <TrustBadge variant="slate" className="tabular">
-                  {rowCount.toLocaleString("zh-CN")} 行 · {schemaCols.length} 列
-                </TrustBadge>
-              </div>
-              <div className="mt-1 text-[12px] text-cb-emerald">{cleanLog}</div>
-            </div>
-            <Button
-              variant="outline"
-              size="xs"
-              onClick={() => router.push("/explorer?table=upload_q4_sales")}
-            >
-              在数据浏览中查看 ↗
-            </Button>
+        {uploadError && (
+          <div className="flex items-start gap-2 rounded-lg border border-cb-rose-border bg-cb-rose-bg px-3.5 py-2.5 text-[12.5px] text-rose-900">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-cb-rose" />
+            <span>{uploadError}</span>
           </div>
+        )}
 
-          <div className="mb-2 text-[12.5px] font-semibold text-cb-text">
-            1. 字段类型推断与语义角色（TanStack Table 行内编辑）
-          </div>
-          <div className="mb-4 overflow-x-auto rounded-lg border border-cb-border">
-            <table className="w-full border-collapse text-[12.5px]">
-              <thead>
-                {schemaTable.getHeaderGroups().map((hg) => (
-                  <tr key={hg.id} className="bg-cb-bg text-left text-cb-text-3">
-                    {hg.headers.map((header) => (
+        {schemaCols.length > 0 && (
+          <div className="rounded-[14px] border border-cb-border bg-cb-surface p-4 shadow-cb-xs">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="flex flex-wrap items-center gap-2 text-[14.5px] font-semibold text-cb-text">
+                  <FileSpreadsheet className="h-4 w-4 text-cb-emerald" />
+                  <span>{fileName}</span>
+                  <TrustBadge
+                    variant={
+                      uploadedInfo || USE_MOCK ? "emerald" : "amber"
+                    }
+                  >
+                    {uploadedInfo
+                      ? "已入库后端沙箱"
+                      : USE_MOCK
+                      ? "演示清洗完成"
+                      : "仅本地预览（未入库）"}
+                  </TrustBadge>
+                  <TrustBadge variant="slate" className="tabular">
+                    {rowCount.toLocaleString("zh-CN")} 行 · {schemaCols.length} 列
+                  </TrustBadge>
+                </div>
+                <div
+                  className={cn(
+                    "mt-1 text-[12px]",
+                    uploadedInfo || USE_MOCK
+                      ? "text-cb-emerald"
+                      : "text-cb-amber"
+                  )}
+                >
+                  {cleanLog}
+                </div>
+              </div>
+              {USE_MOCK && (
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={() => router.push("/explorer?table=upload_q4_sales")}
+                >
+                  在数据浏览中查看 ↗
+                </Button>
+              )}
+            </div>
+
+            <div className="mb-2 text-[12.5px] font-semibold text-cb-text">
+              1. 字段类型推断与语义角色（TanStack Table 行内编辑）
+            </div>
+            <div className="mb-4 overflow-x-auto rounded-lg border border-cb-border">
+              <table className="w-full border-collapse text-[12.5px]">
+                <thead>
+                  {schemaTable.getHeaderGroups().map((hg) => (
+                    <tr
+                      key={hg.id}
+                      className="bg-cb-bg text-left text-cb-text-3"
+                    >
+                      {hg.headers.map((header) => (
+                        <th
+                          key={header.id}
+                          className="whitespace-nowrap border-b border-cb-border px-3 py-2 font-semibold"
+                        >
+                          {flexRender(
+                            header.column.columnDef.header,
+                            header.getContext()
+                          )}
+                        </th>
+                      ))}
+                    </tr>
+                  ))}
+                </thead>
+                <tbody>
+                  {schemaTable.getRowModel().rows.map((row) => (
+                    <tr key={row.id} className="border-t border-slate-100">
+                      {row.getVisibleCells().map((cell) => (
+                        <td key={cell.id} className="px-3 py-2">
+                          {flexRender(
+                            cell.column.columnDef.cell,
+                            cell.getContext()
+                          )}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="mb-2 text-[12.5px] font-semibold text-cb-text">
+              2. 清洗后数据样本预览（前 {sampleRows.length} 行）
+            </div>
+            <div className="overflow-x-auto rounded-lg border border-cb-border">
+              <table className="w-full border-collapse text-[12.5px]">
+                <thead>
+                  <tr className="bg-cb-bg text-left text-cb-text-3">
+                    {schemaCols.map((c) => (
                       <th
-                        key={header.id}
-                        className="whitespace-nowrap border-b border-cb-border px-3 py-2 font-semibold"
+                        key={c.clean}
+                        className="whitespace-nowrap border-b border-cb-border px-3 py-2 font-mono text-[12px] font-semibold"
                       >
-                        {flexRender(
-                          header.column.columnDef.header,
-                          header.getContext()
-                        )}
+                        {c.clean}
                       </th>
                     ))}
                   </tr>
-                ))}
-              </thead>
-              <tbody>
-                {schemaTable.getRowModel().rows.map((row) => (
-                  <tr key={row.id} className="border-t border-slate-100">
-                    {row.getVisibleCells().map((cell) => (
-                      <td key={cell.id} className="px-3 py-2">
-                        {flexRender(
-                          cell.column.columnDef.cell,
-                          cell.getContext()
-                        )}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-
-          <div className="mb-2 text-[12.5px] font-semibold text-cb-text">
-            2. 清洗后数据样本预览（前 {sampleRows.length} 行）
-          </div>
-          <div className="overflow-x-auto rounded-lg border border-cb-border">
-            <table className="w-full border-collapse text-[12.5px]">
-              <thead>
-                <tr className="bg-cb-bg text-left text-cb-text-3">
-                  {schemaCols.map((c) => (
-                    <th
-                      key={c.clean}
-                      className="whitespace-nowrap border-b border-cb-border px-3 py-2 font-mono text-[12px] font-semibold"
-                    >
-                      {c.clean}
-                    </th>
+                </thead>
+                <tbody>
+                  {sampleRows.map((r, ri) => (
+                    <tr key={ri} className="border-t border-slate-100">
+                      {r.map((val, ci) => (
+                        <td
+                          key={ci}
+                          className="tabular whitespace-nowrap px-3 py-2 text-cb-text-2"
+                        >
+                          {val}
+                        </td>
+                      ))}
+                    </tr>
                   ))}
-                </tr>
-              </thead>
-              <tbody>
-                {sampleRows.map((r, ri) => (
-                  <tr key={ri} className="border-t border-slate-100">
-                    {r.map((val, ci) => (
-                      <td
-                        key={ci}
-                        className="tabular whitespace-nowrap px-3 py-2 text-cb-text-2"
-                      >
-                        {val}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                </tbody>
+              </table>
+            </div>
           </div>
-        </div>
+        )}
 
         <div className="rounded-[14px] border border-cb-border bg-cb-surface p-4 shadow-cb-xs">
           <div className="mb-2.5 text-[14px] font-semibold text-cb-text">
@@ -381,7 +487,7 @@ export default function UploadsPage() {
                 key: "session" as const,
                 title: "当前会话独占 · TTL 24 小时",
                 badge: "推荐",
-                desc: "仅王明本人可查，到期自动物理销毁 DuckDB 临时表。",
+                desc: "仅本人可查，到期自动物理销毁 DuckDB 临时表。",
               },
               {
                 key: "team" as const,
@@ -408,7 +514,9 @@ export default function UploadsPage() {
                 <div>
                   <div className="flex items-center gap-1.5 text-[13px] font-semibold text-cb-text">
                     {opt.title}
-                    {opt.badge && <TrustBadge variant="blue">{opt.badge}</TrustBadge>}
+                    {opt.badge && (
+                      <TrustBadge variant="blue">{opt.badge}</TrustBadge>
+                    )}
                   </div>
                   <div className="mt-0.5 text-[12px] text-cb-text-3">
                     {opt.desc}
@@ -420,21 +528,39 @@ export default function UploadsPage() {
 
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[12px] text-cb-text-3">
-              入库表：
+              目标表：
               <code className="font-mono text-cb-indigo">
-                sandbox_u1024.&quot;{tableShort}&quot;
+                {tableShort ? targetTableFull : "待选择文件"}
               </code>
             </span>
-            <Button
-              size="sm"
-              onClick={() =>
-                router.push(
-                  `/?domain=excel&table=${encodeURIComponent(`sandbox_u1024.${tableShort}`)}&q=${encodeURIComponent(`按城市汇总 ${fileName} 的成交额与退单率`)}`
-                )
-              }
-            >
-              立即对该表问数 →
-            </Button>
+            <div className="flex items-center gap-2">
+              {!USE_MOCK && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={!selectedFile || uploading}
+                  onClick={handleBackendUpload}
+                >
+                  {uploading ? "上传入库中..." : "上传入库后端沙箱"}
+                </Button>
+              )}
+              <Button
+                size="sm"
+                disabled={!canQueryUploaded || !tableShort}
+                title={
+                  !canQueryUploaded
+                    ? "请先成功上传至后端沙箱后再发起问数"
+                    : undefined
+                }
+                onClick={() =>
+                  router.push(
+                    `/?domain=excel&table=${encodeURIComponent(targetTableFull)}&q=${encodeURIComponent(`按城市汇总 ${fileName} 的成交额与退单率`)}`
+                  )
+                }
+              >
+                立即对该表问数 →
+              </Button>
+            </div>
           </div>
         </div>
       </div>

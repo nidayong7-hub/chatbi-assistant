@@ -4,8 +4,10 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
+  AlertTriangle,
   CheckCircle2,
   ExternalLink,
+  Loader2,
   Lock,
   Plus,
   Shield,
@@ -20,9 +22,12 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/dialog-sheet";
-import { api } from "@/lib/api";
+import { api, isEndpointUnavailable, USE_MOCK } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import type { DatasourceCategory, DatasourceTestResult } from "@/types/contracts";
+import type {
+  DatasourceCategory,
+  DatasourceTestResult,
+} from "@/types/contracts";
 
 const DEFAULT_PORTS: Record<string, string> = {
   PostgreSQL: "5432",
@@ -39,17 +44,54 @@ export default function DatasourcesPage() {
   );
   const [drawerOpen, setDrawerOpen] = React.useState(false);
 
+  // LIVE fetch state
+  const [loading, setLoading] = React.useState(!USE_MOCK);
+  const [loadError, setLoadError] = React.useState<string | null>(null);
+  const [backendUnavailable, setBackendUnavailable] = React.useState(false);
+
   // New datasource form
   const [dsType, setDsType] = React.useState("PostgreSQL");
-  const [dsName, setDsName] = React.useState("华东供应链分析库（只读）");
-  const [dsHost, setDsHost] = React.useState("10.24.8.112");
+  const [dsName, setDsName] = React.useState(
+    USE_MOCK ? "华东供应链分析库（只读）" : ""
+  );
+  const [dsHost, setDsHost] = React.useState(USE_MOCK ? "10.24.8.112" : "");
   const [dsPort, setDsPort] = React.useState("5432");
-  const [dsDb, setDsDb] = React.useState("dw_supply_chain");
-  const [dsUser, setDsUser] = React.useState("bi_ro_reader");
-  const [dsPassword, setDsPassword] = React.useState("••••••••••••");
+  const [dsDb, setDsDb] = React.useState(USE_MOCK ? "dw_supply_chain" : "");
+  const [dsUser, setDsUser] = React.useState(USE_MOCK ? "bi_ro_reader" : "");
+  const [dsPassword, setDsPassword] = React.useState("");
   const [testing, setTesting] = React.useState(false);
+  const [saving, setSaving] = React.useState(false);
+  const [formError, setFormError] = React.useState<string | null>(null);
   const [testResult, setTestResult] =
     React.useState<DatasourceTestResult | null>(null);
+
+  React.useEffect(() => {
+    if (USE_MOCK) return;
+    let cancelled = false;
+    setLoading(true);
+    setLoadError(null);
+    setBackendUnavailable(false);
+    api
+      .getDatasources()
+      .then((list) => {
+        if (!cancelled) setDatasources(list);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (isEndpointUnavailable(err)) {
+          setBackendUnavailable(true);
+        }
+        setLoadError(
+          err instanceof Error ? err.message : "加载数据源列表失败"
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [setDatasources]);
 
   const filtered = React.useMemo(() => {
     if (catFilter === "all") return datasources;
@@ -58,51 +100,81 @@ export default function DatasourcesPage() {
 
   const onlineCount = datasources.filter((d) => d.phase === "一期").length;
 
+  const buildPayload = () => ({
+    name: dsName.trim(),
+    engine: dsType,
+    host: dsHost.trim(),
+    port: Number(dsPort) || 5432,
+    database: dsDb.trim(),
+    username: dsUser.trim(),
+    password: dsPassword,
+  });
+
   const handleTest = async () => {
     setTesting(true);
     setTestResult(null);
+    setFormError(null);
     try {
-      const res = await api.testDatasourceConnection();
+      const res = await api.testDatasourceConnection(buildPayload());
       setTestResult(res);
+    } catch (err) {
+      setFormError(
+        isEndpointUnavailable(err)
+          ? "后端数据源连通测试端点 (/api/v1/datasources/test) 尚未就绪"
+          : err instanceof Error
+          ? err.message
+          : "测试连接失败"
+      );
     } finally {
       setTesting(false);
     }
   };
 
-  const handleSave = () => {
-    if (!dsName.trim()) {
-      toast("请填写数据源名称");
+  const handleSave = async () => {
+    if (!dsName.trim() || !dsHost.trim() || !dsDb.trim() || !dsUser.trim()) {
+      setFormError("请完整填写数据源名称、内网主机、数据库和只读用户名");
       return;
     }
-    const abbr =
-      dsType === "PostgreSQL"
-        ? "PG"
-        : dsType === "MySQL"
-        ? "MY"
-        : dsType === "ClickHouse"
-        ? "CH"
-        : "SR";
-    setDatasources((prev) => [
-      {
-        id: `ds-${Date.now()}`,
-        name: dsName.trim(),
-        engine: dsType,
-        cat: dsType === "PostgreSQL" || dsType === "MySQL" ? "oltp" : "olap",
-        phase: "一期",
-        status: "在线",
-        latency: testResult ? `${testResult.latency_ms}ms` : "21ms",
-        host: `${dsHost}:${dsPort}`,
-        color: "#1D4ED8",
-        bg: "#EFF6FF",
-        abbr,
-        note: `只读账号 ${dsUser} · AES-256-GCM 加密托管`,
-        defaultTable: "dws_sales_order_day",
-      },
-      ...prev,
-    ]);
-    setDrawerOpen(false);
-    setTestResult(null);
-    toast(`已加密保存数据源「${dsName.trim()}」`);
+    setSaving(true);
+    setFormError(null);
+    try {
+      const saved = await api.createDatasource(buildPayload());
+      setDatasources((prev) => [saved, ...prev]);
+      setDrawerOpen(false);
+      setTestResult(null);
+      setDsPassword("");
+      toast(`已加密保存数据源「${saved.name}」`);
+    } catch (err) {
+      // NEVER fake save success in local state on backend failure
+      setFormError(
+        isEndpointUnavailable(err)
+          ? "后端数据源保存端点 (/api/v1/datasources) 尚未就绪，未写入本地状态"
+          : err instanceof Error
+          ? err.message
+          : "保存数据源失败"
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleProbeExisting = async (id: string, name: string) => {
+    try {
+      const res = await api.testExistingDatasource(id);
+      if (res.ok) {
+        toast(`${name} 只读连通检测通过（${res.latency_ms}ms）`);
+      } else {
+        toast(`${name} 连通异常：${res.error_message ?? "未知错误"}`);
+      }
+    } catch (err) {
+      toast(
+        isEndpointUnavailable(err)
+          ? "后端数据源测活端点尚未就绪"
+          : err instanceof Error
+          ? `测活失败：${err.message}`
+          : "测活失败"
+      );
+    }
   };
 
   return (
@@ -121,12 +193,41 @@ export default function DatasourcesPage() {
             <Button asChild variant="outline" size="sm">
               <Link href="/explorer">进入数据浏览 ↗</Link>
             </Button>
-            <Button size="sm" onClick={() => setDrawerOpen(true)}>
+            <Button
+              size="sm"
+              disabled={!USE_MOCK && backendUnavailable}
+              title={
+                !USE_MOCK && backendUnavailable
+                  ? "后端数据源管理端点尚未就绪"
+                  : undefined
+              }
+              onClick={() => {
+                setFormError(null);
+                setTestResult(null);
+                setDrawerOpen(true);
+              }}
+            >
               <Plus className="h-3.5 w-3.5" />
               新建数据源
             </Button>
           </div>
         </div>
+
+        {!USE_MOCK && backendUnavailable && (
+          <div className="mb-4 flex items-start gap-2 rounded-lg border border-cb-amber-border bg-cb-amber-bg px-3.5 py-2.5 text-[12.5px] text-amber-950">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-cb-amber" />
+            <div>
+              <strong>后端数据源 API 尚未就绪：</strong>当前 LIVE 模式下{" "}
+              <code className="font-mono">/api/v1/datasources</code> 返回 404/501，已禁用伪造保存与模拟连通测试。
+            </div>
+          </div>
+        )}
+
+        {loadError && !backendUnavailable && (
+          <div className="mb-4 rounded-lg border border-cb-rose-border bg-cb-rose-bg px-3.5 py-2.5 text-[12.5px] text-rose-900">
+            加载数据源失败：{loadError}
+          </div>
+        )}
 
         <div className="mb-4 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
           <div className="rounded-[10px] border border-cb-border bg-cb-surface p-3.5">
@@ -135,13 +236,13 @@ export default function DatasourcesPage() {
               {onlineCount}
             </div>
             <div className="mt-0.5 text-[11.5px] font-semibold text-cb-emerald">
-              ● 全部健康 · 支持受控浏览
+              {USE_MOCK ? "● 演示数据" : onlineCount > 0 ? "● 实时连接" : "暂无接入"}
             </div>
           </div>
           <div className="rounded-[10px] border border-cb-border bg-cb-surface p-3.5">
             <div className="text-[12px] text-cb-text-3">二期规划（异步作业）</div>
             <div className="tabular mt-1 text-[21px] font-bold text-cb-text">
-              2
+              {datasources.filter((d) => d.cat === "phase2").length}
             </div>
             <div className="mt-0.5 text-[11.5px] text-cb-text-3">
               Hive / MaxCompute / Snowflake
@@ -178,9 +279,7 @@ export default function DatasourcesPage() {
             <button
               key={key}
               type="button"
-              onClick={() =>
-                setCatFilter(key as "all" | DatasourceCategory)
-              }
+              onClick={() => setCatFilter(key as "all" | DatasourceCategory)}
               className={cn(
                 "rounded-md px-2.5 py-1 text-[12px] font-medium transition",
                 catFilter === key
@@ -193,80 +292,91 @@ export default function DatasourcesPage() {
           ))}
         </div>
 
-        <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
-          {filtered.map((ds) => {
-            const isPhase2 = ds.cat === "phase2";
-            return (
-              <div
-                key={ds.id}
-                className={cn(
-                  "flex flex-col gap-2.5 rounded-[12px] border p-4 transition hover:shadow-cb-sm",
-                  isPhase2
-                    ? "border-dashed border-cb-border-strong bg-[#FAFBFD]"
-                    : "border-cb-border bg-cb-surface hover:border-cb-border-strong"
-                )}
-              >
-                <div className="flex items-start justify-between gap-2.5">
-                  <div className="flex min-w-0 items-start gap-2.5">
-                    <span
-                      className="grid h-9 w-9 shrink-0 place-items-center rounded-[9px] text-[12px] font-bold"
-                      style={{ backgroundColor: ds.bg, color: ds.color }}
-                    >
-                      {ds.abbr}
-                    </span>
-                    <div className="min-w-0">
-                      <div className="truncate text-[14px] font-semibold text-cb-text">
-                        {ds.name}
-                      </div>
-                      <div className="truncate font-mono text-[11.5px] text-cb-text-3">
-                        {ds.engine} · {ds.host}
-                      </div>
-                    </div>
-                  </div>
-                  <TrustBadge variant={isPhase2 ? "slate" : "emerald"}>
-                    {ds.status}
-                  </TrustBadge>
-                </div>
-
-                <div className="text-[12.5px] text-cb-text-2">{ds.note}</div>
-
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5 text-[11.5px] text-cb-text-3">
-                  <span className="tabular">
-                    {ds.phase} · 延迟：{ds.latency}
-                  </span>
-                  {!isPhase2 ? (
-                    <div className="flex items-center gap-1.5">
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        onClick={() =>
-                          toast(`${ds.name} 只读连通检测通过（${ds.latency}）`)
-                        }
-                      >
-                        <Zap className="h-3 w-3" />
-                        测活
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        onClick={() =>
-                          router.push(
-                            `/explorer?table=${ds.defaultTable ?? "dws_sales_order_day"}`
-                          )
-                        }
-                      >
-                        浏览数据
-                        <ExternalLink className="h-3 w-3" />
-                      </Button>
-                    </div>
-                  ) : (
-                    <TrustBadge variant="slate">规划中</TrustBadge>
+        {loading ? (
+          <div className="flex items-center justify-center gap-2 py-16 text-[13px] text-cb-text-3">
+            <Loader2 className="h-4 w-4 animate-spin text-cb-primary" />
+            正在查询 /api/v1/datasources...
+          </div>
+        ) : filtered.length === 0 ? (
+          <div className="rounded-[12px] border border-dashed border-cb-border-strong bg-cb-surface py-12 text-center text-[13px] text-cb-text-3">
+            {backendUnavailable
+              ? "后端数据源管理端点尚未落地，暂无可展示记录"
+              : "暂无匹配的数据源"}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
+            {filtered.map((ds) => {
+              const isPhase2 = ds.cat === "phase2";
+              return (
+                <div
+                  key={ds.id}
+                  className={cn(
+                    "flex flex-col gap-2.5 rounded-[12px] border p-4 transition hover:shadow-cb-sm",
+                    isPhase2
+                      ? "border-dashed border-cb-border-strong bg-[#FAFBFD]"
+                      : "border-cb-border bg-cb-surface hover:border-cb-border-strong"
                   )}
+                >
+                  <div className="flex items-start justify-between gap-2.5">
+                    <div className="flex min-w-0 items-start gap-2.5">
+                      <span
+                        className="grid h-9 w-9 shrink-0 place-items-center rounded-[9px] text-[12px] font-bold"
+                        style={{ backgroundColor: ds.bg, color: ds.color }}
+                      >
+                        {ds.abbr}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="truncate text-[14px] font-semibold text-cb-text">
+                          {ds.name}
+                        </div>
+                        <div className="truncate font-mono text-[11.5px] text-cb-text-3">
+                          {ds.engine} · {ds.host}
+                        </div>
+                      </div>
+                    </div>
+                    <TrustBadge variant={isPhase2 ? "slate" : "emerald"}>
+                      {ds.status}
+                    </TrustBadge>
+                  </div>
+
+                  <div className="text-[12.5px] text-cb-text-2">{ds.note}</div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5 text-[11.5px] text-cb-text-3">
+                    <span className="tabular">
+                      {ds.phase} · 延迟：{ds.latency}
+                    </span>
+                    {!isPhase2 ? (
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => handleProbeExisting(ds.id, ds.name)}
+                        >
+                          <Zap className="h-3 w-3" />
+                          测活
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          onClick={() =>
+                            router.push(
+                              `/explorer?datasourceId=${encodeURIComponent(ds.id)}${ds.defaultTable ? `&table=${encodeURIComponent(ds.defaultTable)}` : ""}`
+                            )
+                          }
+                        >
+                          浏览数据
+                          <ExternalLink className="h-3 w-3" />
+                        </Button>
+                      </div>
+                    ) : (
+                      <TrustBadge variant="slate">规划中</TrustBadge>
+                    )}
+                  </div>
                 </div>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* New Datasource Drawer */}
@@ -379,6 +489,13 @@ export default function DatasourcesPage() {
                 />
               </div>
 
+              {formError && (
+                <div className="flex items-start gap-2 rounded-lg border border-cb-rose-border bg-cb-rose-bg px-3 py-2 text-[12px] text-rose-900">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-cb-rose" />
+                  <span>{formError}</span>
+                </div>
+              )}
+
               {testResult && (
                 <div className="flex items-start gap-2 rounded-lg border border-cb-emerald-border bg-cb-emerald-bg px-3 py-2 text-[12px] text-emerald-950">
                   <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-cb-emerald" />
@@ -399,10 +516,12 @@ export default function DatasourcesPage() {
           </div>
 
           <div className="flex items-center justify-end gap-2 border-t border-cb-border bg-[#FAFBFD] px-[18px] py-3">
-            <Button variant="outline" disabled={testing} onClick={handleTest}>
+            <Button variant="outline" disabled={testing || saving} onClick={handleTest}>
               {testing ? "检测中..." : "测试连接与只读权限"}
             </Button>
-            <Button onClick={handleSave}>加密并保存</Button>
+            <Button disabled={saving || testing} onClick={handleSave}>
+              {saving ? "保存中..." : "加密并保存"}
+            </Button>
           </div>
         </SheetContent>
       </Sheet>

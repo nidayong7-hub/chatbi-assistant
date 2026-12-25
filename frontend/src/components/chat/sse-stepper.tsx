@@ -1,7 +1,14 @@
 "use client";
 
 import * as React from "react";
-import { AlertTriangle, Check, Loader2, RotateCcw } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  Clock,
+  HelpCircle,
+  Loader2,
+  RotateCcw,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
@@ -14,7 +21,12 @@ export const SSE_STAGE_LABELS = [
   { key: "summary", label: "本地摘要" },
 ];
 
-export type StepperStatus = "running" | "done" | "error";
+export type StepperStatus =
+  | "running"
+  | "done"
+  | "error"
+  | "clarification_required"
+  | "async_submitted";
 
 export function SseStageStepper({
   activeIndex,
@@ -35,6 +47,10 @@ export function SseStageStepper({
             status === "done" || idx < activeIndex;
           const isRunning =
             status === "running" && idx === activeIndex;
+          const isPaused =
+            (status === "clarification_required" ||
+              status === "async_submitted") &&
+            idx === activeIndex;
           const isError =
             status === "error" && idx === activeIndex;
 
@@ -46,12 +62,24 @@ export function SseStageStepper({
                   isDone && "bg-cb-emerald-bg font-medium text-cb-emerald",
                   isRunning &&
                     "animate-pulse-soft bg-cb-primary-soft font-semibold text-cb-primary",
+                  isPaused &&
+                    status === "clarification_required" &&
+                    "bg-blue-100 font-semibold text-blue-800",
+                  isPaused &&
+                    status === "async_submitted" &&
+                    "bg-indigo-100 font-semibold text-indigo-800",
                   isError && "bg-cb-rose-bg font-semibold text-cb-rose",
-                  !isDone && !isRunning && !isError && "text-cb-text-4"
+                  !isDone && !isRunning && !isPaused && !isError && "text-cb-text-4"
                 )}
               >
                 {isDone && <Check className="h-3 w-3" />}
                 {isRunning && <Loader2 className="h-3 w-3 animate-spin" />}
+                {isPaused && status === "clarification_required" && (
+                  <HelpCircle className="h-3 w-3" />
+                )}
+                {isPaused && status === "async_submitted" && (
+                  <Clock className="h-3 w-3" />
+                )}
                 {isError && <AlertTriangle className="h-3 w-3" />}
                 {step.label}
               </span>

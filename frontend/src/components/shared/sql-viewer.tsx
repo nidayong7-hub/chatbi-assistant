@@ -141,3 +141,25 @@ export function SqlDiffView({
     </div>
   );
 }
+
+export function DlpHighlightedText({ text }: { text: string }) {
+  const parts = text.split(/(<MASK_\d+(?::[A-Z0-9_]+)?>|<REGION_\d+>)/g);
+  return (
+    <>
+      {parts.map((part, i) => {
+        if (/^<(?:MASK_\d+(?::[A-Z0-9_]+)?|REGION_\d+)>$/.test(part)) {
+          return (
+            <span
+              key={i}
+              className="mx-[1px] inline-flex items-center gap-0.5 rounded border border-amber-500 bg-amber-100 px-1 py-0 align-baseline font-mono text-[11px] font-bold text-amber-900"
+              title="Egress DLP 脱敏占位符（原始敏感值未出网）"
+            >
+              🛡 {part}
+            </span>
+          );
+        }
+        return <React.Fragment key={i}>{part}</React.Fragment>;
+      })}
+    </>
+  );
+}

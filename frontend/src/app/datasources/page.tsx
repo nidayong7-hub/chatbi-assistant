@@ -274,7 +274,9 @@ export default function DatasourcesPage() {
       if (reqEpoch !== getSessionEpoch() || signal?.aborted) return;
       if (res.ok !== true) {
         toast(
-          `${name} 连接失败：${res.error_message ?? "后端未返回成功标志"}`
+          canViewDevTrace && res.error_message
+            ? `${name} 连接失败：${res.error_message}`
+            : `${name} 连接失败，请核查连接配置或联系管理员。`
         );
       } else if (res.is_read_only_verified !== true) {
         toast(
@@ -654,8 +656,9 @@ export default function DatasourcesPage() {
                   <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-cb-rose" />
                   <div>
                     <strong>连接失败：</strong>
-                    {testResult.error_message ??
-                      "目标数据库无法连接或认证失败（已阻止保存）"}
+                    {canViewDevTrace && testResult.error_message
+                      ? testResult.error_message
+                      : "目标数据源无法连接或认证未通过（已阻止保存）。"}
                   </div>
                 </div>
               )}

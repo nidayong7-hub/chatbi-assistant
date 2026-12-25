@@ -6,6 +6,7 @@ import {
   advanceSessionEpoch,
   api,
   getSessionEpoch,
+  setAccessToken,
   USE_MOCK,
 } from "@/lib/api";
 import {
@@ -31,6 +32,7 @@ import type {
   DatasourceItem,
   EvalFeedbackItem,
   GoldenSqlItem,
+  LoginRequest,
   SemanticDimension,
   SemanticMetric,
   UserProfile,
@@ -60,7 +62,8 @@ interface AppContextValue {
     nextUser: UserProfile | null,
     opts?: { preserveEpoch?: boolean }
   ) => void;
-  logout: () => Promise<void>;
+  login: (payload: LoginRequest) => Promise<UserProfile | null>;
+  logout: () => Promise<boolean>;
 
   datasources: DatasourceItem[];
   setDatasources: React.Dispatch<React.SetStateAction<DatasourceItem[]>>;
@@ -228,8 +231,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [resetUserScopedState, user]);
 
-  // Restore server session in LIVE mode via POST /auth/refresh + GET /auth/me
-  // Guarded by sessionEpoch + AbortController so stale startup refresh cannot overwrite a newer login/logout.
+  // Atomic login owned by root AppProvider: even if /login unmounts mid-flight,
+  // access token and user identity are ALWAYS committed together under the exact same sessionEpoch.
+  const login = React.useCallback(
+    async (payload: LoginRequest): Promise<UserProfile | null> => {
+      const { response, epoch } = await api.login(payload);
+      if (epoch !== getSessionEpoch()) {
+        return null;
+      }
+      if (!setAccessToken(response.access_token, epoch)) {
+        return null;
+      }
+      switchUser(response.user, { preserveEpoch: true });
+      return response.user;
+    },
+    [switchUser]
+  );
+
+  // Restore server session in LIVE mode via POST /auth/refresh + GET /auth/me.
+  // Token and user identity are committed atomically ONLY after BOTH succeed under the same sessionEpoch.
   React.useEffect(() => {
     if (USE_MOCK) return;
     let cancelled = false;
@@ -237,13 +257,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const controller = new AbortController();
     (async () => {
       try {
-        await api.refreshSession(epoch);
+        const refreshed = await api.refreshSession(epoch);
         if (cancelled || epoch !== getSessionEpoch()) return;
-        const profile = await api.getMe(controller.signal);
+        const profile = await api.getMe(
+          controller.signal,
+          refreshed.response.access_token
+        );
         if (cancelled || epoch !== getSessionEpoch()) return;
-        switchUser(profile, { preserveEpoch: true });
+        if (setAccessToken(refreshed.response.access_token, epoch)) {
+          switchUser(profile, { preserveEpoch: true });
+        }
       } catch {
         if (cancelled || epoch !== getSessionEpoch()) return;
+        setAccessToken(null, epoch);
         switchUser(null, { preserveEpoch: true });
       }
     })();
@@ -253,16 +279,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, [switchUser]);
 
-  const logout = React.useCallback(async () => {
+  const logout = React.useCallback(async (): Promise<boolean> => {
+    const logoutEpoch = advanceSessionEpoch();
+    setAccessToken(null, logoutEpoch);
+    switchUser(null, { preserveEpoch: true });
     try {
-      await api.logout();
+      await api.logoutRequest(logoutEpoch);
     } finally {
-      if (USE_MOCK) {
-        switchUser(DEMO_USER, { preserveEpoch: true });
-      } else {
-        switchUser(null, { preserveEpoch: true });
-      }
+      // Only clear if no newer login superseded this logout
+      setAccessToken(null, logoutEpoch);
     }
+    if (logoutEpoch !== getSessionEpoch()) {
+      return false;
+    }
+    if (USE_MOCK) {
+      switchUser(DEMO_USER, { preserveEpoch: true });
+    }
+    return true;
   }, [switchUser]);
 
   const toast = React.useCallback((message: string) => {
@@ -363,6 +396,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     canViewDevTrace,
     resetUserScopedState,
     switchUser,
+    login,
     logout,
     datasources,
     setDatasources,

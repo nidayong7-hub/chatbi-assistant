@@ -27,8 +27,9 @@ import {
 } from "@/lib/api";
 import {
   formatSafeErrorForUser,
+  safeBusinessInterpretation,
+  safeBusinessSseError,
   sanitizeBusinessStep,
-  sanitizeBusinessText,
 } from "@/lib/authz";
 import { useApp } from "@/components/providers/app-provider";
 import { TrustBadge } from "@/components/shared/trust-badge";
@@ -322,7 +323,7 @@ export function ChatWorkbench() {
                   ...m,
                   explanation: canViewDevTrace
                     ? evt.explanation
-                    : sanitizeBusinessText(evt.explanation),
+                    : safeBusinessInterpretation(evt.track),
                   sqlPreview: canViewDevTrace ? evt.sql_preview : undefined,
                 };
               }
@@ -345,7 +346,7 @@ export function ChatWorkbench() {
                   status: "error",
                   errorDetail: canViewDevTrace
                     ? `${evt.code}: ${evt.detail}`
-                    : sanitizeBusinessText(evt.detail),
+                    : safeBusinessSseError(evt.code),
                   columns: undefined,
                   rows: undefined,
                   truncated: undefined,
@@ -728,7 +729,9 @@ export function ChatWorkbench() {
                               {opt.desc}
                             </div>
                             <div className="font-mono text-[11px] text-cb-text-4">
-                              metric: {opt.code} · dw_sales.dws_sales_order_day
+                              {canViewDevTrace
+                                ? `metric: ${opt.code} · dw_sales.dws_sales_order_day`
+                                : `认证口径：${opt.name} · 销售分析域`}
                             </div>
                           </div>
                         );
@@ -860,7 +863,13 @@ export function ChatWorkbench() {
                                 : "border-slate-200 bg-slate-100 text-slate-700"
                             )}
                           >
-                            <span>{st.span_kind ?? (st.isLlm ? "LLM" : "CHAIN")}</span>
+                            <span>
+                              {canViewDevTrace
+                                ? st.span_kind ?? (st.isLlm ? "LLM" : "CHAIN")
+                                : st.isLlm
+                                ? "语义规划"
+                                : "本地执行"}
+                            </span>
                             <span className="font-semibold">{st.dur}ms</span>
                           </span>
                         ))}

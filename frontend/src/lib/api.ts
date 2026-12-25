@@ -3,8 +3,9 @@
 // Default API_BASE_URL is same-origin "/api/v1" for Nginx/Compose deployment.
 // ============================================================================
 import {
+  safeBusinessInterpretation,
+  safeBusinessSseError,
   sanitizeBusinessStep,
-  sanitizeBusinessText,
   sanitizeTraceForBusinessView,
 } from "@/lib/authz";
 import {
@@ -508,7 +509,7 @@ export function normalizeAuditTraceDetail(
 
     const safeSummary = includeDevFields
       ? s.summary ?? s.error_message ?? `${kind} 阶段执行完成`
-      : sanitizeBusinessText(s.summary ?? `${kind} 阶段执行完成`);
+      : `${kind === "LLM" ? "语义规划" : "本地执行"}阶段已完成。`;
 
     return {
       id,
@@ -662,7 +663,11 @@ export function normalizeAuditTraceDetail(
 
 export const api = {
   // --- Auth (/api/v1/auth/*) ---
-  async login(payload: LoginRequest): Promise<TokenResponse> {
+  // Note: login() and refreshSession() do NOT mutate accessTokenMemory directly.
+  // Callers (AppProvider) atomically commit token + user identity under the same sessionEpoch.
+  async login(
+    payload: LoginRequest
+  ): Promise<{ response: TokenResponse; epoch: number }> {
     const epoch = advanceSessionEpoch();
     const signal = getSessionSignal();
     if (!USE_MOCK) {
@@ -674,28 +679,32 @@ export const api = {
       if (epoch !== sessionEpoch) {
         throw new DOMException("Session superseded", "AbortError");
       }
-      setAccessToken(data.access_token, epoch);
-      return data;
+      return { response: data, epoch };
     }
     await delay(280);
     if (epoch !== sessionEpoch) {
       throw new DOMException("Session superseded", "AbortError");
     }
-    const token = "mock-jwt-access-token";
-    setAccessToken(token, epoch);
     const lower = (payload.username ?? "").toLowerCase();
     const isDevDemo =
-      lower === "lin_dev" || lower === "lin@company.internal" || lower === "admin";
+      lower === "lin_dev" ||
+      lower === "lin@company.internal" ||
+      lower === "admin";
     const baseUser = isDevDemo ? DEMO_DEV_USER : DEMO_USER;
     return {
-      access_token: token,
-      token_type: "bearer",
-      expires_in: 900,
-      user: { ...baseUser, email: payload.username || baseUser.email },
+      epoch,
+      response: {
+        access_token: "mock-jwt-access-token",
+        token_type: "bearer",
+        expires_in: 900,
+        user: { ...baseUser, email: payload.username || baseUser.email },
+      },
     };
   },
 
-  async refreshSession(expectedEpoch?: number): Promise<TokenResponse> {
+  async refreshSession(
+    expectedEpoch?: number
+  ): Promise<{ response: TokenResponse; epoch: number }> {
     const epoch = expectedEpoch ?? sessionEpoch;
     const signal = getSessionSignal();
     if (!USE_MOCK) {
@@ -706,20 +715,23 @@ export const api = {
       if (epoch !== sessionEpoch) {
         throw new DOMException("Session superseded", "AbortError");
       }
-      setAccessToken(data.access_token, epoch);
-      return data;
+      return { response: data, epoch };
     }
     return {
-      access_token: "mock-jwt-access-token",
-      token_type: "bearer",
-      expires_in: 900,
-      user: DEMO_USER,
+      epoch,
+      response: {
+        access_token: "mock-jwt-access-token",
+        token_type: "bearer",
+        expires_in: 900,
+        user: DEMO_USER,
+      },
     };
   },
 
-  async logout(): Promise<{ ok: boolean }> {
-    advanceSessionEpoch();
-    setAccessToken(null);
+  async logoutRequest(expectedEpoch: number): Promise<{ ok: boolean }> {
+    // Pass expectedEpoch to setAccessToken so an older logout finishing after
+    // a newer login can NEVER wipe the new session's access token.
+    setAccessToken(null, expectedEpoch);
     try {
       if (!USE_MOCK) {
         return await apiFetch<{ ok: boolean }>("/auth/logout", {
@@ -728,13 +740,27 @@ export const api = {
       }
       return { ok: true };
     } finally {
-      setAccessToken(null);
+      setAccessToken(null, expectedEpoch);
     }
   },
 
-  async getMe(signal?: AbortSignal): Promise<UserProfile> {
+  async logout(): Promise<{ ok: boolean; epoch: number }> {
+    const epoch = advanceSessionEpoch();
+    const res = await this.logoutRequest(epoch);
+    return { ...res, epoch };
+  },
+
+  async getMe(
+    signal?: AbortSignal,
+    bearerTokenOverride?: string
+  ): Promise<UserProfile> {
     if (!USE_MOCK) {
-      return apiFetch<UserProfile>("/auth/me", { signal });
+      return apiFetch<UserProfile>("/auth/me", {
+        signal,
+        headers: bearerTokenOverride
+          ? { Authorization: `Bearer ${bearerTokenOverride}` }
+          : undefined,
+      });
     }
     return DEMO_USER;
   },
@@ -796,8 +822,8 @@ export const api = {
         return {
           event: "interpretation",
           track: evt.track,
-          explanation: sanitizeBusinessText(evt.explanation),
-          // Strip sql_preview and raw spec for non-privileged roles
+          explanation: safeBusinessInterpretation(evt.track),
+          // Strictly drop sql_preview and spec for non-privileged roles
         };
       }
       if (evt.event === "step_trace") {
@@ -810,7 +836,7 @@ export const api = {
         return {
           event: "error",
           code: evt.code,
-          detail: sanitizeBusinessText(evt.detail),
+          detail: safeBusinessSseError(evt.code),
           request_id: evt.request_id,
         };
       }
@@ -1064,10 +1090,14 @@ export const api = {
     yield {
       event: "summary",
       content: isFinance
-        ? "本地规则摘要（已禁用外部 AI）：2025-11 授权法人主体 CN01、CN02 合计确认收入 1,100.5 万元，均达成月度预算目标，明细 0 出网。"
+        ? "本地规则摘要（已禁用外部 AI）：2025-11 授权法人主体合计确认收入 1,100.5 万元，均达成月度预算目标，明细 0 出网。"
         : isExcel
-        ? `本地规则摘要：基于沙箱表 ${params.anchoredTable || "upload_q4_sales"} 共匹配 4 个城市门店汇总，上海涉及促销额最高（645,100 元）；结果已按 LIMIT 1000 保护。`
-        : "本地规则摘要：华东核心 4 城净销售额合计 1,256.1 万元，杭州同比增速领先（+21.1%）。已自动注入 region_code = 'EAST_CN'。",
+        ? includeDevFields
+          ? `本地规则摘要：基于沙箱表 ${params.anchoredTable || "upload_q4_sales"} 共匹配 4 个城市门店汇总，上海涉及促销额最高（645,100 元）；结果已按 LIMIT 1000 保护。`
+          : "本地规则摘要：基于您上传的沙箱数据共匹配 4 个城市门店汇总，上海涉及促销额最高（645,100 元）；结果已受控保护。"
+        : includeDevFields
+        ? "本地规则摘要：华东核心 4 城净销售额合计 1,256.1 万元，杭州同比增速领先（+21.1%）。已自动注入 region_code = 'EAST_CN'。"
+        : "本地规则摘要：华东核心 4 城净销售额合计 1,256.1 万元，杭州同比增速领先（+21.1%），已按权限范围过滤。",
       dlp_level: isFinance ? "L3" : "L1",
     };
 

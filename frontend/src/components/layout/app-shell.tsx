@@ -169,8 +169,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const handleLogoutOrSwitch = async () => {
     if (!USE_MOCK) {
-      await logout();
-      router.replace("/login");
+      const shouldRedirect = await logout();
+      // Skip redirect if a newer login superseded this logout
+      if (shouldRedirect) {
+        router.replace("/login");
+      }
     } else {
       router.push("/login");
     }

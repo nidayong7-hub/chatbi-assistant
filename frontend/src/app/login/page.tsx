@@ -5,18 +5,17 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowLeft, Shield, Terminal } from "lucide-react";
 import {
-  api,
-  getSessionEpoch,
   isAbortError,
   USE_MOCK,
 } from "@/lib/api";
+import { formatSafeErrorForUser } from "@/lib/authz";
 import { DEMO_DEV_USER, DEMO_USER } from "@/lib/mock-data";
 import { useApp } from "@/components/providers/app-provider";
 import { Button } from "@/components/ui/button";
 
 export default function LoginPage() {
   const router = useRouter();
-  const { switchUser, toast } = useApp();
+  const { login, toast } = useApp();
   const [username, setUsername] = React.useState(
     USE_MOCK ? "wangming@company.internal" : ""
   );
@@ -40,34 +39,25 @@ export default function LoginPage() {
     }
     setLoading(true);
     setError(null);
-    let loginEpoch = getSessionEpoch();
     try {
-      const loginPromise = api.login({ username: targetUser, password });
-      // api.login synchronously advances sessionEpoch before awaiting fetch
-      loginEpoch = getSessionEpoch();
-      const res = await loginPromise;
-      if (!mountedRef.current || loginEpoch !== getSessionEpoch()) return;
-      switchUser(res.user, { preserveEpoch: true });
+      // Atomic token + identity commit inside root AppProvider (safe even if /login unmounts mid-flight)
+      const authedUser = await login({ username: targetUser, password });
+      if (!mountedRef.current || !authedUser) return;
       toast(
         providerLabel
-          ? `已通过「${providerLabel}」登录：${res.user.display_name}`
-          : `欢迎回来，${res.user.display_name}`
+          ? `已通过「${providerLabel}」登录：${authedUser.display_name}`
+          : `欢迎回来，${authedUser.display_name}`
       );
       router.push("/");
     } catch (err) {
-      if (
-        !mountedRef.current ||
-        loginEpoch !== getSessionEpoch() ||
-        isAbortError(err)
-      ) {
+      if (!mountedRef.current || isAbortError(err)) {
         return;
       }
-      switchUser(null, { preserveEpoch: true });
       setError(
-        err instanceof Error ? err.message : "登录失败，请检查账号密码或后端连接"
+        formatSafeErrorForUser(err, false, "登录失败，请检查账号密码或后端连接。")
       );
     } finally {
-      if (mountedRef.current && loginEpoch === getSessionEpoch()) {
+      if (mountedRef.current) {
         setLoading(false);
       }
     }

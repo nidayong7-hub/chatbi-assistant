@@ -616,38 +616,50 @@ export function Track1ResultCard({
           )}
         </div>
 
-        {/* SQL Provenance Collapsible */}
-        <div className="overflow-hidden rounded-lg border border-cb-border">
-          <button
-            type="button"
-            onClick={() => setSqlOpen((o) => !o)}
-            className="flex w-full items-center justify-between bg-cb-bg px-3 py-2 text-[12px] font-medium text-cb-text-2 hover:bg-cb-surface-2"
-          >
+        {/* SQL Provenance Collapsible — strictly privileged dev/admin/audit roles only */}
+        {canViewDevTrace ? (
+          <div className="overflow-hidden rounded-lg border border-cb-border">
+            <button
+              type="button"
+              onClick={() => setSqlOpen((o) => !o)}
+              className="flex w-full items-center justify-between bg-cb-bg px-3 py-2 text-[12px] font-medium text-cb-text-2 hover:bg-cb-surface-2"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Code2 className="h-3.5 w-3.5 text-cb-indigo" />
+                SQL 溯源预览（已高亮 AST 自动注入的 RLS / BR 默认过滤行）
+              </span>
+              <ChevronDown
+                className={cn(
+                  "h-3.5 w-3.5 text-cb-text-3 transition-transform",
+                  sqlOpen && "rotate-180"
+                )}
+              />
+            </button>
+            {sqlOpen && (
+              <div className="relative bg-slate-900 p-2">
+                <button
+                  type="button"
+                  onClick={() => copyText(data.sql, "已复制 SQL 到剪贴板")}
+                  className="absolute right-3 top-3 inline-flex items-center gap-1 rounded bg-slate-700 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-600"
+                >
+                  <Copy className="h-3 w-3" />
+                  复制 SQL
+                </button>
+                <SqlCodeBlock sql={data.sql} className="rounded-none p-2" />
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-cb-border bg-cb-bg px-3 py-2 text-[12px] text-cb-text-2">
             <span className="inline-flex items-center gap-1.5">
-              <Code2 className="h-3.5 w-3.5 text-cb-indigo" />
-              SQL 溯源预览（已高亮 AST 自动注入的 RLS / BR 默认过滤行）
+              <Shield className="h-3.5 w-3.5 text-cb-indigo" />
+              认证口径溯源：<strong>{data.metricLabel} {data.metricVersion}</strong>（{data.rangeLabel} · {data.excludeLabel} · 按{data.dimLabel}）
             </span>
-            <ChevronDown
-              className={cn(
-                "h-3.5 w-3.5 text-cb-text-3 transition-transform",
-                sqlOpen && "rotate-180"
-              )}
-            />
-          </button>
-          {sqlOpen && (
-            <div className="relative bg-slate-900 p-2">
-              <button
-                type="button"
-                onClick={() => copyText(data.sql, "已复制 SQL 到剪贴板")}
-                className="absolute right-3 top-3 inline-flex items-center gap-1 rounded bg-slate-700 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-600"
-              >
-                <Copy className="h-3 w-3" />
-                复制 SQL
-              </button>
-              <SqlCodeBlock sql={data.sql} className="rounded-none p-2" />
-            </div>
-          )}
-        </div>
+            <span className="text-[11px] text-cb-text-4">
+              SQL 与物理表名仅研发/管理员可见
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Footer */}

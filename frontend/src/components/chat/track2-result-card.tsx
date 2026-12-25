@@ -21,7 +21,7 @@ ORDER BY return_rate DESC
 LIMIT 1000; /* [AST Forced Row Cap · truncated=true] */`;
 
 export function Track2ResultCard() {
-  const { openTraceDrawer } = useApp();
+  const { canViewDevTrace, openTraceDrawer } = useApp();
   const [view, setView] = React.useState<"table" | "bar">("table");
   const [sqlOpen, setSqlOpen] = React.useState(false);
 
@@ -166,25 +166,36 @@ export function Track2ResultCard() {
           </div>
         )}
 
-        <div className="overflow-hidden rounded-lg border border-cb-border">
-          <button
-            type="button"
-            onClick={() => setSqlOpen((o) => !o)}
-            className="flex w-full items-center justify-between bg-cb-bg px-3 py-2 text-[12px] font-medium text-cb-text-2 hover:bg-cb-surface-2"
-          >
-            <span className="inline-flex items-center gap-1.5">
-              <Code2 className="h-3.5 w-3.5 text-cb-indigo" />
-              SQL 溯源预览（含自修复后 DuckDB 方言与 LIMIT 1000）
+        {canViewDevTrace ? (
+          <div className="overflow-hidden rounded-lg border border-cb-border">
+            <button
+              type="button"
+              onClick={() => setSqlOpen((o) => !o)}
+              className="flex w-full items-center justify-between bg-cb-bg px-3 py-2 text-[12px] font-medium text-cb-text-2 hover:bg-cb-surface-2"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Code2 className="h-3.5 w-3.5 text-cb-indigo" />
+                SQL 溯源预览（含自修复后 DuckDB 方言与 LIMIT 1000）
+              </span>
+              <ChevronDown
+                className={cn(
+                  "h-3.5 w-3.5 transition-transform",
+                  sqlOpen && "rotate-180"
+                )}
+              />
+            </button>
+            {sqlOpen && (
+              <SqlCodeBlock sql={TRACK2_SQL} className="rounded-none" />
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-cb-border bg-cb-bg px-3 py-2 text-[12px] text-cb-text-2">
+            <span>探索性沙箱查询 · 已按安全上限保护（明细 0 出网）</span>
+            <span className="text-[11px] text-cb-text-4">
+              SQL 与物理表名仅研发/管理员可见
             </span>
-            <ChevronDown
-              className={cn(
-                "h-3.5 w-3.5 transition-transform",
-                sqlOpen && "rotate-180"
-              )}
-            />
-          </button>
-          {sqlOpen && <SqlCodeBlock sql={TRACK2_SQL} className="rounded-none" />}
-        </div>
+          </div>
+        )}
       </div>
     </div>
   );

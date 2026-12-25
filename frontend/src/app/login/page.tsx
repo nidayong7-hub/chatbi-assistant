@@ -4,7 +4,12 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowLeft, Shield, Terminal } from "lucide-react";
-import { api, USE_MOCK } from "@/lib/api";
+import {
+  api,
+  getSessionEpoch,
+  isAbortError,
+  USE_MOCK,
+} from "@/lib/api";
 import { DEMO_DEV_USER, DEMO_USER } from "@/lib/mock-data";
 import { useApp } from "@/components/providers/app-provider";
 import { Button } from "@/components/ui/button";
@@ -19,6 +24,14 @@ export default function LoginPage() {
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
 
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const handleLogin = async (providerLabel?: string, overrideUsername?: string) => {
     const targetUser = (overrideUsername ?? username).trim();
     if (!targetUser || !password) {
@@ -27,9 +40,14 @@ export default function LoginPage() {
     }
     setLoading(true);
     setError(null);
+    let loginEpoch = getSessionEpoch();
     try {
-      const res = await api.login({ username: targetUser, password });
-      switchUser(res.user);
+      const loginPromise = api.login({ username: targetUser, password });
+      // api.login synchronously advances sessionEpoch before awaiting fetch
+      loginEpoch = getSessionEpoch();
+      const res = await loginPromise;
+      if (!mountedRef.current || loginEpoch !== getSessionEpoch()) return;
+      switchUser(res.user, { preserveEpoch: true });
       toast(
         providerLabel
           ? `已通过「${providerLabel}」登录：${res.user.display_name}`
@@ -37,12 +55,21 @@ export default function LoginPage() {
       );
       router.push("/");
     } catch (err) {
-      switchUser(null);
+      if (
+        !mountedRef.current ||
+        loginEpoch !== getSessionEpoch() ||
+        isAbortError(err)
+      ) {
+        return;
+      }
+      switchUser(null, { preserveEpoch: true });
       setError(
         err instanceof Error ? err.message : "登录失败，请检查账号密码或后端连接"
       );
     } finally {
-      setLoading(false);
+      if (mountedRef.current && loginEpoch === getSessionEpoch()) {
+        setLoading(false);
+      }
     }
   };
 

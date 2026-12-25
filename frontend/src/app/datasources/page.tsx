@@ -23,7 +23,14 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/dialog-sheet";
-import { api, isEndpointUnavailable, USE_MOCK } from "@/lib/api";
+import {
+  api,
+  getSessionEpoch,
+  isAbortError,
+  isEndpointUnavailable,
+  USE_MOCK,
+} from "@/lib/api";
+import { formatSafeErrorForUser } from "@/lib/authz";
 import { cn } from "@/lib/utils";
 import type {
   DatasourceCategory,
@@ -39,7 +46,9 @@ const DEFAULT_PORTS: Record<string, string> = {
 
 export default function DatasourcesPage() {
   const router = useRouter();
-  const { user, datasources, setDatasources, toast } = useApp();
+  const { user, canViewDevTrace, datasources, setDatasources, toast } =
+    useApp();
+  const actionAbortRef = React.useRef<AbortController | null>(null);
   const [catFilter, setCatFilter] = React.useState<"all" | DatasourceCategory>(
     "all"
   );
@@ -89,41 +98,64 @@ export default function DatasourcesPage() {
     testResult?.is_read_only_verified === true &&
     verifiedFingerprint === formFingerprint;
 
-  // Clear stale datasources and form verification whenever account identity changes
+  // Clear stale datasources and abort in-flight actions whenever account identity changes or unmounts
   React.useEffect(() => {
+    actionAbortRef.current?.abort();
+    const controller = new AbortController();
+    actionAbortRef.current = controller;
+    const reqEpoch = getSessionEpoch();
+
     setTestResult(null);
     setVerifiedFingerprint(null);
     setFormError(null);
+    setTesting(false);
+    setSaving(false);
     setDrawerOpen(false);
-    if (USE_MOCK) return;
+    if (USE_MOCK) {
+      return () => {
+        controller.abort();
+      };
+    }
     let cancelled = false;
     setDatasources([]);
     setLoading(true);
     setLoadError(null);
     setBackendUnavailable(false);
     api
-      .getDatasources()
+      .getDatasources(controller.signal)
       .then((list) => {
-        if (!cancelled) setDatasources(list);
+        if (cancelled || reqEpoch !== getSessionEpoch()) return;
+        setDatasources(list);
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (
+          cancelled ||
+          reqEpoch !== getSessionEpoch() ||
+          isAbortError(err)
+        ) {
+          return;
+        }
         // Ensure zero residual datasources from any previous account on 403/error
         setDatasources([]);
         if (isEndpointUnavailable(err)) {
           setBackendUnavailable(true);
         }
         setLoadError(
-          err instanceof Error ? err.message : "加载数据源列表失败"
+          formatSafeErrorForUser(
+            err,
+            canViewDevTrace,
+            "加载数据源列表失败，请稍后重试。"
+          )
         );
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && reqEpoch === getSessionEpoch()) setLoading(false);
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [setDatasources, user?.id]);
+  }, [canViewDevTrace, setDatasources, user?.id]);
 
   const invalidateVerification = () => {
     setTestResult(null);
@@ -152,13 +184,16 @@ export default function DatasourcesPage() {
       setFormError("请先填写内网主机、数据库和只读用户名后再测试连接");
       return;
     }
+    const reqEpoch = getSessionEpoch();
+    const signal = actionAbortRef.current?.signal;
     const testedFingerprint = formFingerprint;
     setTesting(true);
     setTestResult(null);
     setVerifiedFingerprint(null);
     setFormError(null);
     try {
-      const res = await api.testDatasourceConnection(buildPayload());
+      const res = await api.testDatasourceConnection(buildPayload(), signal);
+      if (reqEpoch !== getSessionEpoch() || signal?.aborted) return;
       setTestResult(res);
       if (res.ok === true && res.is_read_only_verified === true) {
         setVerifiedFingerprint(testedFingerprint);
@@ -166,17 +201,24 @@ export default function DatasourcesPage() {
         setVerifiedFingerprint(null);
       }
     } catch (err) {
+      if (
+        reqEpoch !== getSessionEpoch() ||
+        signal?.aborted ||
+        isAbortError(err)
+      ) {
+        return;
+      }
       setTestResult(null);
       setVerifiedFingerprint(null);
       setFormError(
         isEndpointUnavailable(err)
           ? "后端数据源连通测试端点 (/api/v1/datasources/test) 尚未就绪"
-          : err instanceof Error
-          ? err.message
-          : "测试连接失败"
+          : formatSafeErrorForUser(err, canViewDevTrace, "测试连接失败")
       );
     } finally {
-      setTesting(false);
+      if (reqEpoch === getSessionEpoch() && !signal?.aborted) {
+        setTesting(false);
+      }
     }
   };
 
@@ -191,32 +233,45 @@ export default function DatasourcesPage() {
       );
       return;
     }
+    const reqEpoch = getSessionEpoch();
+    const signal = actionAbortRef.current?.signal;
     setSaving(true);
     setFormError(null);
     try {
-      const saved = await api.createDatasource(buildPayload());
+      const saved = await api.createDatasource(buildPayload(), signal);
+      if (reqEpoch !== getSessionEpoch() || signal?.aborted) return;
       setDatasources((prev) => [saved, ...prev]);
       setDrawerOpen(false);
       invalidateVerification();
       setDsPassword("");
       toast(`已加密保存数据源「${saved.name}」`);
     } catch (err) {
+      if (
+        reqEpoch !== getSessionEpoch() ||
+        signal?.aborted ||
+        isAbortError(err)
+      ) {
+        return;
+      }
       // NEVER fake save success in local state on backend failure
       setFormError(
         isEndpointUnavailable(err)
           ? "后端数据源保存端点 (/api/v1/datasources) 尚未就绪，未写入本地状态"
-          : err instanceof Error
-          ? err.message
-          : "保存数据源失败"
+          : formatSafeErrorForUser(err, canViewDevTrace, "保存数据源失败")
       );
     } finally {
-      setSaving(false);
+      if (reqEpoch === getSessionEpoch() && !signal?.aborted) {
+        setSaving(false);
+      }
     }
   };
 
   const handleProbeExisting = async (id: string, name: string) => {
+    const reqEpoch = getSessionEpoch();
+    const signal = actionAbortRef.current?.signal;
     try {
-      const res = await api.testExistingDatasource(id);
+      const res = await api.testExistingDatasource(id, signal);
+      if (reqEpoch !== getSessionEpoch() || signal?.aborted) return;
       if (res.ok !== true) {
         toast(
           `${name} 连接失败：${res.error_message ?? "后端未返回成功标志"}`
@@ -229,12 +284,17 @@ export default function DatasourcesPage() {
         toast(`${name} 只读校验通过（${res.latency_ms}ms）`);
       }
     } catch (err) {
+      if (
+        reqEpoch !== getSessionEpoch() ||
+        signal?.aborted ||
+        isAbortError(err)
+      ) {
+        return;
+      }
       toast(
         isEndpointUnavailable(err)
           ? "后端数据源测活端点尚未就绪"
-          : err instanceof Error
-          ? `测活失败：${err.message}`
-          : "测活失败"
+          : formatSafeErrorForUser(err, canViewDevTrace, "测活失败")
       );
     }
   };

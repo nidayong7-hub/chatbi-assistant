@@ -24,9 +24,15 @@ import {
   SpanTypeBadge,
 } from "@/components/shared/langfuse-span-inspector";
 import { useApp, type TraceViewMode } from "@/components/providers/app-provider";
-import { api, USE_MOCK } from "@/lib/api";
+import {
+  api,
+  getSessionEpoch,
+  isAbortError,
+  USE_MOCK,
+} from "@/lib/api";
 import {
   canAccessDevTrace,
+  formatSafeErrorForUser,
   sanitizeTraceForBusinessView,
 } from "@/lib/authz";
 import { cn } from "@/lib/utils";
@@ -166,13 +172,18 @@ export function AgentTraceSheet() {
       return;
     }
     let cancelled = false;
+    const reqEpoch = getSessionEpoch();
+    const controller = new AbortController();
     setLoading(true);
     setLoadError(null);
     setLiveTrace(null);
     api
-      .getTraceById(traceDrawerId, { includeDevFields: allowDev })
+      .getTraceById(traceDrawerId, {
+        includeDevFields: allowDev,
+        signal: controller.signal,
+      })
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || reqEpoch !== getSessionEpoch()) return;
         if (res) {
           const safe = allowDev ? res : sanitizeTraceForBusinessView(res);
           setLiveTrace(safe);
@@ -183,17 +194,24 @@ export function AgentTraceSheet() {
         }
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (
+          cancelled ||
+          reqEpoch !== getSessionEpoch() ||
+          isAbortError(err)
+        ) {
+          return;
+        }
         setLiveTrace(null);
         setLoadError(
-          err instanceof Error ? err.message : "查询执行链路失败"
+          formatSafeErrorForUser(err, allowDev, "查询执行链路失败，请稍后重试。")
         );
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && reqEpoch === getSessionEpoch()) setLoading(false);
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [allowDev, traceDrawerId, upsertTrace, user?.id]);
 

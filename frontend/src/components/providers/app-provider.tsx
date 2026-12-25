@@ -2,7 +2,12 @@
 
 import * as React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { api, USE_MOCK } from "@/lib/api";
+import {
+  advanceSessionEpoch,
+  api,
+  getSessionEpoch,
+  USE_MOCK,
+} from "@/lib/api";
 import {
   canAccessDevTrace,
   sanitizeTraceForBusinessView,
@@ -51,7 +56,10 @@ interface AppContextValue {
   setAuthStatus: React.Dispatch<React.SetStateAction<AuthStatus>>;
   canViewDevTrace: boolean;
   resetUserScopedState: () => void;
-  switchUser: (nextUser: UserProfile | null) => void;
+  switchUser: (
+    nextUser: UserProfile | null,
+    opts?: { preserveEpoch?: boolean }
+  ) => void;
   logout: () => Promise<void>;
 
   datasources: DatasourceItem[];
@@ -175,7 +183,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [queryClient]);
 
   const switchUser = React.useCallback(
-    (nextUser: UserProfile | null) => {
+    (nextUser: UserProfile | null, opts?: { preserveEpoch?: boolean }) => {
+      if (!opts?.preserveEpoch) {
+        advanceSessionEpoch();
+      }
       // Always wipe previous user's scoped state and cache BEFORE switching
       resetUserScopedState();
       prevUserIdRef.current = nextUser?.id ?? null;
@@ -218,24 +229,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [resetUserScopedState, user]);
 
   // Restore server session in LIVE mode via POST /auth/refresh + GET /auth/me
+  // Guarded by sessionEpoch + AbortController so stale startup refresh cannot overwrite a newer login/logout.
   React.useEffect(() => {
     if (USE_MOCK) return;
     let cancelled = false;
+    const epoch = getSessionEpoch();
+    const controller = new AbortController();
     (async () => {
       try {
-        await api.refreshSession();
-        const profile = await api.getMe();
-        if (!cancelled) {
-          switchUser(profile);
-        }
+        await api.refreshSession(epoch);
+        if (cancelled || epoch !== getSessionEpoch()) return;
+        const profile = await api.getMe(controller.signal);
+        if (cancelled || epoch !== getSessionEpoch()) return;
+        switchUser(profile, { preserveEpoch: true });
       } catch {
-        if (!cancelled) {
-          switchUser(null);
-        }
+        if (cancelled || epoch !== getSessionEpoch()) return;
+        switchUser(null, { preserveEpoch: true });
       }
     })();
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [switchUser]);
 
@@ -244,9 +258,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       await api.logout();
     } finally {
       if (USE_MOCK) {
-        switchUser(DEMO_USER);
+        switchUser(DEMO_USER, { preserveEpoch: true });
       } else {
-        switchUser(null);
+        switchUser(null, { preserveEpoch: true });
       }
     }
   }, [switchUser]);

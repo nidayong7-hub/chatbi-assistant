@@ -381,9 +381,9 @@ export const INITIAL_TRACES: Record<string, AgentTrace> = {
         status: "ok",
         color: "#7C3AED",
         bizSummary:
-          "识别查询指向本地上传临时表 upload_q4_sales，自动路由至 Track 2 受控探索性 SQL 轨道。",
+          "识别查询指向用户上传的临时报表，自动路由至 Track 2 探索性查询轨道。",
         kv: [
-          ["目标表", 'sandbox_u1024."upload_q4_sales"'],
+          ["数据来源", "当前会话上传沙箱表"],
           ["轨道判定", "Track 2（非语义层认证表）"],
         ],
       },
@@ -398,9 +398,9 @@ export const INITIAL_TRACES: Record<string, AgentTrace> = {
         status: "ok",
         color: "#0EA5E9",
         bizSummary:
-          "验证当前用户为该临时表创建者，仅提取 6 个列名与字段类型，严禁读取原始行样本。",
+          "验证当前用户具备访问权限，仅提取列名与字段类型，严禁读取原始行样本。",
         kv: [
-          ["沙箱属主校验", "PASS (owner_uid = u1024, TTL 剩余 22h)"],
+          ["访问权限校验", "通过（会话级隔离）"],
           ["出网元数据", "6 个字段名与推断类型（0 行样本数据）"],
         ],
       },

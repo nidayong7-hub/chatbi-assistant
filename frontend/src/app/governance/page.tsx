@@ -5,7 +5,13 @@ import { Loader2, Search, Shield, Zap } from "lucide-react";
 import { useApp } from "@/components/providers/app-provider";
 import { Button } from "@/components/ui/button";
 import { TrustBadge } from "@/components/shared/trust-badge";
-import { api, USE_MOCK } from "@/lib/api";
+import {
+  api,
+  getSessionEpoch,
+  isAbortError,
+  USE_MOCK,
+} from "@/lib/api";
+import { formatSafeErrorForUser } from "@/lib/authz";
 import { cn } from "@/lib/utils";
 import type { AgentTrace, TraceStatus } from "@/types/contracts";
 
@@ -33,28 +39,41 @@ export default function GovernancePage() {
   React.useEffect(() => {
     if (USE_MOCK) return;
     let cancelled = false;
+    const reqEpoch = getSessionEpoch();
+    const controller = new AbortController();
     setLiveTraces([]);
     setLoading(true);
     setLoadError(null);
     api
-      .getTraces({ includeDevFields: canViewDevTrace })
+      .getTraces({ includeDevFields: canViewDevTrace, signal: controller.signal })
       .then((list) => {
-        if (cancelled) return;
+        if (cancelled || reqEpoch !== getSessionEpoch()) return;
         setLiveTraces(list);
         list.forEach((tr) => upsertTrace(tr));
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (
+          cancelled ||
+          reqEpoch !== getSessionEpoch() ||
+          isAbortError(err)
+        ) {
+          return;
+        }
         setLiveTraces([]);
         setLoadError(
-          err instanceof Error ? err.message : "加载审计链路列表失败"
+          formatSafeErrorForUser(
+            err,
+            canViewDevTrace,
+            "加载审计链路列表失败，请稍后重试。"
+          )
         );
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && reqEpoch === getSessionEpoch()) setLoading(false);
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [canViewDevTrace, upsertTrace, user?.id]);
 

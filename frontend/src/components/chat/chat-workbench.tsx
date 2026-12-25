@@ -21,8 +21,15 @@ import {
   api,
   buildTrack1SemanticSpec,
   computeTrack1Result,
+  getSessionEpoch,
+  isAbortError,
   USE_MOCK,
 } from "@/lib/api";
+import {
+  formatSafeErrorForUser,
+  sanitizeBusinessStep,
+  sanitizeBusinessText,
+} from "@/lib/authz";
 import { useApp } from "@/components/providers/app-provider";
 import { TrustBadge } from "@/components/shared/trust-badge";
 import { Button } from "@/components/ui/button";
@@ -82,6 +89,7 @@ interface LiveStreamMessage {
   clarification?: ClarificationInfo;
   asyncJob?: AsyncJobInfo;
   stepTraces: TraceStep[];
+  hasError?: boolean;
 }
 
 export function ChatWorkbench() {
@@ -130,17 +138,33 @@ export function ChatWorkbench() {
   const [isStreaming, setIsStreaming] = React.useState(false);
   const feedEndRef = React.useRef<HTMLDivElement | null>(null);
   const initializedQueryRef = React.useRef<string>("");
+  const askAbortRef = React.useRef<AbortController | null>(null);
 
-  const ensureSessionId = React.useCallback(async (): Promise<string> => {
-    if (USE_MOCK) return "sess-demo-001";
-    if (liveSessionId) return liveSessionId;
-    const created = await api.createChatSession({
-      title: `${DOMAINS[domain].name} 会话`,
-      domain,
-    });
-    setLiveSessionId(created.id);
-    return created.id;
-  }, [domain, liveSessionId]);
+  React.useEffect(() => {
+    return () => {
+      askAbortRef.current?.abort();
+    };
+  }, []);
+
+  const ensureSessionId = React.useCallback(
+    async (reqEpoch: number, signal: AbortSignal): Promise<string | null> => {
+      if (USE_MOCK) return "sess-demo-001";
+      if (liveSessionId) return liveSessionId;
+      const created = await api.createChatSession(
+        {
+          title: `${DOMAINS[domain].name} 会话`,
+          domain,
+        },
+        signal
+      );
+      if (reqEpoch !== getSessionEpoch() || signal.aborted) {
+        return null;
+      }
+      setLiveSessionId(created.id);
+      return created.id;
+    },
+    [domain, liveSessionId]
+  );
 
   const handleTrack1Recompute = React.useCallback(
     async (patch: {
@@ -158,6 +182,7 @@ export function ChatWorkbench() {
       setT1Exclude(nextExclude);
       setT1Dim(nextDim);
       setIsRecomputing(true);
+      const reqEpoch = getSessionEpoch();
       try {
         const spec = buildTrack1SemanticSpec({
           metric: nextMetric,
@@ -173,19 +198,19 @@ export function ChatWorkbench() {
           dim: nextDim,
           spec,
         });
+        if (reqEpoch !== getSessionEpoch()) return;
         setT1Data(res);
         setRecomputeFlashKey((k) => k + 1);
       } catch (err) {
+        if (reqEpoch !== getSessionEpoch() || isAbortError(err)) return;
         toast(
-          err instanceof Error
-            ? `免 LLM 重算失败：${err.message}`
-            : "免 LLM 重算请求失败"
+          `免 LLM 重算失败：${formatSafeErrorForUser(err, canViewDevTrace, "重算请求失败")}`
         );
       } finally {
-        setIsRecomputing(false);
+        if (reqEpoch === getSessionEpoch()) setIsRecomputing(false);
       }
     },
-    [domain, t1Dim, t1Exclude, t1Metric, t1Range, toast]
+    [canViewDevTrace, domain, t1Dim, t1Exclude, t1Metric, t1Range, toast]
   );
 
   const runLiveAsk = React.useCallback(
@@ -203,6 +228,10 @@ export function ChatWorkbench() {
       const activeDom = opts?.overrideDomain ?? domain;
       const activeTbl =
         opts?.overrideTable !== undefined ? opts.overrideTable : anchoredTable;
+      const reqEpoch = getSessionEpoch();
+      askAbortRef.current?.abort();
+      const controller = new AbortController();
+      askAbortRef.current = controller;
 
       setLiveMessages((prev) => [
         ...prev,
@@ -213,6 +242,7 @@ export function ChatWorkbench() {
           status: "running",
           simulateError: opts?.simulateError,
           stepTraces: [],
+          hasError: false,
         },
       ]);
       setIsStreaming(true);
@@ -223,17 +253,36 @@ export function ChatWorkbench() {
       );
 
       try {
-        const sessionId = await ensureSessionId();
+        const sessionId = await ensureSessionId(reqEpoch, controller.signal);
+        if (
+          !sessionId ||
+          reqEpoch !== getSessionEpoch() ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
         for await (const evt of api.streamAsk({
           sessionId,
           domain: activeDom,
           question: q,
           anchoredTable: activeTbl,
           simulateError: opts?.simulateError,
+          includeDevFields: canViewDevTrace,
+          signal: controller.signal,
         })) {
+          if (reqEpoch !== getSessionEpoch() || controller.signal.aborted) {
+            return;
+          }
           setLiveMessages((prev) =>
             prev.map((m) => {
               if (m.id !== msgId) return m;
+              // Once error is received, lock terminal error state and discard late success/result events.
+              if (m.hasError || m.status === "error") {
+                if (evt.event === "done" && evt.query_trace_id) {
+                  return { ...m, traceId: evt.query_trace_id };
+                }
+                return m;
+              }
               if (evt.event === "stage") {
                 const idx = SSE_STAGE_LABELS.findIndex(
                   (s) => s.key === evt.stage
@@ -241,7 +290,10 @@ export function ChatWorkbench() {
                 return { ...m, stageIndex: idx >= 0 ? idx : m.stageIndex };
               }
               if (evt.event === "step_trace") {
-                return { ...m, stepTraces: [...m.stepTraces, evt.step] };
+                const projectedStep = canViewDevTrace
+                  ? evt.step
+                  : sanitizeBusinessStep(evt.step);
+                return { ...m, stepTraces: [...m.stepTraces, projectedStep] };
               }
               if (evt.event === "clarification") {
                 return {
@@ -268,8 +320,10 @@ export function ChatWorkbench() {
               if (evt.event === "interpretation") {
                 return {
                   ...m,
-                  explanation: evt.explanation,
-                  sqlPreview: evt.sql_preview,
+                  explanation: canViewDevTrace
+                    ? evt.explanation
+                    : sanitizeBusinessText(evt.explanation),
+                  sqlPreview: canViewDevTrace ? evt.sql_preview : undefined,
                 };
               }
               if (evt.event === "result") {
@@ -284,10 +338,21 @@ export function ChatWorkbench() {
                 return { ...m, summary: evt.content };
               }
               if (evt.event === "error") {
+                // Terminal error lock: wipe any partial result/SQL/summary so stale data is not shown.
                 return {
                   ...m,
+                  hasError: true,
                   status: "error",
-                  errorDetail: `${evt.code}: ${evt.detail}`,
+                  errorDetail: canViewDevTrace
+                    ? `${evt.code}: ${evt.detail}`
+                    : sanitizeBusinessText(evt.detail),
+                  columns: undefined,
+                  rows: undefined,
+                  truncated: undefined,
+                  summary: undefined,
+                  sqlPreview: undefined,
+                  clarification: undefined,
+                  asyncJob: undefined,
                 };
               }
               if (evt.event === "done") {
@@ -301,6 +366,7 @@ export function ChatWorkbench() {
                     : "done";
                 return {
                   ...m,
+                  hasError: nextStatus === "error",
                   status: nextStatus,
                   traceId: evt.query_trace_id ?? m.traceId,
                 };
@@ -310,27 +376,47 @@ export function ChatWorkbench() {
           );
         }
       } catch (err) {
+        if (
+          reqEpoch !== getSessionEpoch() ||
+          controller.signal.aborted ||
+          isAbortError(err)
+        ) {
+          return;
+        }
         setLiveMessages((prev) =>
           prev.map((m) =>
             m.id === msgId
               ? {
                   ...m,
+                  hasError: true,
                   status: "error",
-                  errorDetail:
-                    err instanceof Error ? err.message : "SSE 流式请求异常",
+                  errorDetail: formatSafeErrorForUser(
+                    err,
+                    canViewDevTrace,
+                    "流式请求异常，请稍后重试。"
+                  ),
+                  columns: undefined,
+                  rows: undefined,
+                  truncated: undefined,
+                  summary: undefined,
+                  sqlPreview: undefined,
+                  clarification: undefined,
+                  asyncJob: undefined,
                 }
               : m
           )
         );
       } finally {
-        setIsStreaming(false);
-        setTimeout(
-          () => feedEndRef.current?.scrollIntoView({ behavior: "smooth" }),
-          100
-        );
+        if (reqEpoch === getSessionEpoch() && !controller.signal.aborted) {
+          setIsStreaming(false);
+          setTimeout(
+            () => feedEndRef.current?.scrollIntoView({ behavior: "smooth" }),
+            100
+          );
+        }
       }
     },
-    [anchoredTable, domain, ensureSessionId]
+    [anchoredTable, canViewDevTrace, domain, ensureSessionId]
   );
 
   // Sync URL query params (?domain=&table=&q=) from Explorer / Semantic Layer links
@@ -362,6 +448,8 @@ export function ChatWorkbench() {
     const nextId = user?.id ?? null;
     if (prevChatUserRef.current !== nextId) {
       prevChatUserRef.current = nextId;
+      askAbortRef.current?.abort();
+      setIsStreaming(false);
       setLiveMessages([]);
       setAnchoredTable(null);
       setLiveSessionId(USE_MOCK ? "sess-demo-001" : null);
@@ -372,6 +460,8 @@ export function ChatWorkbench() {
   const currentDomain = DOMAINS[domain];
 
   const resetDemoSession = () => {
+    askAbortRef.current?.abort();
+    setIsStreaming(false);
     setLiveMessages([]);
     setAnchoredTable(null);
     setDomain("sales");
@@ -834,18 +924,21 @@ export function ChatWorkbench() {
                       </div>
                     )}
 
-                    {msg.summary && (
+                    {!msg.hasError && msg.status !== "error" && msg.summary && (
                       <div className="rounded-r-lg border-l-[3px] border-cb-primary bg-cb-bg px-3.5 py-2.5 text-[13px] text-cb-text-2">
                         {msg.summary}
                       </div>
                     )}
-                    {msg.truncated && (
+                    {!msg.hasError && msg.status !== "error" && msg.truncated && (
                       <div className="flex items-center gap-2 rounded-lg border border-cb-amber-border bg-cb-amber-bg px-3 py-1.5 text-[12px] text-amber-900">
                         <AlertTriangle className="h-3.5 w-3.5 text-cb-amber" />
                         探索性口径已启用 LIMIT 1000 保护，请勿直接求和。
                       </div>
                     )}
-                    {msg.columns && msg.rows && (
+                    {!msg.hasError &&
+                      msg.status !== "error" &&
+                      msg.columns &&
+                      msg.rows && (
                       <div className="overflow-x-auto rounded-lg border border-cb-border">
                         <table className="w-full border-collapse text-[12.5px]">
                           <thead>
@@ -887,7 +980,10 @@ export function ChatWorkbench() {
                         </table>
                       </div>
                     )}
-                    {msg.sqlPreview && <SqlCodeBlock sql={msg.sqlPreview} />}
+                    {canViewDevTrace &&
+                      !msg.hasError &&
+                      msg.status !== "error" &&
+                      msg.sqlPreview && <SqlCodeBlock sql={msg.sqlPreview} />}
                   </div>
                 </div>
               </React.Fragment>

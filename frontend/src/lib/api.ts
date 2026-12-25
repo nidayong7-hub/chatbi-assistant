@@ -3,6 +3,7 @@
 // Default API_BASE_URL is same-origin "/api/v1" for Nginx/Compose deployment.
 // ============================================================================
 import {
+  sanitizeBusinessStep,
   sanitizeBusinessText,
   sanitizeTraceForBusinessView,
 } from "@/lib/authz";
@@ -69,24 +70,75 @@ export const USE_MOCK =
   (process.env.NEXT_PUBLIC_USE_MOCK ?? "true").toLowerCase() !== "false";
 
 let accessTokenMemory: string | null = null;
+let sessionEpoch = 0;
+let sessionAbortController = new AbortController();
 
-export function setAccessToken(token: string | null) {
+export function getSessionEpoch(): number {
+  return sessionEpoch;
+}
+
+export function getSessionSignal(): AbortSignal {
+  return sessionAbortController.signal;
+}
+
+/**
+ * Increments global session epoch and aborts any in-flight session-scoped
+ * requests so stale responses from a previous account/auth attempt are dropped.
+ */
+export function advanceSessionEpoch(): number {
+  sessionEpoch += 1;
+  sessionAbortController.abort();
+  sessionAbortController = new AbortController();
+  return sessionEpoch;
+}
+
+export function setAccessToken(
+  token: string | null,
+  expectedEpoch?: number
+): boolean {
+  if (expectedEpoch !== undefined && expectedEpoch !== sessionEpoch) {
+    return false;
+  }
   accessTokenMemory = token;
+  return true;
 }
 
 export function getAccessToken(): string | null {
   return accessTokenMemory;
 }
 
+export function isAbortError(err: unknown): boolean {
+  return (
+    err instanceof DOMException && err.name === "AbortError"
+  ) || (err instanceof Error && err.name === "AbortError");
+}
+
 export class ApiError extends Error {
   status: number;
   code?: string;
-  constructor(status: number, message: string, code?: string) {
-    super(message);
+  rawDetail?: string;
+  constructor(
+    status: number,
+    safeMessage: string,
+    code?: string,
+    rawDetail?: string
+  ) {
+    super(safeMessage);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.rawDetail = rawDetail;
   }
+}
+
+function safeStatusMessage(status: number): string {
+  if (status === 401) return "会话已过期或未授权，请重新登录。";
+  if (status === 403) return "当前账号无权访问该资源。";
+  if (status === 404 || status === 405 || status === 501) {
+    return "服务端对应接口暂未就绪。";
+  }
+  if (status >= 500) return "服务端暂时异常，请稍后重试。";
+  return `请求失败 (${status})`;
 }
 
 export function isEndpointUnavailable(err: unknown): boolean {
@@ -113,7 +165,7 @@ async function apiFetch<T>(
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => res.statusText);
-    let message = errText || res.statusText;
+    let rawDetail = errText || res.statusText;
     let code: string | undefined;
     try {
       const parsed = JSON.parse(errText) as {
@@ -121,13 +173,13 @@ async function apiFetch<T>(
         message?: string;
         code?: string;
       };
-      if (parsed.detail) message = parsed.detail;
-      else if (parsed.message) message = parsed.message;
+      if (parsed.detail) rawDetail = parsed.detail;
+      else if (parsed.message) rawDetail = parsed.message;
       if (parsed.code) code = parsed.code;
     } catch {
-      // Keep raw text fallback
+      // Keep raw text strictly in rawDetail for privileged views only
     }
-    throw new ApiError(res.status, `API ${res.status}: ${message}`, code);
+    throw new ApiError(res.status, safeStatusMessage(res.status), code, rawDetail);
   }
   return (await res.json()) as T;
 }
@@ -611,17 +663,26 @@ export function normalizeAuditTraceDetail(
 export const api = {
   // --- Auth (/api/v1/auth/*) ---
   async login(payload: LoginRequest): Promise<TokenResponse> {
+    const epoch = advanceSessionEpoch();
+    const signal = getSessionSignal();
     if (!USE_MOCK) {
       const data = await apiFetch<TokenResponse>("/auth/login", {
         method: "POST",
         body: JSON.stringify(payload),
+        signal,
       });
-      setAccessToken(data.access_token);
+      if (epoch !== sessionEpoch) {
+        throw new DOMException("Session superseded", "AbortError");
+      }
+      setAccessToken(data.access_token, epoch);
       return data;
     }
     await delay(280);
+    if (epoch !== sessionEpoch) {
+      throw new DOMException("Session superseded", "AbortError");
+    }
     const token = "mock-jwt-access-token";
-    setAccessToken(token);
+    setAccessToken(token, epoch);
     const lower = (payload.username ?? "").toLowerCase();
     const isDevDemo =
       lower === "lin_dev" || lower === "lin@company.internal" || lower === "admin";
@@ -634,12 +695,18 @@ export const api = {
     };
   },
 
-  async refreshSession(): Promise<TokenResponse> {
+  async refreshSession(expectedEpoch?: number): Promise<TokenResponse> {
+    const epoch = expectedEpoch ?? sessionEpoch;
+    const signal = getSessionSignal();
     if (!USE_MOCK) {
       const data = await apiFetch<TokenResponse>("/auth/refresh", {
         method: "POST",
+        signal,
       });
-      setAccessToken(data.access_token);
+      if (epoch !== sessionEpoch) {
+        throw new DOMException("Session superseded", "AbortError");
+      }
+      setAccessToken(data.access_token, epoch);
       return data;
     }
     return {
@@ -651,6 +718,8 @@ export const api = {
   },
 
   async logout(): Promise<{ ok: boolean }> {
+    advanceSessionEpoch();
+    setAccessToken(null);
     try {
       if (!USE_MOCK) {
         return await apiFetch<{ ok: boolean }>("/auth/logout", {
@@ -663,23 +732,27 @@ export const api = {
     }
   },
 
-  async getMe(): Promise<UserProfile> {
+  async getMe(signal?: AbortSignal): Promise<UserProfile> {
     if (!USE_MOCK) {
-      return apiFetch<UserProfile>("/auth/me");
+      return apiFetch<UserProfile>("/auth/me", { signal });
     }
     return DEMO_USER;
   },
 
   // --- Chat Sessions (/api/v1/chat/sessions) ---
-  async createChatSession(params: {
-    title?: string;
-    domain?: DomainKey;
-    dataset_id?: string;
-  }): Promise<ChatSessionItem> {
+  async createChatSession(
+    params: {
+      title?: string;
+      domain?: DomainKey;
+      dataset_id?: string;
+    },
+    signal?: AbortSignal
+  ): Promise<ChatSessionItem> {
     if (!USE_MOCK) {
       return apiFetch<ChatSessionItem>("/chat/sessions", {
         method: "POST",
         body: JSON.stringify(params),
+        signal,
       });
     }
     return {
@@ -712,8 +785,38 @@ export const api = {
     question: string;
     anchoredTable?: string | null;
     simulateError?: boolean;
+    includeDevFields?: boolean;
     signal?: AbortSignal;
   }): AsyncGenerator<ChatSSEEvent, void, unknown> {
+    const includeDevFields = params.includeDevFields === true;
+
+    const projectEvent = (evt: ChatSSEEvent): ChatSSEEvent => {
+      if (includeDevFields) return evt;
+      if (evt.event === "interpretation") {
+        return {
+          event: "interpretation",
+          track: evt.track,
+          explanation: sanitizeBusinessText(evt.explanation),
+          // Strip sql_preview and raw spec for non-privileged roles
+        };
+      }
+      if (evt.event === "step_trace") {
+        return {
+          event: "step_trace",
+          step: sanitizeBusinessStep(evt.step),
+        };
+      }
+      if (evt.event === "error") {
+        return {
+          event: "error",
+          code: evt.code,
+          detail: sanitizeBusinessText(evt.detail),
+          request_id: evt.request_id,
+        };
+      }
+      return evt;
+    };
+
     if (!USE_MOCK) {
       const res = await fetch(
         `${API_BASE_URL}/chat/sessions/${encodeURIComponent(params.sessionId)}/ask`,
@@ -736,7 +839,12 @@ export const api = {
       );
       if (!res.ok || !res.body) {
         const errText = await res.text().catch(() => res.statusText);
-        throw new ApiError(res.status, `SSE 请求失败 (${res.status}): ${errText}`);
+        throw new ApiError(
+          res.status,
+          safeStatusMessage(res.status),
+          undefined,
+          `SSE (${res.status}): ${errText}`
+        );
       }
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
@@ -747,6 +855,7 @@ export const api = {
         "failed",
       ]);
       let buffer = "";
+      let pendingCR = false;
       let sawValidDone = false;
 
       const parseFrame = (chunk: string): ChatSSEEvent | null => {
@@ -780,29 +889,41 @@ export const api = {
             return {
               event: "error",
               code: "SSE_INVALID_DONE",
-              detail: `收到非法的流式结束状态：${st || "空"}`,
+              detail: "收到非法的流式结束状态，已中止处理。",
               request_id: "client_sse_done",
             };
           }
           sawValidDone = true;
         }
-        return { event: currentEvent, ...parsed } as ChatSSEEvent;
+        return projectEvent({ event: currentEvent, ...parsed } as ChatSSEEvent);
       };
 
       while (true) {
         const { done, value } = await reader.read();
         if (done) {
-          buffer += decoder.decode();
-          // Normalize CRLF / CR for trailing frame
-          const tail = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-          for (const chunk of tail.split("\n\n")) {
+          let tail = decoder.decode();
+          if (pendingCR) {
+            tail = "\r" + tail;
+            pendingCR = false;
+          }
+          buffer += tail.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+          for (const chunk of buffer.split("\n\n")) {
             const evt = parseFrame(chunk);
             if (evt) yield evt;
           }
           break;
         }
-        buffer += decoder.decode(value, { stream: true });
-        buffer = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        let text = decoder.decode(value, { stream: true });
+        if (pendingCR) {
+          text = "\r" + text;
+          pendingCR = false;
+        }
+        // Hold a trailing '\r' in case the next chunk starts with '\n'
+        if (text.endsWith("\r")) {
+          pendingCR = true;
+          text = text.slice(0, -1);
+        }
+        buffer += text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
         const parts = buffer.split("\n\n");
         buffer = parts.pop() ?? "";
         for (const chunk of parts) {
@@ -838,7 +959,8 @@ export const api = {
       const st = stages[i];
       yield { event: "stage", stage: st.stage, message: st.message };
       await delay(220);
-      yield {
+      if (params.signal?.aborted) return;
+      yield projectEvent({
         event: "step_trace",
         step: {
           id: `live_sp_${i + 1}`,
@@ -855,9 +977,9 @@ export const api = {
           ),
           isLlm: st.kind === "LLM",
           bizSummary: st.message,
-          kv: [["Span 类型", st.kind], ["耗时", `${st.dur}ms`]],
+          kv: [["执行状态", "已完成"], ["耗时", `${st.dur}ms`]],
         },
-      };
+      });
       offset += st.dur;
 
       if (params.simulateError && i === 3) {
@@ -890,7 +1012,7 @@ export const api = {
       return;
     }
 
-    yield {
+    yield projectEvent({
       event: "interpretation",
       track: isExcel ? "file_sandbox" : "track1_spec",
       explanation: isFinance
@@ -898,12 +1020,14 @@ export const api = {
         : isExcel
         ? "本地 DuckDB 沙箱探索性口径（LIMIT 1000），原始明细 0 出网。"
         : "Track 1 已认证语义口径编译，已强制注入华东大区 RLS。",
-      sql_preview: isExcel
-        ? 'SELECT city, COUNT(*) AS store_cnt, ROUND(SUM(gmv_amount), 2) AS total_gmv\nFROM sandbox_u1024."upload_q4_sales"\nGROUP BY city\nORDER BY total_gmv DESC\nLIMIT 1000;'
-        : isFinance
-        ? "SELECT entity_id, ROUND(SUM(gl_credit_amt - gl_debit_amt)/10000.0, 2) AS fin_rev_wan\nFROM dw_fin.dws_gl_rev\nWHERE posting_date BETWEEN '2025-11-01' AND '2025-11-30'\n  AND entity_id IN ('CN01', 'CN02') /* [AST RLS · no_egress] */\nGROUP BY entity_id;"
-        : "SELECT city_name, ROUND(SUM(paid_amt - refund_amt - tax_amt)/10000.0, 1) AS net_rev_wan\nFROM dw_sales.dws_sales_order_day\nWHERE order_date BETWEEN '2025-11-01' AND '2025-11-30'\n  AND region_code = 'EAST_CN' /* [AST RLS Injected] */\nGROUP BY city_name\nORDER BY net_rev_wan DESC\nLIMIT 1000;",
-    };
+      sql_preview: includeDevFields
+        ? isExcel
+          ? 'SELECT city, COUNT(*) AS store_cnt, ROUND(SUM(gmv_amount), 2) AS total_gmv\nFROM sandbox_u1024."upload_q4_sales"\nGROUP BY city\nORDER BY total_gmv DESC\nLIMIT 1000;'
+          : isFinance
+          ? "SELECT entity_id, ROUND(SUM(gl_credit_amt - gl_debit_amt)/10000.0, 2) AS fin_rev_wan\nFROM dw_fin.dws_gl_rev\nWHERE posting_date BETWEEN '2025-11-01' AND '2025-11-30'\n  AND entity_id IN ('CN01', 'CN02') /* [AST RLS · no_egress] */\nGROUP BY entity_id;"
+          : "SELECT city_name, ROUND(SUM(paid_amt - refund_amt - tax_amt)/10000.0, 1) AS net_rev_wan\nFROM dw_sales.dws_sales_order_day\nWHERE order_date BETWEEN '2025-11-01' AND '2025-11-30'\n  AND region_code = 'EAST_CN' /* [AST RLS Injected] */\nGROUP BY city_name\nORDER BY net_rev_wan DESC\nLIMIT 1000;"
+        : undefined,
+    });
 
     yield {
       event: "result",
@@ -1032,14 +1156,17 @@ export const api = {
   },
 
   // --- Agent Traces (/api/v1/audit/traces) ---
-  async getTraces(opts?: { includeDevFields?: boolean }): Promise<AgentTrace[]> {
+  async getTraces(opts?: {
+    includeDevFields?: boolean;
+    signal?: AbortSignal;
+  }): Promise<AgentTrace[]> {
     const includeDevFields = opts?.includeDevFields === true;
     if (!USE_MOCK) {
       const data = await apiFetch<
         | BackendAuditTraceDetail[]
         | AgentTrace[]
         | { items: (BackendAuditTraceDetail | AgentTrace)[] }
-      >("/audit/traces");
+      >("/audit/traces", { signal: opts?.signal });
       const list = Array.isArray(data) ? data : data.items ?? [];
       return list.map((item) =>
         normalizeAuditTraceDetail(item, { includeDevFields })
@@ -1052,12 +1179,13 @@ export const api = {
 
   async getTraceById(
     traceId: string,
-    opts?: { includeDevFields?: boolean }
+    opts?: { includeDevFields?: boolean; signal?: AbortSignal }
   ): Promise<AgentTrace | null> {
     const includeDevFields = opts?.includeDevFields === true;
     if (!USE_MOCK) {
       const data = await apiFetch<BackendAuditTraceDetail | AgentTrace>(
-        `/audit/traces/${encodeURIComponent(traceId)}`
+        `/audit/traces/${encodeURIComponent(traceId)}`,
+        { signal: opts?.signal }
       );
       return normalizeAuditTraceDetail(data, { includeDevFields });
     }
@@ -1067,10 +1195,11 @@ export const api = {
   },
 
   // --- Datasources (/api/v1/datasources) ---
-  async getDatasources(): Promise<DatasourceItem[]> {
+  async getDatasources(signal?: AbortSignal): Promise<DatasourceItem[]> {
     if (!USE_MOCK) {
       const data = await apiFetch<DatasourceItem[] | { items: DatasourceItem[] }>(
-        "/datasources"
+        "/datasources",
+        { signal }
       );
       return Array.isArray(data) ? data : data.items ?? [];
     }
@@ -1078,12 +1207,14 @@ export const api = {
   },
 
   async testDatasourceConnection(
-    payload: CreateDatasourcePayload
+    payload: CreateDatasourcePayload,
+    signal?: AbortSignal
   ): Promise<DatasourceTestResult> {
     if (!USE_MOCK) {
       return apiFetch<DatasourceTestResult>("/datasources/test", {
         method: "POST",
         body: JSON.stringify(payload),
+        signal,
       });
     }
     await delay(420);
@@ -1095,11 +1226,14 @@ export const api = {
     };
   },
 
-  async testExistingDatasource(id: string): Promise<DatasourceTestResult> {
+  async testExistingDatasource(
+    id: string,
+    signal?: AbortSignal
+  ): Promise<DatasourceTestResult> {
     if (!USE_MOCK) {
       return apiFetch<DatasourceTestResult>(
         `/datasources/${encodeURIComponent(id)}/test`,
-        { method: "POST" }
+        { method: "POST", signal }
       );
     }
     await delay(280);
@@ -1111,12 +1245,14 @@ export const api = {
   },
 
   async createDatasource(
-    payload: CreateDatasourcePayload
+    payload: CreateDatasourcePayload,
+    signal?: AbortSignal
   ): Promise<DatasourceItem> {
     if (!USE_MOCK) {
       return apiFetch<DatasourceItem>("/datasources", {
         method: "POST",
         body: JSON.stringify(payload),
+        signal,
       });
     }
     await delay(300);

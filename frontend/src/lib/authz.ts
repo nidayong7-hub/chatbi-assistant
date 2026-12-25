@@ -25,33 +25,74 @@ export function canAccessDevTrace(user: UserProfile | null): boolean {
 }
 
 const SENSITIVE_KV_KEY_RE =
-  /(sql|token|model|prompt|stack|error|raw|payload|table|conn|credential|password|secret|rls)/i;
+  /(sql|token|model|prompt|stack|error|raw|payload|table|conn|credential|password|secret|rls|owner|uid|sandbox|schema|dataset|表|属主|实体|物理|裁剪|权限锚点)/i;
 
 const SENSITIVE_TEXT_RE =
-  /\b(SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|DROP|ALTER|LIMIT|GROUP\s+BY|ORDER\s+BY|Traceback|Conversion Error|Binder Error|Exception)\b|<MASK_\d+/i;
+  /(\b(SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|DROP|ALTER|LIMIT|GROUP\s+BY|ORDER\s+BY|Traceback|Conversion Error|Binder Error|Exception|owner_uid|entity_id|region_code|mobile_phone|id_card_no)\b|<MASK_\d+|sandbox_u\d+|dw_[a-z0-9_]+\.[a-z0-9_]+|crm_[a-z0-9_]+\.[a-z0-9_]+|olap_[a-z0-9_]+\.[a-z0-9_]+|hr_[a-z0-9_]+|ods_[a-z0-9_]+|fin_[a-z0-9_]+|u\d{3,})/i;
 
 export function sanitizeBusinessText(raw?: string | null): string {
   if (!raw) return "";
   if (SENSITIVE_TEXT_RE.test(raw)) {
-    return "系统已拦截或处理内部异常，敏感查询与错误详情已按权限脱敏。";
+    return "敏感物理对象、查询语句或内部详情已按权限脱敏。";
   }
   return raw;
 }
 
-function sanitizeBusinessStep(step: TraceStep): TraceStep {
+/**
+ * Safe error formatter: non-privileged users never see raw server error text,
+ * internal stack traces, SQL snippets, or table identifiers.
+ */
+export function formatSafeErrorForUser(
+  err: unknown,
+  includeDevFields: boolean,
+  fallback = "请求处理失败，请稍后重试。"
+): string {
+  if (err && typeof err === "object" && "status" in err) {
+    const status = Number((err as { status?: unknown }).status);
+    const devDetail =
+      "rawDetail" in err && typeof (err as { rawDetail?: unknown }).rawDetail === "string"
+        ? (err as { rawDetail: string }).rawDetail
+        : err instanceof Error
+        ? err.message
+        : "";
+    if (includeDevFields && devDetail) {
+      return `API ${status}: ${devDetail}`;
+    }
+    if (status === 401) return "会话已过期或未授权，请重新登录。";
+    if (status === 403) return "当前账号无权执行该操作或访问目标资源。";
+    if (status === 404 || status === 405 || status === 501) {
+      return "服务端对应接口暂未就绪。";
+    }
+    if (status >= 500) return "服务端暂时异常，请稍后重试。";
+    return fallback;
+  }
+  if (includeDevFields && err instanceof Error && err.message) {
+    return err.message;
+  }
+  return fallback;
+}
+
+export function sanitizeBusinessStep(step: TraceStep): TraceStep {
   const safeKv: [string, string][] = step.kv
-    .filter(([k]) => !SENSITIVE_KV_KEY_RE.test(k))
+    .filter(([k, v]) => !SENSITIVE_KV_KEY_RE.test(k) && !SENSITIVE_TEXT_RE.test(v))
     .map(([k, v]) => [k, sanitizeBusinessText(v)]);
 
   if (safeKv.length === 0) {
-    safeKv.push(["执行状态", step.status === "ok" ? "已完成" : step.status === "blocked" ? "已拦截" : "已处理"]);
+    safeKv.push([
+      "执行状态",
+      step.status === "ok"
+        ? "已完成"
+        : step.status === "blocked"
+        ? "已拦截"
+        : "已处理",
+    ]);
     safeKv.push(["步骤耗时", `${step.dur} ms`]);
   }
 
   return {
     id: step.id,
     num: step.num,
-    name: step.name,
+    name: sanitizeBusinessText(step.name) || step.name,
     category: step.category,
     start: step.start,
     dur: step.dur,
@@ -60,7 +101,7 @@ function sanitizeBusinessStep(step: TraceStep): TraceStep {
     isLlm: step.isLlm,
     bizSummary: sanitizeBusinessText(step.bizSummary),
     kv: safeKv,
-    // Strictly omit devPayload and sqlDiff for business/analyst/viewer roles
+    // Strictly omit devPayload, sqlDiff, and parent_step_id for non-privileged roles
   };
 }
 

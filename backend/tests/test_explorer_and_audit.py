@@ -1,0 +1,263 @@
+"""Tests for explorer/{tree,schema,preview}, audit/traces redaction, and Alembic migration."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+from app.core.config import Settings
+from app.db.models.audit import LLMEgressAudit, QueryTrace, QueryTraceStep
+from app.db.models.governance import CLSPolicy, RLSPolicy
+from app.db.models.semantic import Dataset, Domain
+from httpx import AsyncClient
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+
+async def _login(client: AsyncClient, username: str, password: str) -> str:
+    resp = await client.post(
+        "/api/v1/auth/login",
+        json={"username": username, "password": password},
+    )
+    assert resp.status_code == 200
+    return str(resp.json()["access_token"])
+
+
+async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    test_settings: Settings,
+    tmp_path: Path,
+    seeded_users: dict[str, dict[str, object]],
+) -> None:
+    test_settings.duckdb_storage_dir = str(tmp_path / "explorer_store")
+    viewer_tok = await _login(client, "viewer", str(seeded_users["viewer"]["password"]))
+    admin_tok = await _login(client, "admin", str(seeded_users["admin"]["password"]))
+    viewer_headers = {"Authorization": f"Bearer {viewer_tok}"}
+    admin_headers = {"Authorization": f"Bearer {admin_tok}"}
+
+    # 1. Viewer uploads CSV with PII + region + restricted column
+    csv_bytes = (
+        b"id,city,region,phone,secret_note,gmv\n"
+        b"1,Shanghai,east,13812345678,INTERNAL_ONLY_1,500.0\n"
+        b"2,Beijing,north,13987654321,INTERNAL_ONLY_2,300.0\n"
+        b"3,Hangzhou,east,13711112222,INTERNAL_ONLY_3,450.0\n"
+    )
+
+    up_resp = await client.post(
+        "/api/v1/files/upload",
+        files={"file": ("sales_pii.csv", csv_bytes, "text/csv")},
+        data={"ttl_hours": "24"},
+        headers=viewer_headers,
+    )
+    assert up_resp.status_code == 201
+    up = up_resp.json()
+    ds_id = uuid.UUID(up["datasource_id"])
+    schema_name = up["schema_name"]
+    table_name = up["table_name"]
+
+    # 2. Register Dataset + RLS (region IN attr) + CLS (deny secret_note, mask phone)
+    domain = (await db_session.execute(select(Domain).where(Domain.code == "sales"))).scalar_one()
+    dataset = Dataset(
+        domain_id=domain.id,
+        datasource_id=ds_id,
+        code="sales_pii",
+        name="销售明细沙箱",
+        source_schema=schema_name,
+        source_table=table_name,
+    )
+    db_session.add(dataset)
+    await db_session.flush()
+
+    db_session.add_all(
+        [
+            RLSPolicy(
+                dataset_id=dataset.id,
+                name="region_east_rls",
+                subject_type="all",
+                predicate_json={"column": "region", "op": "in", "attr_key": "region"},
+                is_active=True,
+            ),
+            CLSPolicy(
+                dataset_id=dataset.id,
+                column_name="phone",
+                subject_type="all",
+                action="mask_partial",
+                mask_config_json={"prefix": 3, "suffix": 4},
+                is_active=True,
+            ),
+            CLSPolicy(
+                dataset_id=dataset.id,
+                column_name="secret_note",
+                subject_type="all",
+                action="deny",
+                is_active=True,
+            ),
+        ]
+    )
+    await db_session.commit()
+
+    # 3. Explorer tree & schema show CLS status badges
+    tree_resp = await client.get(
+        f"/api/v1/datasources/{ds_id}/explorer/tree", headers=viewer_headers
+    )
+    assert tree_resp.status_code == 200
+    tree = tree_resp.json()
+    assert len(tree["tables"]) == 1
+    col_cls = {c["name"]: c["cls"] for c in tree["tables"][0]["columns"]}
+    assert col_cls["phone"] == "masked"
+    assert col_cls["secret_note"] == "denied"
+    assert col_cls["city"] == "normal"
+
+    schema_resp = await client.get(
+        f"/api/v1/datasources/{ds_id}/explorer/tables/{schema_name}.{table_name}/schema",
+        headers=viewer_headers,
+    )
+    assert schema_resp.status_code == 200
+    assert schema_resp.json()["table"] == f"{schema_name}.{table_name}"
+
+    # 4. Non-existent table returns 404
+    missing_resp = await client.post(
+        f"/api/v1/datasources/{ds_id}/explorer/tables/non_existent_table/preview",
+        json={"limit": 10},
+        headers=viewer_headers,
+    )
+    assert missing_resp.status_code == 404
+
+    # 5. Explorer preview enforces RLS + CLS masking + CLS deny + writes QueryTrace
+    prev_resp = await client.post(
+        f"/api/v1/datasources/{ds_id}/explorer/tables/{schema_name}.{table_name}/preview",
+        json={"limit": 10},
+        headers=viewer_headers,
+    )
+    assert prev_resp.status_code == 200
+    prev = prev_resp.json()
+    assert prev["auditWritten"] is True
+    assert prev["executionTrack"] == "explorer_preview"
+    assert prev["guardrailStatus"] == "PASS"
+    assert "secret_note" not in prev["columns"]
+    assert len(prev["rows"]) == 2  # Beijing (north) filtered out by RLS
+    assert {r["city"] for r in prev["rows"]} == {"Shanghai", "Hangzhou"}
+    assert all("****" in str(r["phone"]) for r in prev["rows"])
+    assert "13812345678" not in prev_resp.text
+    assert "INTERNAL_ONLY" not in prev_resp.text
+
+    trace_id = prev["traceId"]
+
+    # 6. Admin creates a separate trace containing secrets & LLM egress audit
+    admin_trace = QueryTrace(
+        request_id="req-admin-1",
+        user_id=seeded_users["admin"]["id"],  # type: ignore[arg-type]
+        datasource_id=ds_id,
+        question="admin secret check password=MySecretPass123",
+        track="track2_sql",
+        generated_sql="SELECT city FROM t",
+        guarded_sql="SELECT city FROM t LIMIT 100",
+        dialect="duckdb",
+        guard_status="pass",
+        guard_notes_json=["RLS:none"],
+        execution_status="completed",
+        row_count=1,
+        duration_ms=25,
+        llm_call_count=1,
+    )
+    db_session.add(admin_trace)
+    await db_session.flush()
+    db_session.add(
+        QueryTraceStep(
+            query_trace_id=admin_trace.id,
+            span_kind="LLM",
+            step_order=1,
+            name="LLM Planner",
+            stage="plan",
+            status="ok",
+            duration_ms=20,
+            model_name="gpt-test",
+            prompt_tokens=100,
+            completion_tokens=40,
+            summary="Called model with Authorization: Bearer sk-1234567890abcdefghijklmnop",
+            messages_json=[{"role": "SYSTEM", "content": "secret system prompt"}],
+        )
+    )
+    db_session.add(
+        LLMEgressAudit(
+            request_id="req-admin-1",
+            user_id=seeded_users["admin"]["id"],  # type: ignore[arg-type]
+            query_trace_id=admin_trace.id,
+            provider="openai_compatible",
+            model_name="gpt-test",
+            dlp_level="L1",
+            allowed=True,
+            payload_sha256="a" * 64,
+            matched_rules_json=[],
+            redaction_count=1,
+            prompt_tokens=100,
+            completion_tokens=40,
+            latency_ms=20,
+        )
+    )
+    await db_session.commit()
+
+    # 7. Viewer audit list: ONLY sees own trace, strictly redacted (NO SQL, NO step payloads)
+    v_list = await client.get("/api/v1/audit/traces", headers=viewer_headers)
+    assert v_list.status_code == 200
+    v_items = v_list.json()["items"]
+    assert len(v_items) == 1
+    assert v_items[0]["trace"]["id"] == trace_id
+    assert v_items[0]["trace"]["generated_sql"] is None
+    assert v_items[0]["trace"]["guarded_sql"] is None
+    assert v_items[0]["egress_audits_summary"] == []
+    assert v_items[0]["steps"][0]["before_sql"] is None
+    assert v_items[0]["steps"][0]["after_sql"] is None
+
+    # Viewer cannot read admin's trace
+    v_forbidden = await client.get(f"/api/v1/audit/traces/{admin_trace.id}", headers=viewer_headers)
+    assert v_forbidden.status_code == 403
+
+    # 8. Admin sees all traces with SQL diffs & egress summary, yet secrets remain redacted
+    a_list = await client.get("/api/v1/audit/traces", headers=admin_headers)
+    assert a_list.status_code == 200
+    assert a_list.json()["total"] == 2
+
+    a_detail = await client.get(f"/api/v1/audit/traces/{admin_trace.id}", headers=admin_headers)
+    assert a_detail.status_code == 200
+    body = a_detail.json()
+    assert body["trace"]["guarded_sql"] == "SELECT city FROM t LIMIT 100"
+    assert len(body["egress_audits_summary"]) == 1
+    assert "MySecretPass123" not in a_detail.text
+    assert "sk-1234567890abcdefghijklmnop" not in a_detail.text
+    assert body["steps"][0]["model_name"] == "gpt-test"
+
+    # Viewer's sandbox DS trace visible to admin with full steps and SQL
+    a_prev_detail = await client.get(f"/api/v1/audit/traces/{trace_id}", headers=admin_headers)
+    assert a_prev_detail.status_code == 200
+    assert a_prev_detail.json()["trace"]["guarded_sql"] is not None
+    assert len(a_prev_detail.json()["steps"]) == 2
+
+
+def test_alembic_migration_upgrade_downgrade_roundtrip(tmp_path: Path) -> None:
+    db_path = tmp_path / "alembic_smoke.sqlite"
+    backend_dir = Path(__file__).resolve().parent.parent
+    env = dict(os.environ)
+    env["DATABASE_URL"] = f"sqlite+aiosqlite:///{db_path}"
+    env["APP_ENV"] = "test"
+
+    for args in (
+        ["-m", "alembic", "upgrade", "head"],
+        ["-m", "alembic", "downgrade", "0001_initial_schema"],
+        ["-m", "alembic", "upgrade", "head"],
+    ):
+        proc = subprocess.run(  # noqa: S603
+            [sys.executable, *args],
+            cwd=str(backend_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, (
+            f"alembic {' '.join(args)} failed:\n{proc.stderr}\n{proc.stdout}"
+        )

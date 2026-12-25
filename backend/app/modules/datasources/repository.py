@@ -1,0 +1,49 @@
+"""Database repository for DataSource ORM operations."""
+
+from __future__ import annotations
+
+import uuid
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models.datasources import DataSource
+
+
+class DatasourceRepository:
+    """Async SQLAlchemy repository for datasources."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def list_all(self, *, active_only: bool = True) -> list[DataSource]:
+        stmt = select(DataSource).order_by(DataSource.created_at.desc())
+        if active_only:
+            stmt = stmt.where(DataSource.is_active.is_(True))
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def get_by_id(self, datasource_id: uuid.UUID) -> DataSource | None:
+        result = await self._session.execute(
+            select(DataSource).where(DataSource.id == datasource_id)
+        )
+        return result.scalar_one_or_none()
+
+    async def get_by_name(self, name: str) -> DataSource | None:
+        result = await self._session.execute(select(DataSource).where(DataSource.name == name))
+        return result.scalar_one_or_none()
+
+    async def add(self, ds: DataSource) -> DataSource:
+        self._session.add(ds)
+        await self._session.flush()
+        return ds
+
+    async def delete(self, ds: DataSource) -> None:
+        await self._session.delete(ds)
+        await self._session.flush()
+
+    async def commit(self) -> None:
+        await self._session.commit()
+
+    async def refresh(self, ds: DataSource) -> None:
+        await self._session.refresh(ds)

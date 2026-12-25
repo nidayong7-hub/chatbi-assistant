@@ -1,0 +1,312 @@
+"""Tests for multi-datasource SPI connectors (DuckDB real, PG/MySQL/CH/SR/Doris mocked)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import httpx
+import pytest
+from app.core.errors import BadRequestError
+from app.modules.datasources.connectors import (
+    ClickHouseConnector,
+    DorisConnector,
+    DuckDBConnector,
+    MySQLConnector,
+    PostgresConnector,
+    StarRocksConnector,
+    build_connector,
+    is_mysql_grants_read_only,
+    is_olap_grants_read_only,
+    normalize_engine_type,
+)
+
+
+def _create_sample_duckdb(path: Path) -> None:
+    conn = duckdb.connect(str(path))
+    conn.execute("CREATE SCHEMA sandbox_u1")
+    conn.execute("CREATE TABLE sandbox_u1.sales (id INT, city VARCHAR, amount DOUBLE)")
+    conn.executemany(
+        "INSERT INTO sandbox_u1.sales VALUES (?, ?, ?)",
+        [(i, f"city_{i}", float(i * 100)) for i in range(1, 21)],
+    )
+    conn.close()
+
+
+async def test_duckdb_connector_end_to_end_and_locked_down(tmp_path: Path) -> None:
+    db_file = tmp_path / "sandbox.duckdb"
+    _create_sample_duckdb(db_file)
+    secret_csv = tmp_path / "secret.csv"
+    secret_csv.write_text("a,b\n1,2\n")
+
+    connector = DuckDBConnector(db_path=db_file, default_schema="sandbox_u1", datasource_id="dk1")
+    assert connector.dialect == "duckdb"
+
+    probe = await connector.test_connection()
+    assert probe.ok is True
+    assert probe.is_read_only_verified is True
+    assert probe.server_version is not None
+
+    tables = await connector.list_tables()
+    assert len(tables) == 1
+    assert tables[0].schema_name == "sandbox_u1"
+    assert tables[0].table_name == "sales"
+    assert tables[0].row_estimate == 20
+    assert [c.name for c in tables[0].columns] == ["id", "city", "amount"]
+
+    explain = await connector.explain_query("SELECT * FROM sandbox_u1.sales")
+    assert explain.supported is True
+
+    res = await connector.execute_sync(
+        "SELECT id, city, amount FROM sandbox_u1.sales ORDER BY id",
+        max_rows=5,
+    )
+    assert res.row_count == 5
+    assert res.truncated is True
+    assert res.columns == ["id", "city", "amount"]
+
+    # External access MUST be disabled inside DuckDB sandbox
+    with pytest.raises(Exception):  # noqa: B017
+        await connector.execute_sync(f"SELECT * FROM read_csv_auto('{secret_csv}')")  # noqa: S608
+
+    # Async SPI (submit -> poll -> fetch)
+    handle = await connector.submit_async(
+        "SELECT COUNT(*) AS cnt FROM sandbox_u1.sales",
+        max_rows=10,
+    )
+    for _ in range(50):
+        st = await connector.poll_async(handle)
+        if st.state in ("succeeded", "failed", "timed_out", "cancelled"):
+            break
+        await asyncio.sleep(0.02)
+    assert st.state == "succeeded"
+    ares = await connector.fetch_async_result(handle)
+    assert ares.rows == [[20]]
+
+
+class _FakePgConn:
+    def __init__(self, ro_mode: str, write_rows: list[dict[str, Any]]) -> None:
+        self._ro_mode = ro_mode
+        self._write_rows = write_rows
+        self.closed = False
+
+    async def fetchval(self, sql: str) -> Any:
+        if "version()" in sql:
+            return "PostgreSQL 16.2 on x86_64-pc-linux-gnu, compiled by gcc"
+        if "default_transaction_read_only" in sql:
+            return self._ro_mode
+        return None
+
+    async def fetch(self, _sql: str, *_args: Any) -> list[dict[str, Any]]:
+        return self._write_rows
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+async def test_postgres_connector_read_only_verification() -> None:
+    async def _connect_ro(**_kw: Any) -> _FakePgConn:
+        return _FakePgConn("on", [])
+
+    pg_ro = PostgresConnector(
+        host="10.0.0.1",
+        database="dw",
+        username="bi_ro",
+        password="secret",
+        connect_fn=_connect_ro,
+    )
+    res_ro = await pg_ro.test_connection()
+    assert res_ro.ok is True
+    assert res_ro.is_read_only_verified is True
+    assert res_ro.server_version == "PostgreSQL 16.2 on x86_64-pc-linux-gnu"
+
+    async def _connect_rw(**_kw: Any) -> _FakePgConn:
+        return _FakePgConn("on", [{"reason": "table_write_priv"}])
+
+    pg_rw = PostgresConnector(
+        host="10.0.0.1",
+        database="dw",
+        username="bi_admin",
+        password="secret",
+        connect_fn=_connect_rw,
+    )
+    res_rw = await pg_rw.test_connection()
+    assert res_rw.ok is True
+    assert res_rw.is_read_only_verified is False
+
+    async def _connect_fail(**_kw: Any) -> None:
+        raise ConnectionError("password=supersecret failed")
+
+    pg_fail = PostgresConnector(
+        host="10.0.0.1",
+        database="dw",
+        username="bi_ro",
+        password="secret",
+        connect_fn=_connect_fail,
+    )
+    res_fail = await pg_fail.test_connection()
+    assert res_fail.ok is False
+    assert "supersecret" not in (res_fail.error_message or "")
+
+
+def test_mysql_and_olap_grant_parsers() -> None:
+    assert is_mysql_grants_read_only(
+        ["GRANT USAGE ON *.* TO `ro`@`%`", "GRANT SELECT ON `dw`.* TO `ro`@`%`"]
+    )
+    assert not is_mysql_grants_read_only(["GRANT ALL PRIVILEGES ON *.* TO `root`@`%`"])
+    assert not is_mysql_grants_read_only(["GRANT SELECT, INSERT ON `dw`.* TO `rw`@`%`"])
+    assert not is_mysql_grants_read_only(["GRANT SELECT ON `dw`.* TO `ro`@`%` WITH GRANT OPTION"])
+
+    assert is_olap_grants_read_only(["GRANT Select_priv ON default_cluster:dw.* TO 'ro'@'%'"])
+    assert not is_olap_grants_read_only(
+        ["GRANT Select_priv, Load_priv ON default_cluster:dw.* TO 'rw'@'%'"]
+    )
+    assert not is_olap_grants_read_only(["GRANT Admin_priv ON *.*.* TO 'admin'@'%'"])
+
+
+class _FakeCursor:
+    def __init__(self, version: str, grants: list[str]) -> None:
+        self._version = version
+        self._grants = grants
+        self._last = ""
+        self.description = [("city", "VARCHAR"), ("gmv", "DOUBLE")]
+
+    async def __aenter__(self) -> _FakeCursor:
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        pass
+
+    async def execute(self, sql: str, *_args: Any) -> None:
+        self._last = sql
+
+    async def fetchone(self) -> tuple[Any, ...]:
+        return (self._version,)
+
+    async def fetchall(self) -> list[tuple[Any, ...]]:
+        return [(g,) for g in self._grants]
+
+    async def fetchmany(self, _n: int) -> list[tuple[Any, ...]]:
+        return [("Shanghai", 100.5), ("Hangzhou", 200.0)]
+
+
+class _FakeMysqlConn:
+    def __init__(self, version: str, grants: list[str]) -> None:
+        self._version = version
+        self._grants = grants
+
+    def cursor(self) -> _FakeCursor:
+        return _FakeCursor(self._version, self._grants)
+
+    def close(self) -> None:
+        pass
+
+
+async def test_mysql_starrocks_doris_connectors() -> None:
+    async def _mysql_ro(**_kw: Any) -> _FakeMysqlConn:
+        return _FakeMysqlConn("8.0.36", ["GRANT SELECT ON `dw`.* TO `ro`@`%`"])
+
+    my = MySQLConnector(host="h", database="dw", username="ro", password="p", connect_fn=_mysql_ro)
+    assert my.dialect == "mysql"
+    assert (await my.test_connection()).is_read_only_verified is True
+    q = await my.execute_sync("SELECT city, gmv FROM orders", max_rows=10)
+    assert q.row_count == 2
+
+    async def _sr_rw(**_kw: Any) -> _FakeMysqlConn:
+        return _FakeMysqlConn("3.2.0", ["GRANT Select_priv, Alter_priv ON db.* TO 'u'@'%'"])
+
+    sr = StarRocksConnector(host="h", database="dw", username="u", password="p", connect_fn=_sr_rw)
+    assert sr.dialect == "starrocks"
+    res_sr = await sr.test_connection()
+    assert res_sr.ok is True
+    assert res_sr.is_read_only_verified is False
+
+    async def _doris_ro(**_kw: Any) -> _FakeMysqlConn:
+        return _FakeMysqlConn("2.1.0", ["GRANT Select_priv ON default_cluster:dw.* TO 'ro'@'%'"])
+
+    dr = DorisConnector(host="h", database="dw", username="ro", password="p", connect_fn=_doris_ro)
+    assert dr.dialect == "doris"
+    assert (await dr.test_connection()).is_read_only_verified is True
+
+
+async def test_clickhouse_connector_with_mock_transport() -> None:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        sql = request.content.decode("utf-8")
+        assert request.url.params.get("readonly") == "2"
+        if "SELECT version()" in sql:
+            return httpx.Response(
+                200, json={"meta": [{"name": "version()", "type": "String"}], "data": [["24.8.1"]]}
+            )
+        if "system.settings" in sql:
+            return httpx.Response(
+                200, json={"meta": [{"name": "value", "type": "String"}], "data": [["2"]]}
+            )
+        if "SHOW GRANTS" in sql:
+            return httpx.Response(
+                200,
+                json={
+                    "meta": [{"name": "grant", "type": "String"}],
+                    "data": [["GRANT SELECT ON dw.* TO bi_ro"]],
+                },
+            )
+        if "EXPLAIN ESTIMATE" in sql:
+            return httpx.Response(
+                200,
+                json={
+                    "meta": [
+                        {"name": "database", "type": "String"},
+                        {"name": "rows", "type": "UInt64"},
+                    ],
+                    "data": [["dw", 1200]],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "meta": [{"name": "city", "type": "String"}, {"name": "cnt", "type": "UInt64"}],
+                "data": [["Shanghai", 5], ["Beijing", 3], ["Suzhou", 1]],
+            },
+        )
+
+    ch = ClickHouseConnector(
+        host="ch.internal",
+        database="dw",
+        username="bi_ro",
+        password="pw",
+        transport=httpx.MockTransport(_handler),
+    )
+    assert ch.dialect == "clickhouse"
+    probe = await ch.test_connection()
+    assert probe.ok is True
+    assert probe.is_read_only_verified is True
+    assert probe.server_version == "24.8.1"
+
+    exp_res = await ch.explain_query("SELECT city FROM orders")
+    assert exp_res.estimated_rows == 1200
+
+    res = await ch.execute_sync("SELECT city, cnt FROM orders", max_rows=2)
+    assert res.row_count == 2
+    assert res.truncated is True
+    assert json.loads(json.dumps(res.rows)) == [["Shanghai", 5], ["Beijing", 3]]
+
+
+def test_connector_factory_normalization() -> None:
+    assert normalize_engine_type("PostgreSQL") == "postgresql"
+    assert normalize_engine_type("MySQL") == "mysql"
+    assert normalize_engine_type("ClickHouse") == "clickhouse"
+    assert normalize_engine_type("StarRocks") == "starrocks"
+    assert normalize_engine_type("Doris") == "doris"
+    assert normalize_engine_type("DuckDB") == "duckdb"
+
+    with pytest.raises(BadRequestError):
+        normalize_engine_type("OracleDB")
+
+    conn = build_connector(
+        engine_type="ClickHouse",
+        connection_meta={"host": "10.0.0.2", "port": 8123, "database": "dw"},
+        credentials={"username": "ro", "password": "pw"},
+    )
+    assert isinstance(conn, ClickHouseConnector)

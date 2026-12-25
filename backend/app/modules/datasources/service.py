@@ -1,0 +1,398 @@
+"""Business service for datasource CRUD, AES-256-GCM credential custody, and probing."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from typing import Any, Literal, cast
+
+from sqlalchemy.exc import IntegrityError
+
+from app.core.config import Settings
+from app.core.crypto import CredentialCipher, DecryptionError
+from app.core.errors import (
+    BadRequestError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ServiceUnavailableError,
+)
+from app.db.base import utc_now
+from app.db.models.datasources import DataSource
+from app.modules.datasources.connectors import (
+    DEFAULT_PORTS,
+    ENGINE_DISPLAY,
+    DataSourceConnector,
+    build_connector,
+    normalize_engine_type,
+)
+from app.modules.datasources.repository import DatasourceRepository
+from app.modules.datasources.schemas import (
+    CreateDatasourceRequest,
+    DatasourceItemResponse,
+    DatasourceTestResponse,
+    UpdateDatasourceRequest,
+)
+from app.modules.query_guard.contracts import UserSecurityContext
+
+
+def _aad_for(datasource_id: uuid.UUID) -> str:
+    return f"datasource:{datasource_id}"
+
+
+def _build_cipher(settings: Settings) -> CredentialCipher:
+    try:
+        key = settings.get_credentials_key_bytes()
+    except ValueError as exc:
+        raise ServiceUnavailableError(
+            "CREDENTIALS_MASTER_KEY is not configured on the server",
+            code="CRYPTO_NOT_CONFIGURED",
+        ) from exc
+    return CredentialCipher(key, version=settings.credentials_key_version)
+
+
+def encrypt_credentials(
+    settings: Settings,
+    datasource_id: uuid.UUID,
+    credentials: dict[str, Any],
+) -> tuple[str, str]:
+    """Encrypt secret credential dict using AES-256-GCM bound to datasource_id AAD."""
+    cipher = _build_cipher(settings)
+    plaintext = json.dumps(credentials, ensure_ascii=False)
+    envelope = cipher.encrypt(plaintext, aad=_aad_for(datasource_id))
+    return envelope, cipher.active_version
+
+
+def decrypt_credentials(
+    settings: Settings,
+    ds: DataSource,
+) -> dict[str, Any]:
+    """Decrypt datasource credentials envelope; raises ServiceUnavailableError on failure."""
+    cipher = _build_cipher(settings)
+    try:
+        raw = cipher.decrypt(ds.credentials_encrypted, aad=_aad_for(ds.id))
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise DecryptionError("Decrypted credential payload must be a JSON object")
+        return parsed
+    except (DecryptionError, json.JSONDecodeError) as exc:
+        raise ServiceUnavailableError(
+            "Stored datasource credentials could not be decrypted",
+            code="CREDENTIAL_DECRYPT_FAILED",
+        ) from exc
+
+
+def can_access_datasource(ds: DataSource, user_ctx: UserSecurityContext) -> bool:
+    """Enforce ownership isolation for user-scoped DuckDB sandboxes."""
+    meta = ds.connection_meta_json or {}
+    owner_id = meta.get("owner_id")
+    if not owner_id:
+        return True
+    if user_ctx.has_role("admin"):
+        return True
+    return str(owner_id) == str(user_ctx.user_id)
+
+
+def to_datasource_item(ds: DataSource) -> DatasourceItemResponse:
+    """Project ORM DataSource into frontend-aligned DatasourceItem (zero secrets)."""
+    meta = ds.connection_meta_json or {}
+    canonical = ds.engine_type.lower()
+    display = ENGINE_DISPLAY.get(
+        canonical,
+        {
+            "engine": ds.engine_type,
+            "cat": "oltp",
+            "abbr": ds.engine_type[:2].upper(),
+            "color": "#475569",
+            "bg": "#F1F5F9",
+        },
+    )
+    if canonical == "duckdb":
+        host_label = str(meta.get("schema") or "local-sandbox")
+    else:
+        host = str(meta.get("host") or "")
+        port = meta.get("port") or DEFAULT_PORTS.get(canonical, "")
+        host_label = f"{host}:{port}" if host and port else host
+
+    latency_val = meta.get("last_latency_ms")
+    latency_str = f"{latency_val}ms" if isinstance(latency_val, int) else "—"
+
+    note = ds.description.strip()
+    if not note:
+        user_label = str(meta.get("username") or "只读账号")
+        note = (
+            "隔离 DuckDB 文件沙箱 · 仅本地计算"
+            if canonical == "duckdb"
+            else f"只读账号 {user_label} · AES-256-GCM 加密托管"
+        )
+
+    cat = cast(Literal["oltp", "olap", "file", "phase2"], display["cat"])
+    status_label: Literal["在线", "运行中", "异步作业"] = "在线" if ds.is_active else "运行中"
+
+    return DatasourceItemResponse(
+        id=str(ds.id),
+        name=ds.name,
+        engine=display["engine"],
+        cat=cat,
+        phase="一期",
+        status=status_label,
+        latency=latency_str,
+        host=host_label,
+        color=display["color"],
+        bg=display["bg"],
+        abbr=display["abbr"],
+        note=note,
+        defaultTable=str(meta["default_table"]) if meta.get("default_table") else None,
+        is_read_only=ds.is_read_only,
+        is_active=ds.is_active,
+        default_timeout_seconds=ds.default_timeout_seconds,
+        max_rows=ds.max_rows,
+        last_tested_at=ds.last_tested_at,
+        last_test_status=ds.last_test_status,
+        created_at=ds.created_at,
+    )
+
+
+class DatasourceService:
+    """Service coordinating datasource CRUD, encryption, and SPI connector probes."""
+
+    def __init__(self, repo: DatasourceRepository, settings: Settings) -> None:
+        self._repo = repo
+        self._settings = settings
+
+    async def list_datasources(
+        self,
+        user_ctx: UserSecurityContext,
+        *,
+        active_only: bool = True,
+    ) -> list[DatasourceItemResponse]:
+        items = await self._repo.list_all(active_only=active_only)
+        return [to_datasource_item(ds) for ds in items if can_access_datasource(ds, user_ctx)]
+
+    async def get_datasource_orm(
+        self,
+        datasource_id: uuid.UUID,
+        user_ctx: UserSecurityContext,
+    ) -> DataSource:
+        ds = await self._repo.get_by_id(datasource_id)
+        if ds is None:
+            raise NotFoundError("Datasource not found", code="DATASOURCE_NOT_FOUND")
+        if not can_access_datasource(ds, user_ctx):
+            raise ForbiddenError(
+                "You do not have access to this datasource",
+                code="DATASOURCE_FORBIDDEN",
+            )
+        return ds
+
+    async def get_datasource(
+        self,
+        datasource_id: uuid.UUID,
+        user_ctx: UserSecurityContext,
+    ) -> DatasourceItemResponse:
+        ds = await self.get_datasource_orm(datasource_id, user_ctx)
+        return to_datasource_item(ds)
+
+    def build_connector_for(self, ds: DataSource) -> DataSourceConnector:
+        creds = decrypt_credentials(self._settings, ds)
+        return build_connector(
+            engine_type=ds.engine_type,
+            connection_meta=ds.connection_meta_json or {},
+            credentials=creds,
+            datasource_id=str(ds.id),
+        )
+
+    async def test_inline_connection(
+        self,
+        payload: CreateDatasourceRequest,
+    ) -> DatasourceTestResponse:
+        canonical = normalize_engine_type(payload.engine)
+        if canonical != "duckdb" and (not payload.host.strip() or not payload.database.strip()):
+            raise BadRequestError(
+                "host and database are required for network datasources",
+                code="INVALID_CONFIG",
+            )
+        meta: dict[str, Any] = {
+            "host": payload.host.strip(),
+            "port": payload.port or DEFAULT_PORTS[canonical],
+            "database": payload.database.strip(),
+            "schema": payload.schema_name,
+            "ssl": payload.ssl,
+        }
+        creds = {
+            "username": payload.username.strip(),
+            "password": payload.password,
+        }
+        connector = build_connector(
+            engine_type=canonical,
+            connection_meta=meta,
+            credentials=creds,
+            datasource_id="probe",
+        )
+        res = await connector.test_connection()
+        return DatasourceTestResponse(
+            ok=res.ok,
+            latency_ms=res.latency_ms,
+            server_version=res.server_version,
+            is_read_only_verified=res.is_read_only_verified,
+            error_message=res.error_message,
+        )
+
+    async def test_existing_datasource(
+        self,
+        datasource_id: uuid.UUID,
+        user_ctx: UserSecurityContext,
+    ) -> DatasourceTestResponse:
+        ds = await self.get_datasource_orm(datasource_id, user_ctx)
+        connector = self.build_connector_for(ds)
+        res = await connector.test_connection()
+
+        ds.last_tested_at = utc_now()
+        ds.last_test_status = (
+            "ok_readonly"
+            if res.ok and res.is_read_only_verified
+            else "ok_unverified"
+            if res.ok
+            else "failed"
+        )
+        meta = dict(ds.connection_meta_json or {})
+        meta["last_latency_ms"] = res.latency_ms
+        if res.server_version:
+            meta["server_version"] = res.server_version
+        ds.connection_meta_json = meta
+        await self._repo.commit()
+
+        return DatasourceTestResponse(
+            ok=res.ok,
+            latency_ms=res.latency_ms,
+            server_version=res.server_version,
+            is_read_only_verified=res.is_read_only_verified,
+            error_message=res.error_message,
+        )
+
+    async def create_datasource(
+        self,
+        payload: CreateDatasourceRequest,
+        user_ctx: UserSecurityContext,
+    ) -> DatasourceItemResponse:
+        canonical = normalize_engine_type(payload.engine)
+        existing = await self._repo.get_by_name(payload.name.strip())
+        if existing is not None:
+            raise ConflictError(
+                f"Datasource name '{payload.name.strip()}' already exists",
+                code="DATASOURCE_EXISTS",
+            )
+        if canonical != "duckdb" and (not payload.host.strip() or not payload.database.strip()):
+            raise BadRequestError(
+                "host and database are required for network datasources",
+                code="INVALID_CONFIG",
+            )
+
+        ds_id = uuid.uuid4()
+        meta: dict[str, Any] = {
+            "host": payload.host.strip(),
+            "port": payload.port or DEFAULT_PORTS[canonical],
+            "database": payload.database.strip(),
+            "username": payload.username.strip(),
+            "schema": payload.schema_name,
+            "ssl": payload.ssl,
+        }
+        creds = {
+            "username": payload.username.strip(),
+            "password": payload.password,
+        }
+        encrypted, key_version = encrypt_credentials(self._settings, ds_id, creds)
+
+        ds = DataSource(
+            id=ds_id,
+            name=payload.name.strip(),
+            engine_type=canonical,
+            description=payload.description.strip(),
+            connection_meta_json=meta,
+            credentials_encrypted=encrypted,
+            encryption_key_version=key_version,
+            is_read_only=True,
+            is_active=True,
+            default_timeout_seconds=payload.default_timeout_seconds,
+            max_rows=payload.max_rows,
+            created_by=user_ctx.user_id,
+        )
+        await self._repo.add(ds)
+        try:
+            await self._repo.commit()
+        except IntegrityError as exc:
+            raise ConflictError(
+                "Datasource conflicts with an existing record",
+                code="DATASOURCE_CONFLICT",
+            ) from exc
+        await self._repo.refresh(ds)
+        return to_datasource_item(ds)
+
+    async def update_datasource(
+        self,
+        datasource_id: uuid.UUID,
+        payload: UpdateDatasourceRequest,
+        user_ctx: UserSecurityContext,
+    ) -> DatasourceItemResponse:
+        ds = await self.get_datasource_orm(datasource_id, user_ctx)
+        meta = dict(ds.connection_meta_json or {})
+
+        if payload.name is not None:
+            new_name = payload.name.strip()
+            if new_name != ds.name:
+                dup = await self._repo.get_by_name(new_name)
+                if dup is not None and dup.id != ds.id:
+                    raise ConflictError(
+                        f"Datasource name '{new_name}' already exists",
+                        code="DATASOURCE_EXISTS",
+                    )
+                ds.name = new_name
+
+        if payload.host is not None:
+            meta["host"] = payload.host.strip()
+        if payload.port is not None:
+            meta["port"] = payload.port
+        if payload.database is not None:
+            meta["database"] = payload.database.strip()
+        if payload.schema_name is not None:
+            meta["schema"] = payload.schema_name
+        if payload.ssl is not None:
+            meta["ssl"] = payload.ssl
+        if payload.description is not None:
+            ds.description = payload.description.strip()
+        if payload.is_active is not None:
+            ds.is_active = payload.is_active
+        if payload.default_timeout_seconds is not None:
+            ds.default_timeout_seconds = payload.default_timeout_seconds
+        if payload.max_rows is not None:
+            ds.max_rows = payload.max_rows
+
+        if payload.username is not None or payload.password is not None:
+            current_creds = decrypt_credentials(self._settings, ds)
+            if payload.username is not None:
+                current_creds["username"] = payload.username.strip()
+                meta["username"] = payload.username.strip()
+            if payload.password is not None:
+                current_creds["password"] = payload.password
+            encrypted, key_version = encrypt_credentials(self._settings, ds.id, current_creds)
+            ds.credentials_encrypted = encrypted
+            ds.encryption_key_version = key_version
+
+        ds.connection_meta_json = meta
+        await self._repo.commit()
+        await self._repo.refresh(ds)
+        return to_datasource_item(ds)
+
+    async def delete_datasource(
+        self,
+        datasource_id: uuid.UUID,
+        user_ctx: UserSecurityContext,
+    ) -> None:
+        ds = await self.get_datasource_orm(datasource_id, user_ctx)
+        try:
+            await self._repo.delete(ds)
+            await self._repo.commit()
+        except IntegrityError as exc:
+            raise ConflictError(
+                "Datasource is referenced by existing datasets and cannot be deleted",
+                code="DATASOURCE_IN_USE",
+            ) from exc

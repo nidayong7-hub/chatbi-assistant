@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import importlib
 import re
+import ssl
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from app.core.errors import BadRequestError
 from app.modules.datasources.connectors._async import (
     InProcessAsyncJobMixin,
     elapsed_ms,
@@ -24,32 +26,65 @@ from app.modules.datasources.connectors.base import (
     TableMeta,
 )
 
-# Write / DDL / administrative privileges that disqualify a MySQL account from being read-only
-_MYSQL_WRITE_PRIV_RE = re.compile(
-    r"(?i)\b(ALL\s+PRIVILEGES|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|TRUNCATE|"
-    r"REPLACE|INDEX|REFERENCES|SUPER|FILE|LOCK\s+TABLES|EXECUTE|TRIGGER|EVENT|"
-    r"CREATE\s+USER|RELOAD|SHUTDOWN|PROCESS|WITH\s+GRANT\s+OPTION)\b"
+# Strict allowlist for MySQL read-only privileges (fail-closed on any unknown/role grant)
+_MYSQL_ALLOWED_PRIV_RE = re.compile(r"(?i)^(?:USAGE|SELECT(?:\s*\([^)]*\))?|SHOW\s+VIEW)$")
+_SUPPORTED_MYSQL_SSL_MODES: frozenset[str] = frozenset(
+    {"disabled", "required", "verify_ca", "verify_full"}
 )
 
 
+def build_mysql_ssl_context(
+    *,
+    use_ssl: bool = False,
+    ssl_mode: str | None = None,
+    ssl_ca: str | None = None,
+) -> ssl.SSLContext | None:
+    """Build a verified TLS 1.2+ SSLContext for MySQL/StarRocks/Doris or reject invalid modes."""
+    mode = ssl_mode.strip().lower() if ssl_mode else ("verify_full" if use_ssl else "disabled")
+    if mode not in _SUPPORTED_MYSQL_SSL_MODES:
+        raise BadRequestError(
+            f"Unsupported TLS ssl_mode '{ssl_mode}'. Allowed: {sorted(_SUPPORTED_MYSQL_SSL_MODES)}",
+            code="UNSUPPORTED_TLS_OPTION",
+        )
+    if mode == "disabled":
+        if use_ssl:
+            raise BadRequestError(
+                "Conflicting TLS options: ssl=true cannot be combined with ssl_mode='disabled'",
+                code="UNSUPPORTED_TLS_OPTION",
+            )
+        return None
+    ctx = ssl.create_default_context(cafile=ssl_ca)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.check_hostname = mode == "verify_full"
+    return ctx
+
+
 def is_mysql_grants_read_only(grant_lines: list[str]) -> bool:
-    """Inspect MySQL SHOW GRANTS output and return True only if strictly read-only."""
+    """Inspect MySQL SHOW GRANTS output using a strict SELECT-only allowlist (fail-closed)."""
     if not grant_lines:
         return False
-    has_select_or_usage = False
+    has_select = False
     for raw in grant_lines:
         line = str(raw).strip()
         if not line:
             continue
         upper = line.upper()
-        if "GRANT " not in upper:
-            continue
-        priv_part = line.split(" ON ", 1)[0]
-        if _MYSQL_WRITE_PRIV_RE.search(priv_part) or "WITH GRANT OPTION" in upper:
+        if not upper.startswith("GRANT "):
             return False
-        if "SELECT" in priv_part.upper() or "USAGE" in priv_part.upper():
-            has_select_or_usage = True
-    return has_select_or_usage
+        if " ON " not in upper or "WITH GRANT OPTION" in upper:
+            # Role grants (GRANT 'role' TO 'user') or GRANT OPTION cannot be proven read-only
+            return False
+        priv_part = line[6:].split(" ON ", 1)[0].strip()
+        tokens = [tok.strip() for tok in priv_part.split(",") if tok.strip()]
+        if not tokens:
+            return False
+        for tok in tokens:
+            if not _MYSQL_ALLOWED_PRIV_RE.match(tok):
+                return False
+            if tok.upper().startswith("SELECT"):
+                has_select = True
+    return has_select
 
 
 def _default_aiomysql_connect(**kwargs: Any) -> Awaitable[Any]:
@@ -73,6 +108,9 @@ class MySQLConnector(InProcessAsyncJobMixin, DataSourceConnector):
         database: str,
         username: str,
         password: str,
+        ssl_enabled: bool = False,
+        ssl_mode: str | None = None,
+        ssl_ca: str | None = None,
         datasource_id: str = "mysql",
         connect_fn: Callable[..., Awaitable[Any]] | None = None,
     ) -> None:
@@ -81,6 +119,11 @@ class MySQLConnector(InProcessAsyncJobMixin, DataSourceConnector):
         self.database = database
         self.username = username
         self._password = password
+        self.ssl_context = build_mysql_ssl_context(
+            use_ssl=ssl_enabled,
+            ssl_mode=ssl_mode,
+            ssl_ca=ssl_ca,
+        )
         self.datasource_id = datasource_id
         self._connect_fn = connect_fn or _default_aiomysql_connect
 
@@ -89,15 +132,18 @@ class MySQLConnector(InProcessAsyncJobMixin, DataSourceConnector):
         return "mysql"
 
     async def _open(self, *, timeout_seconds: int = 15) -> Any:
-        return await self._connect_fn(
-            host=self.host,
-            port=self.port,
-            db=self.database,
-            user=self.username,
-            password=self._password,
-            connect_timeout=max(3, min(timeout_seconds, 30)),
-            autocommit=True,
-        )
+        kwargs: dict[str, Any] = {
+            "host": self.host,
+            "port": self.port,
+            "db": self.database,
+            "user": self.username,
+            "password": self._password,
+            "connect_timeout": max(3, min(timeout_seconds, 30)),
+            "autocommit": True,
+        }
+        if self.ssl_context is not None:
+            kwargs["ssl"] = self.ssl_context
+        return await self._connect_fn(**kwargs)
 
     async def _apply_session_guards(self, cursor: Any, *, timeout_seconds: int) -> None:
         await cursor.execute("SET SESSION TRANSACTION READ ONLY")
@@ -204,11 +250,13 @@ class MySQLConnector(InProcessAsyncJobMixin, DataSourceConnector):
         sql: str,
         params: dict[str, Any] | None = None,
     ) -> ExplainEstimate:
-        _ = params
         conn = await self._open(timeout_seconds=15)
         try:
             async with conn.cursor() as cur:
-                await cur.execute(f"EXPLAIN {sql}")
+                if params:
+                    await cur.execute(f"EXPLAIN {sql}", params)
+                else:
+                    await cur.execute(f"EXPLAIN {sql}")
                 rows = await cur.fetchall()
                 summary = " | ".join(str(r) for r in rows[:5])[:1000]
                 return ExplainEstimate(
@@ -233,7 +281,6 @@ class MySQLConnector(InProcessAsyncJobMixin, DataSourceConnector):
         timeout_seconds: int = 30,
         max_rows: int = 1000,
     ) -> QueryResult:
-        _ = params
         bounded_timeout = max(1, min(timeout_seconds, 120))
         bounded_rows = max(1, min(max_rows, 100_000))
         t0 = time.perf_counter()
@@ -241,7 +288,10 @@ class MySQLConnector(InProcessAsyncJobMixin, DataSourceConnector):
         try:
             async with asyncio.timeout(bounded_timeout), conn.cursor() as cur:
                 await self._apply_session_guards(cur, timeout_seconds=bounded_timeout)
-                await cur.execute(sql)
+                if params:
+                    await cur.execute(sql, params)
+                else:
+                    await cur.execute(sql)
                 desc = cur.description or ()
                 columns = [str(d[0]) for d in desc]
                 col_types = [str(d[1]) for d in desc]

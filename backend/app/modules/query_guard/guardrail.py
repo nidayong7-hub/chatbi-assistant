@@ -29,6 +29,8 @@ from app.modules.query_guard.rules import (
     HARD_MAX_ROWS,
     HINT_FORBIDDEN_KEYWORDS_RE,
     IDENTIFIER_RE,
+    MAX_AST_DEPTH,
+    MAX_AST_NODES,
     MAX_SQL_LENGTH,
     normalize_dialect,
 )
@@ -83,6 +85,7 @@ _FORBIDDEN_NODE_NAMES: tuple[str, ...] = (
     "Summarize",
     "Explain",
     "File",
+    "Columns",
 )
 
 _FORBIDDEN_EXPR_TYPES: tuple[type[exp.Expression], ...] = tuple(
@@ -251,7 +254,7 @@ def _is_table_allowed(
     bare_allowed: set[str],
     schemas_by_table: dict[str, set[str]],
 ) -> tuple[bool, str]:
-    """Check whether an exp.Table node matches the dataset allowlist."""
+    """Check whether an exp.Table node matches the dataset allowlist uniquely."""
     t_name = _strip_quotes(table.name)
     db_name = _strip_quotes(table.db) if table.db else ""
     cat_name = _strip_quotes(table.catalog) if table.catalog else ""
@@ -273,11 +276,21 @@ def _is_table_allowed(
     if db_name or cat_name:
         return False, qualified
 
-    # Unqualified table reference: allow if listed or matches an allowed schema.table
+    # Unqualified table reference: reject ambiguous multi-schema names (search_path bypass)
+    if len(schemas_by_table.get(t_name, set())) > 1:
+        raise QueryGuardError(
+            f"Ambiguous unqualified table reference '{t_name}'; specify schema explicitly",
+            reason_code="AMBIGUOUS_TABLE_REF",
+        )
+
+    # Allow bare reference only if explicitly listed without requiring search_path resolution
     if t_name in bare_allowed:
         return True, t_name
     if t_name in schemas_by_table:
-        return True, f"{next(iter(sorted(schemas_by_table[t_name])))}.{t_name}"
+        raise QueryGuardError(
+            f"Unqualified table reference '{t_name}' must be schema-qualified",
+            reason_code="UNQUALIFIED_TABLE_BLOCKED",
+        )
     return False, t_name
 
 
@@ -497,6 +510,53 @@ def _collect_cte_names_in_scope(node: exp.Expression) -> set[str]:
     return names
 
 
+def _is_in_scope_cte_ref(table: exp.Table) -> bool:
+    """Return True only when an unqualified table refers to an outer in-scope CTE alias."""
+    if table.db or table.catalog:
+        return False
+    t_name = _strip_quotes(table.name)
+    cte_names = _collect_cte_names_in_scope(table)
+    parent_cte = table.find_ancestor(exp.CTE)
+    own_cte_name = (
+        _strip_quotes(parent_cte.alias_or_name)
+        if parent_cte is not None and parent_cte.alias_or_name
+        else ""
+    )
+    return t_name in cte_names and t_name != own_cte_name
+
+
+def _check_ast_complexity(root: exp.Expression) -> None:
+    """Iteratively enforce AST depth and total node limits without risking RecursionError."""
+    stack: list[tuple[exp.Expression, int]] = [(root, 0)]
+    node_count = 0
+    while stack:
+        node, depth = stack.pop()
+        node_count += 1
+        if depth > MAX_AST_DEPTH:
+            raise QueryGuardError(
+                f"SQL AST nesting depth exceeds limit ({MAX_AST_DEPTH})",
+                reason_code="SQL_COMPLEXITY_LIMIT",
+            )
+        if node_count > MAX_AST_NODES:
+            raise QueryGuardError(
+                f"SQL AST node count exceeds limit ({MAX_AST_NODES})",
+                reason_code="SQL_COMPLEXITY_LIMIT",
+            )
+        for child in node.iter_expressions():
+            stack.append((child, depth + 1))
+
+
+def _check_cte_shadowing(root: exp.Expression, allowed_bare_names: set[str]) -> None:
+    """Fail-closed: forbid CTE aliases that shadow any allowed base table name."""
+    for cte in root.find_all(exp.CTE):
+        alias = _strip_quotes(cte.alias_or_name) if cte.alias_or_name else ""
+        if alias and alias in allowed_bare_names:
+            raise QueryGuardError(
+                f"CTE alias '{alias}' shadows a protected base table and is forbidden",
+                reason_code="CTE_SHADOW_TABLE_BLOCKED",
+            )
+
+
 class SqlGlotQueryGuardrail(QueryGuardrail):
     """Production sqlglot AST security gateway implementing QueryGuardrail protocol."""
 
@@ -546,6 +606,11 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
 
         try:
             statements = sqlglot.parse(sql, read=read_dialect, error_level=sqlglot.ErrorLevel.RAISE)
+        except RecursionError as exc:
+            raise QueryGuardError(
+                "SQL nesting depth exceeds parser limit",
+                reason_code="SQL_COMPLEXITY_LIMIT",
+            ) from exc
         except (ParseError, TokenError, ValueError) as exc:
             raise QueryGuardError(
                 f"SQL failed AST parsing under dialect '{read_dialect}': {exc}",
@@ -565,59 +630,75 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
 
         root = non_empty[0]
 
-        # 1. Root statement allowlist (strict read-only SELECT / SetOperation / Subquery)
-        allowed_roots = (exp.Select, exp.SetOperation, exp.Subquery)
-        if not isinstance(root, allowed_roots):
-            raise QueryGuardError(
-                f"Only read-only SELECT statements are allowed, got '{type(root).__name__}'",
-                reason_code="NON_SELECT_STATEMENT",
-            )
-
-        warnings: list[str] = []
-
-        # 2. Full AST walk: forbid DDL/DML/DCL/TCL, locks, recursive CTEs, hints, dangerous funcs
-        self._check_forbidden_nodes_and_functions(root)
-
-        # 3. Table / schema allowlist validation (CTE-aware)
-        full_allowed, bare_allowed, schemas_by_table = _parse_allowed_tables(
-            dataset_cfg.allowed_tables
-        )
-        if not full_allowed:
-            raise QueryGuardError(
-                "Dataset has no allowed tables configured (fail-closed)",
-                reason_code="NO_ALLOWED_TABLES",
-            )
-        referenced_tables = self._check_tables_and_schemas(
-            root, full_allowed, bare_allowed, schemas_by_table
-        )
-
-        # 4. CLS column governance (deny / wildcard block / masking rewrite)
-        effective_cls = _resolve_effective_cls(dataset_cfg.cls_rules)
-        applied_cls_columns = self._apply_cls_governance(root, effective_cls, target_dialect)
-
-        # 5. RLS row-level predicate injection (every SELECT referencing base tables)
-        applied_rls_policies = self._apply_rls_predicates(
-            root,
-            rls_rules=dataset_cfg.rls_rules,
-            user_ctx=user_ctx,
-            full_allowed=full_allowed,
-            bare_allowed=bare_allowed,
-            schemas_by_table=schemas_by_table,
-            warnings=warnings,
-        )
-
-        # 6. LIMIT & OFFSET guardrails
-        enforced_limit = self._enforce_limit_and_offset(
-            root,
-            max_rows=min(dataset_cfg.max_rows, HARD_MAX_ROWS),
-            warnings=warnings,
-        )
-
         try:
+            # 0. Iterative complexity / depth limit before recursive AST walks
+            _check_ast_complexity(root)
+
+            # 1. Root statement allowlist (strict read-only SELECT / SetOperation / Subquery)
+            allowed_roots = (exp.Select, exp.SetOperation, exp.Subquery)
+            if not isinstance(root, allowed_roots):
+                raise QueryGuardError(
+                    f"Only read-only SELECT statements are allowed, got '{type(root).__name__}'",
+                    reason_code="NON_SELECT_STATEMENT",
+                )
+
+            warnings: list[str] = []
+
+            # 2. Full AST walk: forbid DDL/DML/DCL/TCL, locks, recursive CTEs, COLUMNS(), funcs
+            self._check_forbidden_nodes_and_functions(root)
+
+            # 3. Table / schema allowlist validation (CTE-aware, no shadowing)
+            full_allowed, bare_allowed, schemas_by_table = _parse_allowed_tables(
+                dataset_cfg.allowed_tables
+            )
+            if not full_allowed:
+                raise QueryGuardError(
+                    "Dataset has no allowed tables configured (fail-closed)",
+                    reason_code="NO_ALLOWED_TABLES",
+                )
+            all_allowed_bare = bare_allowed | set(schemas_by_table.keys())
+            _check_cte_shadowing(root, all_allowed_bare)
+
+            referenced_tables = self._check_tables_and_schemas(
+                root, full_allowed, bare_allowed, schemas_by_table
+            )
+
+            # 3b. Enforce allowed_columns allowlist when configured
+            self._check_allowed_columns(root, dataset_cfg.allowed_columns)
+
+            # 4. CLS column governance (deny / wildcard block / masking rewrite)
+            effective_cls = _resolve_effective_cls(dataset_cfg.cls_rules)
+            applied_cls_columns = self._apply_cls_governance(root, effective_cls, target_dialect)
+
+            # 5. RLS row-level predicate injection (every SELECT referencing base tables)
+            applied_rls_policies = self._apply_rls_predicates(
+                root,
+                rls_rules=dataset_cfg.rls_rules,
+                user_ctx=user_ctx,
+                full_allowed=full_allowed,
+                bare_allowed=bare_allowed,
+                schemas_by_table=schemas_by_table,
+                warnings=warnings,
+            )
+
+            # 6. LIMIT & OFFSET guardrails
+            enforced_limit = self._enforce_limit_and_offset(
+                root,
+                max_rows=min(dataset_cfg.max_rows, HARD_MAX_ROWS),
+                warnings=warnings,
+            )
+
             guarded_sql = root.sql(dialect=target_dialect, pretty=False)
+        except QueryGuardError:
+            raise
+        except RecursionError as exc:
+            raise QueryGuardError(
+                "SQL nesting depth exceeds guardrail processing limit",
+                reason_code="SQL_COMPLEXITY_LIMIT",
+            ) from exc
         except Exception as exc:
             raise QueryGuardError(
-                f"Failed to emit SQL for dialect '{target_dialect}': {exc}",
+                f"Failed to validate or emit SQL for dialect '{target_dialect}': {exc}",
                 reason_code="SQL_TRANSPILE_ERROR",
             ) from exc
 
@@ -719,22 +800,9 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
                     reason_code="TABLE_FUNCTION_BLOCKED",
                 )
 
-            t_name = _strip_quotes(table.name)
-            db_name = _strip_quotes(table.db) if table.db else ""
-            cat_name = _strip_quotes(table.catalog) if table.catalog else ""
-
             # Unqualified reference matching an in-scope CTE alias is allowed
-            if not db_name and not cat_name:
-                cte_names = _collect_cte_names_in_scope(table)
-                # Guard against a CTE referencing its own name in its own body
-                parent_cte = table.find_ancestor(exp.CTE)
-                own_cte_name = (
-                    _strip_quotes(parent_cte.alias_or_name)
-                    if parent_cte is not None and parent_cte.alias_or_name
-                    else ""
-                )
-                if t_name in cte_names and t_name != own_cte_name:
-                    continue
+            if _is_in_scope_cte_ref(table):
+                continue
 
             allowed, canonical = _is_table_allowed(
                 table, full_allowed, bare_allowed, schemas_by_table
@@ -746,6 +814,55 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
                 )
             referenced.add(canonical)
         return referenced
+
+    def _check_allowed_columns(
+        self,
+        root: exp.Expression,
+        allowed_columns: list[str],
+    ) -> None:
+        if not allowed_columns:
+            return
+        allowed_set = {_strip_quotes(c) for c in allowed_columns if c.strip()}
+        if not allowed_set:
+            return
+
+        # Disallow wildcard projections when an explicit column allowlist is enforced
+        for star in root.find_all(exp.Star):
+            if isinstance(star.parent, exp.Count):
+                continue
+            raise QueryGuardError(
+                "Wildcard projection (*) is forbidden when allowed_columns is configured",
+                reason_code="COLUMN_WILDCARD_BLOCKED",
+            )
+
+        # Collect projection aliases defined inside the query so ORDER BY / outer SELECT can refer
+        projection_aliases: set[str] = set()
+        for alias in root.find_all(exp.Alias):
+            if alias.alias:
+                projection_aliases.add(_strip_quotes(alias.alias))
+
+        for col in root.find_all(exp.Column):
+            if isinstance(col.this, exp.Star):
+                raise QueryGuardError(
+                    "Qualified wildcard projection (t.*) is forbidden when allowed_columns is set",
+                    reason_code="COLUMN_WILDCARD_BLOCKED",
+                )
+            col_name = _strip_quotes(col.name)
+            if not col_name:
+                continue
+            if col_name in allowed_set:
+                continue
+            if col_name in projection_aliases and not col.table:
+                continue
+            # Allow referencing an explicitly aliased output column from a subquery/CTE
+            if col_name in projection_aliases:
+                sel = col.find_ancestor(exp.Select)
+                if sel is not None and not self._direct_base_tables_in_select(sel):
+                    continue
+            raise QueryGuardError(
+                f"Access to column '{col_name}' is not in allowed_columns",
+                reason_code="COLUMN_NOT_ALLOWED",
+            )
 
     def _apply_cls_governance(
         self,
@@ -796,14 +913,11 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
         #     block any transformation/predicate oracle reference outside projection.
         #     Track expressions we already replaced so we don't double-mask.
         handled_col_ids: set[int] = set()
-        cte_names_global: set[str] = {
-            _strip_quotes(cte.alias_or_name) for cte in root.find_all(exp.CTE) if cte.alias_or_name
-        }
 
         for select in list(root.find_all(exp.Select)):
             # Only apply masking directly when this SELECT reads a base (non-CTE) table
             # so outer SELECTs over an already-masked CTE don't double-mask.
-            direct_tables = self._direct_base_tables_in_select(select, cte_names_global)
+            direct_tables = self._direct_base_tables_in_select(select)
             if not direct_tables:
                 # Still mark bare columns referencing CTE masked outputs as handled
                 for proj in select.expressions:
@@ -860,21 +974,20 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
     def _direct_base_tables_in_select(
         self,
         select: exp.Select,
-        cte_names_global: set[str],
     ) -> list[tuple[exp.Table, str | None]]:
         """Collect (table, qualifier) directly referenced by FROM/JOIN of this SELECT."""
         tables: list[tuple[exp.Table, str | None]] = []
         from_clause = select.args.get("from_") or select.args.get("from")
         if from_clause is not None and isinstance(from_clause.this, exp.Table):
             t = from_clause.this
-            if _strip_quotes(t.name) not in cte_names_global or t.db or t.catalog:
+            if not _is_in_scope_cte_ref(t):
                 qual = t.alias_or_name or None
                 tables.append((t, qual))
 
         for join in select.args.get("joins") or []:
             if isinstance(join.this, exp.Table):
                 t = join.this
-                if _strip_quotes(t.name) not in cte_names_global or t.db or t.catalog:
+                if not _is_in_scope_cte_ref(t):
                     qual = t.alias_or_name or None
                     tables.append((t, qual))
         return tables
@@ -893,13 +1006,10 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
         if not rls_rules:
             return []
 
-        cte_names_global: set[str] = {
-            _strip_quotes(cte.alias_or_name) for cte in root.find_all(exp.CTE) if cte.alias_or_name
-        }
         applied_policies: list[str] = []
 
         for select in root.find_all(exp.Select):
-            direct_tables = self._direct_base_tables_in_select(select, cte_names_global)
+            direct_tables = self._direct_base_tables_in_select(select)
             if not direct_tables:
                 continue
 

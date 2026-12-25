@@ -168,18 +168,39 @@ def project_trace_detail(
             is_recompute=trace.is_recompute,
             created_at=trace.created_at,
         )
-        repairs = [
-            RepairHistoryItemSchema(
-                attempt=idx + 1,
-                error_code=s.error_code,
-                error_message=redact_text(s.error_message) if s.error_message else None,
-                before_sql=redact_text(s.before_sql) if s.before_sql else None,
-                after_sql=redact_text(s.after_sql) if s.after_sql else None,
-                succeeded=s.status == "ok",
+        repairs: list[RepairHistoryItemSchema] = []
+        repair_attempt = 0
+        for idx, s in enumerate(steps):
+            attrs = s.attributes_json or {}
+            is_repair = (
+                s.status == "repair" or s.stage.lower() == "repair" or bool(attrs.get("is_repair"))
             )
-            for idx, s in enumerate(steps)
-            if s.status == "repair"
-        ]
+            if not is_repair:
+                continue
+            repair_attempt += 1
+            if "repair_succeeded" in attrs:
+                succeeded = bool(attrs["repair_succeeded"])
+            elif s.status == "ok":
+                succeeded = True
+            elif s.status in ("error", "blocked"):
+                succeeded = False
+            else:
+                # Infer outcome from subsequent steps (e.g. guardrail/execute passed after repair)
+                subsequent = steps[idx + 1 :]
+                succeeded = any(nxt.status == "ok" for nxt in subsequent) and not any(
+                    nxt.status in ("error", "blocked") for nxt in subsequent
+                )
+            repairs.append(
+                RepairHistoryItemSchema(
+                    attempt=repair_attempt,
+                    stage=s.stage or None,
+                    error_code=s.error_code,
+                    error_message=redact_text(s.error_message) if s.error_message else None,
+                    before_sql=redact_text(s.before_sql) if s.before_sql else None,
+                    after_sql=redact_text(s.after_sql) if s.after_sql else None,
+                    succeeded=succeeded,
+                )
+            )
         egress = [
             EgressAuditSummarySchema(
                 id=str(e.id),

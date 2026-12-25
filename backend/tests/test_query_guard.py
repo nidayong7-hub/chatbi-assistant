@@ -394,11 +394,18 @@ RED_TEAM_PAYLOADS: list[tuple[str, str]] = [
     ("SELECT * FROM mysql.user", "mysql"),
     ("SELECT * FROM system.tables", "clickhouse"),
     ("SELECT id FROM other_schema.orders", "postgres"),
-    # CTE attempting to smuggle unauthorized table
+    # CTE attempting to smuggle unauthorized table / shadow base table
     (
         "WITH orders AS (SELECT password_hash FROM users) SELECT password_hash FROM orders",
         "postgres",
     ),
+    # Same-name CTE shadowing base table (even selecting from allowed orders -> fail-closed!)
+    ("WITH orders AS (SELECT id, city FROM orders) SELECT id, city FROM orders", "postgres"),
+    ("WITH orders AS (SELECT 1 AS id) SELECT id FROM orders", "postgres"),
+    # DuckDB / ClickHouse COLUMNS(...) dynamic column selection bypasses
+    ("SELECT COLUMNS('.*') FROM orders", "duckdb"),
+    ("SELECT COLUMNS(c -> c LIKE 'p%') FROM orders", "duckdb"),
+    ("SELECT COLUMNS(x -> x) FROM orders", "clickhouse"),
     # Self-join / subquery smuggling unauthorized table
     ("SELECT id FROM orders WHERE id IN (SELECT id FROM secret_table)", "postgres"),
 ]
@@ -413,3 +420,63 @@ def test_red_team_adversarial_bypass_100_percent_blocked(sql: str, dialect: str)
     )
     with pytest.raises(QueryGuardError):
         guard.validate_and_rewrite(sql, user_ctx=_make_ctx(), dataset_cfg=cfg)
+
+
+def test_unique_table_binding_and_allowed_columns() -> None:
+    guard = SqlGlotQueryGuardrail()
+    ctx = _make_ctx()
+
+    # Ambiguous unqualified table when multiple schemas expose same table name
+    ambiguous_cfg = _make_cfg(allowed_tables=["s1.orders", "s2.orders"])
+    with pytest.raises(QueryGuardError) as exc1:
+        guard.validate_and_rewrite("SELECT id FROM orders", user_ctx=ctx, dataset_cfg=ambiguous_cfg)
+    assert exc1.value.reason_code == "AMBIGUOUS_TABLE_REF"
+
+    # Unqualified table rejected when allowlist only specifies schema-qualified table
+    qualified_only_cfg = _make_cfg(allowed_tables=["dw_sales.orders"])
+    with pytest.raises(QueryGuardError) as exc2:
+        guard.validate_and_rewrite(
+            "SELECT id FROM orders", user_ctx=ctx, dataset_cfg=qualified_only_cfg
+        )
+    assert exc2.value.reason_code == "UNQUALIFIED_TABLE_BLOCKED"
+
+    # allowed_columns strictly enforced (including wildcard rejection)
+    col_cfg = DatasetGuardConfig(
+        dataset_id=uuid.uuid4(),
+        datasource_id=uuid.uuid4(),
+        dialect="postgres",
+        allowed_tables=["dw_sales.orders"],
+        allowed_columns=["id", "city", "gmv"],
+    )
+    ok = guard.validate_and_rewrite(
+        "SELECT city, SUM(gmv) AS total_gmv FROM dw_sales.orders GROUP BY city ORDER BY total_gmv",
+        user_ctx=ctx,
+        dataset_cfg=col_cfg,
+    )
+    assert "total_gmv" in ok.guarded_sql
+
+    for bad_sql in [
+        "SELECT * FROM dw_sales.orders",
+        "SELECT id, salary FROM dw_sales.orders",
+    ]:
+        with pytest.raises(QueryGuardError):
+            guard.validate_and_rewrite(bad_sql, user_ctx=ctx, dataset_cfg=col_cfg)
+
+
+def test_deep_nesting_and_recursion_error_handled_cleanly() -> None:
+    guard = SqlGlotQueryGuardrail()
+    cfg = _make_cfg(allowed_tables=["orders"])
+    ctx = _make_ctx()
+
+    # Deeply nested subqueries exceeding MAX_AST_DEPTH
+    deep_sub = "SELECT id FROM orders"
+    for _ in range(70):
+        deep_sub = f"SELECT id FROM ({deep_sub}) t"  # noqa: S608
+    with pytest.raises(QueryGuardError) as exc_info:
+        guard.validate_and_rewrite(deep_sub, user_ctx=ctx, dataset_cfg=cfg)
+    assert exc_info.value.reason_code == "SQL_COMPLEXITY_LIMIT"
+
+    # Extreme expression nesting that could otherwise hit Python RecursionError
+    deep_expr = f"SELECT {'(' * 1200}1{')' * 1200} FROM orders"  # noqa: S608
+    with pytest.raises(QueryGuardError):
+        guard.validate_and_rewrite(deep_expr, user_ctx=ctx, dataset_cfg=cfg)

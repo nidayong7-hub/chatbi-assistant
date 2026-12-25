@@ -26,6 +26,8 @@ from app.modules.datasources.connectors import (
     build_connector,
     normalize_engine_type,
 )
+from app.modules.datasources.connectors.mysql import build_mysql_ssl_context
+from app.modules.datasources.network import validate_datasource_host_port
 from app.modules.datasources.repository import DatasourceRepository
 from app.modules.datasources.schemas import (
     CreateDatasourceRequest,
@@ -173,6 +175,8 @@ class DatasourceService:
         self,
         datasource_id: uuid.UUID,
         user_ctx: UserSecurityContext,
+        *,
+        require_active: bool = False,
     ) -> DataSource:
         ds = await self._repo.get_by_id(datasource_id)
         if ds is None:
@@ -181,6 +185,11 @@ class DatasourceService:
             raise ForbiddenError(
                 "You do not have access to this datasource",
                 code="DATASOURCE_FORBIDDEN",
+            )
+        if require_active and not ds.is_active:
+            raise ForbiddenError(
+                "Datasource is inactive and cannot be queried",
+                code="DATASOURCE_INACTIVE",
             )
         return ds
 
@@ -199,6 +208,44 @@ class DatasourceService:
             connection_meta=ds.connection_meta_json or {},
             credentials=creds,
             datasource_id=str(ds.id),
+            duckdb_allowed_root=self._settings.duckdb_storage_dir,
+        )
+
+    def _validate_tls_options(
+        self,
+        canonical: str,
+        *,
+        ssl_enabled: bool,
+        ssl_mode: str | None,
+        ssl_ca: str | None,
+    ) -> None:
+        if canonical in ("mysql", "starrocks", "doris"):
+            build_mysql_ssl_context(use_ssl=ssl_enabled, ssl_mode=ssl_mode, ssl_ca=ssl_ca)
+        elif ssl_mode is not None or ssl_ca is not None:
+            raise BadRequestError(
+                f"Engine '{canonical}' does not support custom ssl_mode/ssl_ca options",
+                code="UNSUPPORTED_TLS_OPTION",
+            )
+
+    def _validate_network_target(
+        self,
+        canonical: str,
+        *,
+        host: str,
+        port: int,
+        database: str,
+    ) -> str:
+        if canonical == "duckdb":
+            return host
+        if not host or not database:
+            raise BadRequestError(
+                "host and database are required for network datasources",
+                code="INVALID_CONFIG",
+            )
+        return validate_datasource_host_port(
+            host,
+            port,
+            allow_private=self._settings.allow_private_datasource_hosts,
         )
 
     async def test_inline_connection(
@@ -206,17 +253,32 @@ class DatasourceService:
         payload: CreateDatasourceRequest,
     ) -> DatasourceTestResponse:
         canonical = normalize_engine_type(payload.engine)
-        if canonical != "duckdb" and (not payload.host.strip() or not payload.database.strip()):
-            raise BadRequestError(
-                "host and database are required for network datasources",
-                code="INVALID_CONFIG",
+        if canonical == "duckdb":
+            raise ForbiddenError(
+                "Inline DuckDB path probing is disabled; upload files via /files/upload",
+                code="DUCKDB_INLINE_PROBE_FORBIDDEN",
             )
+        port = payload.port or DEFAULT_PORTS[canonical]
+        validated_host = self._validate_network_target(
+            canonical,
+            host=payload.host.strip(),
+            port=port,
+            database=payload.database.strip(),
+        )
+        self._validate_tls_options(
+            canonical,
+            ssl_enabled=payload.ssl,
+            ssl_mode=payload.ssl_mode,
+            ssl_ca=payload.ssl_ca,
+        )
         meta: dict[str, Any] = {
-            "host": payload.host.strip(),
-            "port": payload.port or DEFAULT_PORTS[canonical],
+            "host": validated_host,
+            "port": port,
             "database": payload.database.strip(),
             "schema": payload.schema_name,
             "ssl": payload.ssl,
+            "ssl_mode": payload.ssl_mode,
+            "ssl_ca": payload.ssl_ca,
         }
         creds = {
             "username": payload.username.strip(),
@@ -227,6 +289,7 @@ class DatasourceService:
             connection_meta=meta,
             credentials=creds,
             datasource_id="probe",
+            duckdb_allowed_root=self._settings.duckdb_storage_dir,
         )
         res = await connector.test_connection()
         return DatasourceTestResponse(
@@ -243,6 +306,15 @@ class DatasourceService:
         user_ctx: UserSecurityContext,
     ) -> DatasourceTestResponse:
         ds = await self.get_datasource_orm(datasource_id, user_ctx)
+        meta = dict(ds.connection_meta_json or {})
+        canonical = ds.engine_type.lower()
+        if canonical != "duckdb":
+            self._validate_network_target(
+                canonical,
+                host=str(meta.get("host", "")).strip(),
+                port=int(meta.get("port") or DEFAULT_PORTS.get(canonical, 0)),
+                database=str(meta.get("database", "")).strip(),
+            )
         connector = self.build_connector_for(ds)
         res = await connector.test_connection()
 
@@ -254,7 +326,6 @@ class DatasourceService:
             if res.ok
             else "failed"
         )
-        meta = dict(ds.connection_meta_json or {})
         meta["last_latency_ms"] = res.latency_ms
         if res.server_version:
             meta["server_version"] = res.server_version
@@ -275,27 +346,53 @@ class DatasourceService:
         user_ctx: UserSecurityContext,
     ) -> DatasourceItemResponse:
         canonical = normalize_engine_type(payload.engine)
+        if canonical == "duckdb":
+            raise ForbiddenError(
+                "DuckDB sandboxes must be created via /api/v1/files/upload",
+                code="DUCKDB_CREATE_FORBIDDEN",
+            )
         existing = await self._repo.get_by_name(payload.name.strip())
         if existing is not None:
             raise ConflictError(
                 f"Datasource name '{payload.name.strip()}' already exists",
                 code="DATASOURCE_EXISTS",
             )
-        if canonical != "duckdb" and (not payload.host.strip() or not payload.database.strip()):
-            raise BadRequestError(
-                "host and database are required for network datasources",
-                code="INVALID_CONFIG",
+        port = payload.port or DEFAULT_PORTS[canonical]
+        validated_host = self._validate_network_target(
+            canonical,
+            host=payload.host.strip(),
+            port=port,
+            database=payload.database.strip(),
+        )
+        self._validate_tls_options(
+            canonical,
+            ssl_enabled=payload.ssl,
+            ssl_mode=payload.ssl_mode,
+            ssl_ca=payload.ssl_ca,
+        )
+
+        # Mandatory read-only verification before persisting an active datasource
+        probe = await self.test_inline_connection(payload)
+        if not probe.ok or probe.is_read_only_verified is not True:
+            raise ForbiddenError(
+                "Datasource must pass connectivity and read-only verification before saving",
+                code="READ_ONLY_VERIFICATION_FAILED",
             )
 
         ds_id = uuid.uuid4()
         meta: dict[str, Any] = {
-            "host": payload.host.strip(),
-            "port": payload.port or DEFAULT_PORTS[canonical],
+            "host": validated_host,
+            "port": port,
             "database": payload.database.strip(),
             "username": payload.username.strip(),
             "schema": payload.schema_name,
             "ssl": payload.ssl,
+            "ssl_mode": payload.ssl_mode,
+            "ssl_ca": payload.ssl_ca,
+            "last_latency_ms": probe.latency_ms,
         }
+        if probe.server_version:
+            meta["server_version"] = probe.server_version
         creds = {
             "username": payload.username.strip(),
             "password": payload.password,
@@ -314,6 +411,8 @@ class DatasourceService:
             is_active=True,
             default_timeout_seconds=payload.default_timeout_seconds,
             max_rows=payload.max_rows,
+            last_tested_at=utc_now(),
+            last_test_status="ok_readonly",
             created_by=user_ctx.user_id,
         )
         await self._repo.add(ds)
@@ -335,6 +434,8 @@ class DatasourceService:
     ) -> DatasourceItemResponse:
         ds = await self.get_datasource_orm(datasource_id, user_ctx)
         meta = dict(ds.connection_meta_json or {})
+        canonical = ds.engine_type.lower()
+        conn_changed = False
 
         if payload.name is not None:
             new_name = payload.name.strip()
@@ -349,14 +450,24 @@ class DatasourceService:
 
         if payload.host is not None:
             meta["host"] = payload.host.strip()
+            conn_changed = True
         if payload.port is not None:
             meta["port"] = payload.port
+            conn_changed = True
         if payload.database is not None:
             meta["database"] = payload.database.strip()
+            conn_changed = True
         if payload.schema_name is not None:
             meta["schema"] = payload.schema_name
         if payload.ssl is not None:
             meta["ssl"] = payload.ssl
+            conn_changed = True
+        if payload.ssl_mode is not None:
+            meta["ssl_mode"] = payload.ssl_mode
+            conn_changed = True
+        if payload.ssl_ca is not None:
+            meta["ssl_ca"] = payload.ssl_ca
+            conn_changed = True
         if payload.description is not None:
             ds.description = payload.description.strip()
         if payload.is_active is not None:
@@ -366,13 +477,50 @@ class DatasourceService:
         if payload.max_rows is not None:
             ds.max_rows = payload.max_rows
 
+        current_creds = decrypt_credentials(self._settings, ds)
         if payload.username is not None or payload.password is not None:
-            current_creds = decrypt_credentials(self._settings, ds)
             if payload.username is not None:
                 current_creds["username"] = payload.username.strip()
                 meta["username"] = payload.username.strip()
             if payload.password is not None:
                 current_creds["password"] = payload.password
+            conn_changed = True
+
+        if conn_changed and canonical != "duckdb":
+            port = int(meta.get("port") or DEFAULT_PORTS.get(canonical, 0))
+            validated_host = self._validate_network_target(
+                canonical,
+                host=str(meta.get("host", "")).strip(),
+                port=port,
+                database=str(meta.get("database", "")).strip(),
+            )
+            meta["host"] = validated_host
+            self._validate_tls_options(
+                canonical,
+                ssl_enabled=bool(meta.get("ssl", False)),
+                ssl_mode=meta.get("ssl_mode"),
+                ssl_ca=meta.get("ssl_ca"),
+            )
+            probe_conn = build_connector(
+                engine_type=canonical,
+                connection_meta=meta,
+                credentials=current_creds,
+                datasource_id=str(ds.id),
+                duckdb_allowed_root=self._settings.duckdb_storage_dir,
+            )
+            probe = await probe_conn.test_connection()
+            if not probe.ok or probe.is_read_only_verified is not True:
+                raise ForbiddenError(
+                    "Updated datasource configuration must pass read-only verification",
+                    code="READ_ONLY_VERIFICATION_FAILED",
+                )
+            ds.last_tested_at = utc_now()
+            ds.last_test_status = "ok_readonly"
+            meta["last_latency_ms"] = probe.latency_ms
+            if probe.server_version:
+                meta["server_version"] = probe.server_version
+
+        if payload.username is not None or payload.password is not None:
             encrypted, key_version = encrypt_credentials(self._settings, ds.id, current_creds)
             ds.credentials_encrypted = encrypted
             ds.encryption_key_version = key_version

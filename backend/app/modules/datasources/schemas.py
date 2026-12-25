@@ -24,6 +24,8 @@ class CreateDatasourceRequest(BaseModel):
     description: str = Field(default="", max_length=500)
     schema_name: str | None = Field(default=None, alias="schema", max_length=128)
     ssl: bool = False
+    ssl_mode: str | None = Field(default=None, max_length=32)
+    ssl_ca: str | None = Field(default=None, max_length=512)
     default_timeout_seconds: int = Field(default=30, ge=1, le=300)
     max_rows: int = Field(default=10000, ge=1, le=100000)
 
@@ -42,6 +44,8 @@ class UpdateDatasourceRequest(BaseModel):
     description: str | None = Field(default=None, max_length=500)
     schema_name: str | None = Field(default=None, alias="schema", max_length=128)
     ssl: bool | None = None
+    ssl_mode: str | None = Field(default=None, max_length=32)
+    ssl_ca: str | None = Field(default=None, max_length=512)
     is_active: bool | None = None
     default_timeout_seconds: int | None = Field(default=None, ge=1, le=300)
     max_rows: int | None = Field(default=None, ge=1, le=100000)

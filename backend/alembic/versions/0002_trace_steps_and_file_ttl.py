@@ -57,6 +57,20 @@ def upgrade() -> None:
         batch_op.add_column(sa.Column("expires_at", sa.DateTime(timezone=True), nullable=True))
     op.create_index("ix_uploaded_files_expires_at", "uploaded_files", ["expires_at"])
 
+    # Backfill expires_at for any pre-existing uploaded_files rows (default 24h TTL)
+    if is_pg:
+        op.execute(
+            "UPDATE uploaded_files "
+            "SET expires_at = created_at + (ttl_hours * INTERVAL '1 hour') "
+            "WHERE expires_at IS NULL"
+        )
+    else:
+        op.execute(
+            "UPDATE uploaded_files "
+            "SET expires_at = datetime(created_at, '+' || ttl_hours || ' hours') "
+            "WHERE expires_at IS NULL"
+        )
+
     op.create_table(
         "query_trace_steps",
         sa.Column("id", sa.Uuid(as_uuid=True), primary_key=True, nullable=False),

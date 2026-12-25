@@ -33,10 +33,12 @@ class DuckDBConnector(InProcessAsyncJobMixin, DataSourceConnector):
         self,
         *,
         db_path: str | Path,
+        allowed_root: str | Path | None = None,
         default_schema: str | None = None,
         datasource_id: str = "duckdb",
     ) -> None:
         self.db_path = Path(db_path)
+        self.allowed_root = Path(allowed_root) if allowed_root is not None else None
         self.default_schema = default_schema
         self.datasource_id = datasource_id
 
@@ -45,9 +47,17 @@ class DuckDBConnector(InProcessAsyncJobMixin, DataSourceConnector):
         return "duckdb"
 
     def _open_locked_ro(self) -> duckdb.DuckDBPyConnection:
-        if not self.db_path.exists():
+        raw_str = str(self.db_path)
+        if "\x00" in raw_str:
+            raise ValueError("Invalid DuckDB path")
+        resolved = self.db_path.resolve()
+        if self.allowed_root is not None:
+            root_resolved = self.allowed_root.resolve()
+            if not resolved.is_relative_to(root_resolved):
+                raise PermissionError("DuckDB path escapes allowed storage directory")
+        if not resolved.exists() or not resolved.is_file():
             raise FileNotFoundError(f"DuckDB sandbox file not found: {self.db_path.name}")
-        conn = duckdb.connect(str(self.db_path), read_only=True)
+        conn = duckdb.connect(str(resolved), read_only=True)
         # Harden sandbox: disallow reading host files or network resources from SQL
         conn.execute("SET enable_external_access = false")
         conn.execute("SET lock_configuration = true")
@@ -153,10 +163,13 @@ class DuckDBConnector(InProcessAsyncJobMixin, DataSourceConnector):
     async def list_tables(self, schema: str | None = None) -> list[TableMeta]:
         return await asyncio.to_thread(self._list_tables_sync, schema)
 
-    def _explain_sync(self, sql: str) -> ExplainEstimate:
+    def _explain_sync(self, sql: str, params: dict[str, Any] | None) -> ExplainEstimate:
         conn = self._open_locked_ro()
         try:
-            rows = conn.execute(f"EXPLAIN {sql}").fetchall()
+            cursor = (
+                conn.execute(f"EXPLAIN {sql}", params) if params else conn.execute(f"EXPLAIN {sql}")
+            )
+            rows = cursor.fetchall()
             summary = "\n".join(str(r[1]) if len(r) > 1 else str(r[0]) for r in rows[:5])[:1000]
             return ExplainEstimate(
                 supported=True,
@@ -177,12 +190,12 @@ class DuckDBConnector(InProcessAsyncJobMixin, DataSourceConnector):
         sql: str,
         params: dict[str, Any] | None = None,
     ) -> ExplainEstimate:
-        _ = params
-        return await asyncio.to_thread(self._explain_sync, sql)
+        return await asyncio.to_thread(self._explain_sync, sql, params)
 
     def _execute_sync(
         self,
         sql: str,
+        params: dict[str, Any] | None,
         timeout_seconds: int,
         max_rows: int,
     ) -> QueryResult:
@@ -191,7 +204,7 @@ class DuckDBConnector(InProcessAsyncJobMixin, DataSourceConnector):
         timer = threading.Timer(float(timeout_seconds), conn.interrupt)
         timer.start()
         try:
-            cursor = conn.execute(sql)
+            cursor = conn.execute(sql, params) if params else conn.execute(sql)
             desc = cursor.description or []
             columns = [str(d[0]) for d in desc]
             col_types = [str(d[1]) for d in desc]
@@ -219,7 +232,8 @@ class DuckDBConnector(InProcessAsyncJobMixin, DataSourceConnector):
         timeout_seconds: int = 30,
         max_rows: int = 1000,
     ) -> QueryResult:
-        _ = params
         bounded_timeout = max(1, min(timeout_seconds, 120))
         bounded_rows = max(1, min(max_rows, 100_000))
-        return await asyncio.to_thread(self._execute_sync, sql, bounded_timeout, bounded_rows)
+        return await asyncio.to_thread(
+            self._execute_sync, sql, params, bounded_timeout, bounded_rows
+        )

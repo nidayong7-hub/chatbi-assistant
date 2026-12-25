@@ -7,6 +7,8 @@ import re
 MAX_SQL_LENGTH = 65_536
 HARD_MAX_ROWS = 100_000
 HARD_MAX_OFFSET = 100_000
+MAX_AST_DEPTH = 64
+MAX_AST_NODES = 10_000
 
 IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -228,6 +230,7 @@ DANGEROUS_FUNCTIONS: frozenset[str] = frozenset(
         "fts3_tokenizer",
         "writefile",
         "readfile",
+        "columns",
     }
 )
 
@@ -252,5 +255,6 @@ DANGEROUS_AST_CLASSES: frozenset[str] = frozenset(
         "parquetsource",
         "glob",
         "command",
+        "columns",
     }
 )

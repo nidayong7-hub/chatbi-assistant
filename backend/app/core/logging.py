@@ -49,6 +49,19 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     # OpenAI-style API keys
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"), REDACTED),
+    # SQL credential literals (PASSWORD '...', IDENTIFIED BY '...')
+    (
+        re.compile(r"(?i)(\b(?:identified\s+by|password|secret)\s+)('(?:''|[^'])*'|\"[^\"]*\")"),
+        r"\1'[REDACTED]'",
+    ),
+    # Common PII literals in error/audit summaries (mainland phone & 18-digit ID)
+    (re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), "[PHONE]"),
+    (
+        re.compile(
+            r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)"
+        ),
+        "[ID_CARD]",
+    ),
 )
 
 _STANDARD_RECORD_ATTRS = frozenset(

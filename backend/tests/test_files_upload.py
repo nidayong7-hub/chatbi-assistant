@@ -194,3 +194,103 @@ async def test_xlsx_upload_and_rejections(
         headers=headers,
     )
     assert empty_resp.status_code == 400
+
+    # Streaming size cap returns 413 FILE_TOO_LARGE
+    test_settings.max_upload_file_mb = 1
+    big_bytes = b"a,b\n" + (b"1,2\n" * 300_000)
+    big_resp = await client.post(
+        "/api/v1/files/upload",
+        files={"file": ("big.csv", big_bytes, "text/csv")},
+        headers=headers,
+    )
+    assert big_resp.status_code == 413
+    assert big_resp.json()["code"] == "FILE_TOO_LARGE"
+    test_settings.max_upload_file_mb = 50
+
+    # XLSX column overflow (XFD1 -> col 16383) rejected before allocating row
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w") as zf:
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheetData><row r="1"><c r="XFD1"><v>1</v></c></row></sheetData></worksheet>',
+        )
+    wide_resp = await client.post(
+        "/api/v1/files/upload",
+        files={"file": ("wide.xlsx", buf.getvalue(), "application/octet-stream")},
+        headers=headers,
+    )
+    assert wide_resp.status_code == 400
+    assert wide_resp.json()["code"] == "XLSX_LIMIT_EXCEEDED"
+
+
+async def test_upload_compensation_on_encrypt_failure(
+    client: AsyncClient,
+    test_settings: Settings,
+    tmp_path: Path,
+    seeded_users: dict[str, dict[str, object]],
+) -> None:
+    from unittest.mock import patch
+
+    storage = tmp_path / "comp_store"
+    test_settings.duckdb_storage_dir = str(storage)
+    tok = await _login(client, "viewer", str(seeded_users["viewer"]["password"]))
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    with patch(
+        "app.modules.files.service.encrypt_credentials",
+        side_effect=RuntimeError("kms unavailable"),
+    ):
+        resp = await client.post(
+            "/api/v1/files/upload",
+            files={"file": ("fail.csv", b"city,gmv\nSH,100\n", "text/csv")},
+            headers=headers,
+        )
+    assert resp.status_code == 400
+    # Zero leftover raw/duckdb files after rollback compensation
+    leftovers = await asyncio.to_thread(lambda: [p for p in storage.rglob("*") if p.is_file()])
+    assert leftovers == []
+
+
+async def test_ttl_cleanup_keeps_ready_on_unlink_failure(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    test_settings: Settings,
+    tmp_path: Path,
+    seeded_users: dict[str, dict[str, object]],
+) -> None:
+    from unittest.mock import patch
+
+    test_settings.duckdb_storage_dir = str(tmp_path / "ttl_fail_store")
+    viewer_tok = await _login(client, "viewer", str(seeded_users["viewer"]["password"]))
+    admin_tok = await _login(client, "admin", str(seeded_users["admin"]["password"]))
+    resp = await client.post(
+        "/api/v1/files/upload",
+        files={"file": ("stuck.csv", b"city,gmv\nSH,10\n", "text/csv")},
+        headers={"Authorization": f"Bearer {viewer_tok}"},
+    )
+    assert resp.status_code == 201
+    uf = (
+        await db_session.execute(
+            select(UploadedFile).where(UploadedFile.owner_id == seeded_users["viewer"]["id"])
+        )
+    ).scalar_one()
+    # Simulate legacy row with expires_at=None and expired created_at
+    uf.expires_at = None
+    uf.ttl_hours = 1
+    uf.created_at = utc_now() - timedelta(hours=3)
+    await db_session.commit()
+
+    with patch(
+        "app.modules.files.service._try_unlink_strict",
+        return_value=(False, True),
+    ):
+        clean_fail = await client.post(
+            "/api/v1/files/cleanup",
+            headers={"Authorization": f"Bearer {admin_tok}"},
+        )
+    assert clean_fail.status_code == 200
+    assert clean_fail.json()["cleaned_count"] == 0
+    await db_session.refresh(uf)
+    assert uf.status == "ready"

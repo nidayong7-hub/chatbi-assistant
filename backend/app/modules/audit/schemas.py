@@ -64,6 +64,7 @@ class EgressAuditSummarySchema(BaseModel):
 
 class RepairHistoryItemSchema(BaseModel):
     attempt: int
+    stage: str | None = None
     error_code: str | None = None
     error_message: str | None = None
     before_sql: str | None = None

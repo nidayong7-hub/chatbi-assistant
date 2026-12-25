@@ -7,16 +7,12 @@ from typing import Any
 
 from app.modules.datasources.connectors.mysql import MySQLConnector
 
-# StarRocks / Doris grant keywords that permit mutations, schema changes, or admin actions
-_OLAP_WRITE_PRIV_RE = re.compile(
-    r"(?i)\b(ALL\s+PRIVILEGES|ADMIN_PRIV|NODE_PRIV|LOAD_PRIV|ALTER_PRIV|"
-    r"CREATE_PRIV|DROP_PRIV|GRANT_PRIV|PLUGIN_PRIV|FILE_PRIV|EXPORT_PRIV|"
-    r"INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|TRUNCATE|LOAD)\b"
-)
+# Strict allowlist for StarRocks / Doris read-only privileges (fail-closed on unknown/role grants)
+_OLAP_ALLOWED_PRIV_RE = re.compile(r"(?i)^(?:SELECT_PRIV|USAGE_PRIV)$")
 
 
 def is_olap_grants_read_only(grant_lines: list[str]) -> bool:
-    """Inspect StarRocks / Doris SHOW GRANTS output and return True only if strictly read-only."""
+    """Inspect StarRocks / Doris SHOW GRANTS output with a strict allowlist (fail-closed)."""
     if not grant_lines:
         return False
     has_select = False
@@ -25,13 +21,19 @@ def is_olap_grants_read_only(grant_lines: list[str]) -> bool:
         if not line:
             continue
         upper = line.upper()
-        if "GRANT " not in upper:
-            continue
-        priv_part = line.split(" ON ", 1)[0]
-        if _OLAP_WRITE_PRIV_RE.search(priv_part):
+        if not upper.startswith("GRANT "):
             return False
-        if "SELECT_PRIV" in upper or "SELECT" in priv_part.upper():
-            has_select = True
+        if " ON " not in upper or "WITH GRANT OPTION" in upper:
+            return False
+        priv_part = line[6:].split(" ON ", 1)[0].strip()
+        tokens = [tok.strip() for tok in priv_part.split(",") if tok.strip()]
+        if not tokens:
+            return False
+        for tok in tokens:
+            if not _OLAP_ALLOWED_PRIV_RE.match(tok):
+                return False
+            if tok.upper() == "SELECT_PRIV":
+                has_select = True
     return has_select
 
 

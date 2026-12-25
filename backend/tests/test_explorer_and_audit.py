@@ -130,7 +130,7 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
     # 5. Explorer preview enforces RLS + CLS masking + CLS deny + writes QueryTrace
     prev_resp = await client.post(
         f"/api/v1/datasources/{ds_id}/explorer/tables/{schema_name}.{table_name}/preview",
-        json={"limit": 10},
+        json={"page": 1, "limit": 1},
         headers=viewer_headers,
     )
     assert prev_resp.status_code == 200
@@ -138,21 +138,37 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
     assert prev["auditWritten"] is True
     assert prev["executionTrack"] == "explorer_preview"
     assert prev["guardrailStatus"] == "PASS"
+    assert prev["page"] == 1
+    assert prev["offset"] == 0
+    assert prev["hasMore"] is True
+    assert len(prev["rows"]) == 1
     assert "secret_note" not in prev["columns"]
-    assert len(prev["rows"]) == 2  # Beijing (north) filtered out by RLS
-    assert {r["city"] for r in prev["rows"]} == {"Shanghai", "Hangzhou"}
-    assert all("****" in str(r["phone"]) for r in prev["rows"])
+    assert "****" in str(prev["rows"][0]["phone"])
     assert "13812345678" not in prev_resp.text
     assert "INTERNAL_ONLY" not in prev_resp.text
 
+    # Page 2 returns the remaining authorized 'east' row deterministically
+    prev_p2 = await client.post(
+        f"/api/v1/datasources/{ds_id}/explorer/tables/{schema_name}.{table_name}/preview",
+        json={"page": 2, "limit": 1},
+        headers=viewer_headers,
+    )
+    assert prev_p2.status_code == 200
+    p2 = prev_p2.json()
+    assert p2["page"] == 2
+    assert p2["offset"] == 1
+    assert p2["hasMore"] is False
+    assert len(p2["rows"]) == 1
+    assert {prev["rows"][0]["city"], p2["rows"][0]["city"]} == {"Shanghai", "Hangzhou"}
+
     trace_id = prev["traceId"]
 
-    # 6. Admin creates a separate trace containing secrets & LLM egress audit
+    # 6. Admin creates a separate trace containing secrets, repair steps, & LLM egress audit
     admin_trace = QueryTrace(
         request_id="req-admin-1",
         user_id=seeded_users["admin"]["id"],  # type: ignore[arg-type]
         datasource_id=ds_id,
-        question="admin secret check password=MySecretPass123",
+        question="admin secret check password=MySecretPass123 phone 13812345678",
         track="track2_sql",
         generated_sql="SELECT city FROM t",
         guarded_sql="SELECT city FROM t LIMIT 100",
@@ -166,21 +182,45 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
     )
     db_session.add(admin_trace)
     await db_session.flush()
-    db_session.add(
-        QueryTraceStep(
-            query_trace_id=admin_trace.id,
-            span_kind="LLM",
-            step_order=1,
-            name="LLM Planner",
-            stage="plan",
-            status="ok",
-            duration_ms=20,
-            model_name="gpt-test",
-            prompt_tokens=100,
-            completion_tokens=40,
-            summary="Called model with Authorization: Bearer sk-1234567890abcdefghijklmnop",
-            messages_json=[{"role": "SYSTEM", "content": "secret system prompt"}],
-        )
+    db_session.add_all(
+        [
+            QueryTraceStep(
+                query_trace_id=admin_trace.id,
+                span_kind="LLM",
+                step_order=1,
+                name="LLM Planner",
+                stage="plan",
+                status="ok",
+                duration_ms=20,
+                model_name="gpt-test",
+                prompt_tokens=100,
+                completion_tokens=40,
+                summary="Called model with Authorization: Bearer sk-1234567890abcdefghijklmnop",
+                messages_json=[{"role": "SYSTEM", "content": "secret system prompt"}],
+            ),
+            QueryTraceStep(
+                query_trace_id=admin_trace.id,
+                span_kind="GUARDRAIL",
+                step_order=2,
+                name="Repair Attempt",
+                stage="guardrail",
+                status="repair",
+                duration_ms=5,
+                before_sql="SELECT * FROM t",
+                after_sql="SELECT city FROM t LIMIT 100",
+                error_code="CLS_WILDCARD_BLOCKED",
+            ),
+            QueryTraceStep(
+                query_trace_id=admin_trace.id,
+                span_kind="DB",
+                step_order=3,
+                name="Execute",
+                stage="execute",
+                status="ok",
+                duration_ms=10,
+                after_sql="SELECT city FROM t LIMIT 100",
+            ),
+        ]
     )
     db_session.add(
         LLMEgressAudit(
@@ -201,26 +241,25 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
     )
     await db_session.commit()
 
-    # 7. Viewer audit list: ONLY sees own trace, strictly redacted (NO SQL, NO step payloads)
+    # 7. Viewer audit list: ONLY sees own traces, strictly redacted (NO SQL, NO step payloads)
     v_list = await client.get("/api/v1/audit/traces", headers=viewer_headers)
     assert v_list.status_code == 200
     v_items = v_list.json()["items"]
-    assert len(v_items) == 1
-    assert v_items[0]["trace"]["id"] == trace_id
-    assert v_items[0]["trace"]["generated_sql"] is None
-    assert v_items[0]["trace"]["guarded_sql"] is None
-    assert v_items[0]["egress_audits_summary"] == []
-    assert v_items[0]["steps"][0]["before_sql"] is None
-    assert v_items[0]["steps"][0]["after_sql"] is None
+    assert len(v_items) == 2
+    assert all(it["trace"]["generated_sql"] is None for it in v_items)
+    assert all(it["trace"]["guarded_sql"] is None for it in v_items)
+    assert all(it["egress_audits_summary"] == [] for it in v_items)
+    assert all(it["steps"][0]["before_sql"] is None for it in v_items)
+    assert all(it["steps"][0]["after_sql"] is None for it in v_items)
 
     # Viewer cannot read admin's trace
     v_forbidden = await client.get(f"/api/v1/audit/traces/{admin_trace.id}", headers=viewer_headers)
     assert v_forbidden.status_code == 403
 
-    # 8. Admin sees all traces with SQL diffs & egress summary, yet secrets remain redacted
+    # 8. Admin sees all traces with SQL diffs, accurate repair_history, & redacted secrets/PII
     a_list = await client.get("/api/v1/audit/traces", headers=admin_headers)
     assert a_list.status_code == 200
-    assert a_list.json()["total"] == 2
+    assert a_list.json()["total"] == 3
 
     a_detail = await client.get(f"/api/v1/audit/traces/{admin_trace.id}", headers=admin_headers)
     assert a_detail.status_code == 200
@@ -228,14 +267,43 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
     assert body["trace"]["guarded_sql"] == "SELECT city FROM t LIMIT 100"
     assert len(body["egress_audits_summary"]) == 1
     assert "MySecretPass123" not in a_detail.text
+    assert "13812345678" not in a_detail.text
     assert "sk-1234567890abcdefghijklmnop" not in a_detail.text
     assert body["steps"][0]["model_name"] == "gpt-test"
+    # Repair history MUST sequentially number attempt=1 and infer succeeded=True from DB ok step!
+    assert len(body["repair_history"]) == 1
+    assert body["repair_history"][0]["attempt"] == 1
+    assert body["repair_history"][0]["stage"] == "guardrail"
+    assert body["repair_history"][0]["succeeded"] is True
 
     # Viewer's sandbox DS trace visible to admin with full steps and SQL
     a_prev_detail = await client.get(f"/api/v1/audit/traces/{trace_id}", headers=admin_headers)
     assert a_prev_detail.status_code == 200
     assert a_prev_detail.json()["trace"]["guarded_sql"] is not None
     assert len(a_prev_detail.json()["steps"]) == 2
+
+    # 9. Explorer rejects inactive / unverified datasource
+    from app.db.models.datasources import DataSource
+
+    ds_row = (
+        await db_session.execute(select(DataSource).where(DataSource.id == ds_id))
+    ).scalar_one()
+    ds_row.last_test_status = "ok_unverified"
+    await db_session.commit()
+    unv_resp = await client.get(
+        f"/api/v1/datasources/{ds_id}/explorer/tree", headers=viewer_headers
+    )
+    assert unv_resp.status_code == 403
+    assert unv_resp.json()["code"] == "DATASOURCE_NOT_VERIFIED"
+
+    ds_row.last_test_status = "ok_readonly"
+    ds_row.is_active = False
+    await db_session.commit()
+    inact_resp = await client.get(
+        f"/api/v1/datasources/{ds_id}/explorer/tree", headers=viewer_headers
+    )
+    assert inact_resp.status_code == 403
+    assert inact_resp.json()["code"] == "DATASOURCE_INACTIVE"
 
 
 def test_alembic_migration_upgrade_downgrade_roundtrip(tmp_path: Path) -> None:

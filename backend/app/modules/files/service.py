@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import uuid
 from datetime import timedelta
 from pathlib import Path
@@ -14,7 +15,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.core.errors import BadRequestError, ForbiddenError, NotFoundError
+from app.core.errors import AppError, BadRequestError, ForbiddenError, NotFoundError
+from app.core.logging import redact_text
 from app.db.base import utc_now
 from app.db.models.datasources import DataSource, UploadedFile
 from app.modules.datasources.service import encrypt_credentials
@@ -32,6 +34,8 @@ from app.modules.files.schemas import (
     UploadedFileItem,
 )
 from app.modules.query_guard.contracts import UserSecurityContext
+
+logger = logging.getLogger("app.files")
 
 ALLOWED_EXTENSIONS: frozenset[str] = frozenset({".csv", ".txt", ".xlsx"})
 MIN_TTL_HOURS = 1
@@ -78,21 +82,23 @@ def _ingest_into_duckdb(
         conn.close()
 
 
-def _safe_unlink(path_str: str | None, storage_root: Path) -> bool:
-    """Safely remove a file only if it resolves inside duckdb_storage_dir."""
+def _try_unlink_strict(path_str: str | None, storage_root: Path) -> tuple[bool, bool]:
+    """Return (removed, failed). Missing files count as (False, False) (already gone)."""
     if not path_str:
-        return False
+        return False, False
     try:
         target = Path(path_str).resolve()
         root = storage_root.resolve()
         if not target.is_relative_to(root):
-            return False
-        if target.exists() and target.is_file():
+            return False, True
+        if not target.exists():
+            return False, False
+        if target.is_file():
             target.unlink()
-            return True
+            return True, False
+        return False, True
     except OSError:
-        return False
-    return False
+        return False, True
 
 
 class FileUploadService:
@@ -155,76 +161,83 @@ class FileUploadService:
                 table_name,
                 parsed,
             )
+
+            now = utc_now()
+            expires_at = now + timedelta(hours=bounded_ttl)
+
+            # Register an isolated DuckDB DataSource record linked to this owner
+            ds_id = uuid.uuid4()
+            encrypted, key_version = encrypt_credentials(self._settings, ds_id, {})
+            ds = DataSource(
+                id=ds_id,
+                name=f"沙箱: {safe_name[:60]} ({file_id.hex[:6]})",
+                engine_type="duckdb",
+                description=f"DuckDB 私有文件沙箱 · TTL {bounded_ttl}h · 明细零出网",
+                connection_meta_json={
+                    "db_path": str(duckdb_path.resolve()),
+                    "schema": schema_name,
+                    "default_table": f"{schema_name}.{table_name}",
+                    "owner_id": str(user_ctx.user_id),
+                    "file_id": str(file_id),
+                    "expires_at": expires_at.isoformat(),
+                },
+                credentials_encrypted=encrypted,
+                encryption_key_version=key_version,
+                is_read_only=True,
+                is_active=True,
+                default_timeout_seconds=30,
+                max_rows=10000,
+                last_tested_at=now,
+                last_test_status="ok_readonly",
+                created_by=user_ctx.user_id,
+            )
+            self._session.add(ds)
+            await self._session.flush()
+
+            schema_cols = [
+                ExcelSchemaColumnSchema(
+                    raw=c.raw,
+                    clean=c.clean,
+                    type=c.sql_type,
+                    role=c.role,
+                    sample=c.sample,
+                )
+                for c in parsed.headers
+            ]
+            uf = UploadedFile(
+                id=file_id,
+                owner_id=user_ctx.user_id,
+                datasource_id=ds.id,
+                original_filename=safe_name,
+                file_ext=ext,
+                storage_path=str(raw_path.resolve()),
+                duckdb_path=str(duckdb_path.resolve()),
+                duckdb_table_name=table_name,
+                schema_name=schema_name,
+                ttl_hours=bounded_ttl,
+                expires_at=expires_at,
+                size_bytes=len(content),
+                row_count=row_count,
+                schema_json=[c.model_dump() for c in schema_cols],
+                sha256=sha256,
+                status="ready",
+            )
+            self._session.add(uf)
+            await self._session.commit()
+        except AppError:
+            await self._session.rollback()
+            await asyncio.to_thread(_try_unlink_strict, str(raw_path), self._storage_root)
+            await asyncio.to_thread(_try_unlink_strict, str(duckdb_path), self._storage_root)
+            raise
         except Exception as exc:
-            _safe_unlink(str(raw_path), self._storage_root)
-            _safe_unlink(str(duckdb_path), self._storage_root)
+            await self._session.rollback()
+            await asyncio.to_thread(_try_unlink_strict, str(raw_path), self._storage_root)
+            await asyncio.to_thread(_try_unlink_strict, str(duckdb_path), self._storage_root)
+            logger.warning("DuckDB file ingest failed: %s", redact_text(str(exc)))
             raise BadRequestError(
-                f"Failed to ingest uploaded file into DuckDB sandbox: {exc}",
+                "Failed to ingest uploaded file into DuckDB sandbox",
                 code="DUCKDB_INGEST_FAILED",
             ) from exc
-
-        now = utc_now()
-        expires_at = now + timedelta(hours=bounded_ttl)
-
-        # Register an isolated DuckDB DataSource record linked to this owner
-        ds_id = uuid.uuid4()
-        encrypted, key_version = encrypt_credentials(self._settings, ds_id, {})
-        ds = DataSource(
-            id=ds_id,
-            name=f"沙箱: {safe_name[:60]} ({file_id.hex[:6]})",
-            engine_type="duckdb",
-            description=f"DuckDB 私有文件沙箱 · TTL {bounded_ttl}h · 明细零出网",
-            connection_meta_json={
-                "db_path": str(duckdb_path.resolve()),
-                "schema": schema_name,
-                "default_table": f"{schema_name}.{table_name}",
-                "owner_id": str(user_ctx.user_id),
-                "file_id": str(file_id),
-                "expires_at": expires_at.isoformat(),
-            },
-            credentials_encrypted=encrypted,
-            encryption_key_version=key_version,
-            is_read_only=True,
-            is_active=True,
-            default_timeout_seconds=30,
-            max_rows=10000,
-            last_tested_at=now,
-            last_test_status="ok_readonly",
-            created_by=user_ctx.user_id,
-        )
-        self._session.add(ds)
-        await self._session.flush()
-
-        schema_cols = [
-            ExcelSchemaColumnSchema(
-                raw=c.raw,
-                clean=c.clean,
-                type=c.sql_type,
-                role=c.role,
-                sample=c.sample,
-            )
-            for c in parsed.headers
-        ]
-        uf = UploadedFile(
-            id=file_id,
-            owner_id=user_ctx.user_id,
-            datasource_id=ds.id,
-            original_filename=safe_name,
-            file_ext=ext,
-            storage_path=str(raw_path.resolve()),
-            duckdb_path=str(duckdb_path.resolve()),
-            duckdb_table_name=table_name,
-            schema_name=schema_name,
-            ttl_hours=bounded_ttl,
-            expires_at=expires_at,
-            size_bytes=len(content),
-            row_count=row_count,
-            schema_json=[c.model_dump() for c in schema_cols],
-            sha256=sha256,
-            status="ready",
-        )
-        self._session.add(uf)
-        await self._session.commit()
 
         return FileUploadResponse(
             file_id=str(file_id),
@@ -280,8 +293,18 @@ class FileUploadService:
         if uf.owner_id != user_ctx.user_id and not user_ctx.has_role("admin"):
             raise ForbiddenError("You do not have access to this file", code="FILE_FORBIDDEN")
 
-        _safe_unlink(uf.storage_path, self._storage_root)
-        _safe_unlink(uf.duckdb_path, self._storage_root)
+        _, raw_failed = await asyncio.to_thread(
+            _try_unlink_strict, uf.storage_path, self._storage_root
+        )
+        _, db_failed = await asyncio.to_thread(
+            _try_unlink_strict, uf.duckdb_path, self._storage_root
+        )
+        if raw_failed or db_failed:
+            logger.warning("Failed to unlink sandbox files during delete for file_id=%s", file_id)
+            raise BadRequestError(
+                "Could not remove sandbox files; please retry",
+                code="FILE_DELETE_FAILED",
+            )
         if uf.datasource_id is not None:
             ds = (
                 await self._session.execute(
@@ -295,18 +318,38 @@ class FileUploadService:
 
     async def cleanup_expired_files(self) -> CleanupExpiredResponse:
         now = utc_now()
-        stmt = select(UploadedFile).where(
-            UploadedFile.status == "ready",
-            UploadedFile.expires_at.is_not(None),
-            UploadedFile.expires_at <= now,
-        )
-        expired = list((await self._session.execute(stmt)).scalars().all())
+        stmt = select(UploadedFile).where(UploadedFile.status == "ready")
+        candidates = list((await self._session.execute(stmt)).scalars().all())
+        expired: list[UploadedFile] = []
+        for uf in candidates:
+            effective_exp = uf.expires_at
+            if effective_exp is None:
+                effective_exp = uf.created_at + timedelta(hours=max(1, uf.ttl_hours or 24))
+            if effective_exp.tzinfo is None:
+                effective_exp = effective_exp.replace(tzinfo=now.tzinfo)
+            if effective_exp <= now:
+                expired.append(uf)
+
+        cleaned_count = 0
         removed_files = 0
         for uf in expired:
-            if _safe_unlink(uf.storage_path, self._storage_root):
+            raw_removed, raw_failed = await asyncio.to_thread(
+                _try_unlink_strict, uf.storage_path, self._storage_root
+            )
+            db_removed, db_failed = await asyncio.to_thread(
+                _try_unlink_strict, uf.duckdb_path, self._storage_root
+            )
+            if raw_removed:
                 removed_files += 1
-            if _safe_unlink(uf.duckdb_path, self._storage_root):
+            if db_removed:
                 removed_files += 1
+            if raw_failed or db_failed:
+                # Do NOT mark expired if physical file could not be deleted (retry next run)
+                logger.warning(
+                    "TTL cleanup unlink failed for file_id=%s; keeping status='ready' for retry",
+                    uf.id,
+                )
+                continue
             if uf.datasource_id is not None:
                 ds = (
                     await self._session.execute(
@@ -316,6 +359,7 @@ class FileUploadService:
                 if ds is not None:
                     ds.is_active = False
             uf.status = "expired"
-        if expired:
+            cleaned_count += 1
+        if cleaned_count > 0:
             await self._session.commit()
-        return CleanupExpiredResponse(cleaned_count=len(expired), removed_files=removed_files)
+        return CleanupExpiredResponse(cleaned_count=cleaned_count, removed_files=removed_files)

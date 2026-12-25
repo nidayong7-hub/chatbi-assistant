@@ -101,6 +101,7 @@ def build_connector(
     connection_meta: dict[str, Any],
     credentials: dict[str, Any],
     datasource_id: str = "inline",
+    duckdb_allowed_root: str | None = None,
 ) -> DataSourceConnector:
     """Instantiate the matching DataSourceConnector for a datasource record."""
     canonical = normalize_engine_type(engine_type)
@@ -111,6 +112,7 @@ def build_connector(
             raise BadRequestError("DuckDB connector requires 'db_path'", code="INVALID_CONFIG")
         return DuckDBConnector(
             db_path=db_path,
+            allowed_root=duckdb_allowed_root,
             default_schema=connection_meta.get("schema"),
             datasource_id=datasource_id,
         )
@@ -120,6 +122,9 @@ def build_connector(
     database = str(connection_meta.get("database", "")).strip()
     username = str(credentials.get("username") or connection_meta.get("username") or "").strip()
     password = str(credentials.get("password") or "")
+    ssl_enabled = bool(connection_meta.get("ssl", False))
+    ssl_mode = connection_meta.get("ssl_mode")
+    ssl_ca = connection_meta.get("ssl_ca")
 
     if canonical == "postgresql":
         return PostgresConnector(
@@ -139,6 +144,9 @@ def build_connector(
             database=database,
             username=username,
             password=password,
+            ssl_enabled=ssl_enabled,
+            ssl_mode=str(ssl_mode) if ssl_mode is not None else None,
+            ssl_ca=str(ssl_ca) if ssl_ca is not None else None,
             datasource_id=datasource_id,
         )
     if canonical == "starrocks":
@@ -148,6 +156,9 @@ def build_connector(
             database=database,
             username=username,
             password=password,
+            ssl_enabled=ssl_enabled,
+            ssl_mode=str(ssl_mode) if ssl_mode is not None else None,
+            ssl_ca=str(ssl_ca) if ssl_ca is not None else None,
             datasource_id=datasource_id,
         )
     if canonical == "doris":
@@ -157,6 +168,9 @@ def build_connector(
             database=database,
             username=username,
             password=password,
+            ssl_enabled=ssl_enabled,
+            ssl_mode=str(ssl_mode) if ssl_mode is not None else None,
+            ssl_ca=str(ssl_ca) if ssl_ca is not None else None,
             datasource_id=datasource_id,
         )
     if canonical == "clickhouse":
@@ -166,7 +180,7 @@ def build_connector(
             database=database or "default",
             username=username or "default",
             password=password,
-            ssl=bool(connection_meta.get("ssl", False)),
+            ssl=ssl_enabled,
             datasource_id=datasource_id,
         )
 

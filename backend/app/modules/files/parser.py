@@ -19,7 +19,12 @@ SemanticRole = Literal["维度", "指标", "时间字段"]
 
 MAX_XLSX_ENTRIES = 200
 MAX_XLSX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024  # 200 MB zip-bomb cap
+MAX_XLSX_COMPRESSION_RATIO = 100
 MAX_XLSX_ROWS = 200_000
+MAX_XLSX_COLS = 256
+MAX_XLSX_TOTAL_CELLS = 500_000
+MAX_CSV_ROWS = 200_000
+MAX_CSV_COLS = 256
 MAX_SAMPLE_ROWS_FOR_INFERENCE = 500
 
 _XML_FORBIDDEN_DECL_RE = re.compile(rb"(?i)<!\s*(DOCTYPE|ENTITY)")
@@ -308,7 +313,19 @@ def parse_csv_bytes(data: bytes) -> ParsedTable:
         delimiter = ","
 
     reader = csv.reader(io.StringIO(text), delimiter=delimiter)
-    raw_rows = [[str(cell) for cell in row] for row in reader]
+    raw_rows: list[list[str]] = []
+    for row in reader:
+        if len(row) > MAX_CSV_COLS:
+            raise BadRequestError(
+                f"CSV exceeds maximum allowed column count ({MAX_CSV_COLS})",
+                code="CSV_LIMIT_EXCEEDED",
+            )
+        if len(raw_rows) >= MAX_CSV_ROWS:
+            raise BadRequestError(
+                f"CSV exceeds maximum allowed row count ({MAX_CSV_ROWS})",
+                code="CSV_LIMIT_EXCEEDED",
+            )
+        raw_rows.append([str(cell) for cell in row])
     return _build_parsed_table(raw_rows)
 
 
@@ -353,11 +370,18 @@ def parse_xlsx_bytes(data: bytes) -> ParsedTable:
             raise BadRequestError(
                 "XLSX archive exceeds maximum allowed entry count", code="INVALID_XLSX"
             )
-        total_uncompressed = sum(info.file_size for info in infos)
-        if total_uncompressed > MAX_XLSX_UNCOMPRESSED_BYTES:
-            raise BadRequestError(
-                "XLSX archive uncompressed size exceeds limit", code="INVALID_XLSX"
-            )
+        total_uncompressed = 0
+        for info in infos:
+            total_uncompressed += info.file_size
+            if total_uncompressed > MAX_XLSX_UNCOMPRESSED_BYTES:
+                raise BadRequestError(
+                    "XLSX archive uncompressed size exceeds limit", code="INVALID_XLSX"
+                )
+            ratio = info.file_size / max(1, info.compress_size)
+            if info.file_size > 1_048_576 and ratio > MAX_XLSX_COMPRESSION_RATIO:
+                raise BadRequestError(
+                    "XLSX archive compression ratio exceeds safety limit", code="INVALID_XLSX"
+                )
 
         names = set(zf.namelist())
         shared_strings: list[str] = []
@@ -404,11 +428,15 @@ def parse_xlsx_bytes(data: bytes) -> ParsedTable:
 
         sheet_root = _safe_xml_root(zf.read(sheet_path))
         raw_rows: list[list[str]] = []
+        total_cells = 0
         for row_el in sheet_root.iter():
             if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
                 continue
             if len(raw_rows) >= MAX_XLSX_ROWS:
-                break
+                raise BadRequestError(
+                    f"XLSX exceeds maximum allowed row count ({MAX_XLSX_ROWS})",
+                    code="XLSX_LIMIT_EXCEEDED",
+                )
             row_cells: dict[int, str] = {}
             max_col_idx = -1
             for c_el in list(row_el):
@@ -417,6 +445,11 @@ def parse_xlsx_bytes(data: bytes) -> ParsedTable:
                 ref = c_el.attrib.get("r", "")
                 m = _CELL_REF_COL_RE.match(ref)
                 col_idx = _col_letters_to_index(m.group(1)) if m else max_col_idx + 1
+                if col_idx >= MAX_XLSX_COLS:
+                    raise BadRequestError(
+                        f"XLSX exceeds maximum allowed column count ({MAX_XLSX_COLS})",
+                        code="XLSX_LIMIT_EXCEEDED",
+                    )
                 max_col_idx = max(max_col_idx, col_idx)
                 cell_type = c_el.attrib.get("t", "")
                 style_idx = int(c_el.attrib["s"]) if c_el.attrib.get("s", "").isdigit() else -1
@@ -453,6 +486,12 @@ def parse_xlsx_bytes(data: bytes) -> ParsedTable:
                 row_cells[col_idx] = val_str
 
             if max_col_idx >= 0:
+                total_cells += max_col_idx + 1
+                if total_cells > MAX_XLSX_TOTAL_CELLS:
+                    raise BadRequestError(
+                        f"XLSX exceeds maximum allowed cell count ({MAX_XLSX_TOTAL_CELLS})",
+                        code="XLSX_LIMIT_EXCEEDED",
+                    )
                 raw_rows.append([row_cells.get(i, "") for i in range(max_col_idx + 1)])
 
     return _build_parsed_table(raw_rows)

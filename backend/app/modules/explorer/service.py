@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import time
 import uuid
+from datetime import datetime
 from typing import Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import NotFoundError
-from app.core.logging import get_request_id
+from app.core.errors import ForbiddenError, NotFoundError, ServiceUnavailableError
+from app.core.logging import get_request_id, redact_text
+from app.db.base import utc_now
 from app.db.models.audit import QueryTrace, QueryTraceStep
 from app.db.models.auth import Role
 from app.db.models.datasources import DataSource
@@ -42,6 +44,31 @@ from app.modules.query_guard import (
 )
 
 HARD_PREVIEW_LIMIT = 200
+HARD_PREVIEW_OFFSET = 100_000
+
+
+def _ensure_datasource_queryable(ds: DataSource) -> None:
+    """Enforce read-only verification and sandbox TTL expiry before Explorer operations."""
+    if ds.last_test_status != "ok_readonly":
+        raise ForbiddenError(
+            "Datasource has not passed read-only verification",
+            code="DATASOURCE_NOT_VERIFIED",
+        )
+    if ds.engine_type.lower() == "duckdb":
+        exp_raw = (ds.connection_meta_json or {}).get("expires_at")
+        if exp_raw:
+            try:
+                now = utc_now()
+                exp_dt = datetime.fromisoformat(str(exp_raw))
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=now.tzinfo)
+                if exp_dt <= now:
+                    raise ForbiddenError(
+                        "Uploaded sandbox file has expired",
+                        code="FILE_EXPIRED",
+                    )
+            except ValueError:
+                pass
 
 
 def _quote_ident(name: str, dialect: str) -> str:
@@ -109,12 +136,16 @@ class ExplorerService:
         table_name: str,
         user_ctx: UserSecurityContext,
     ) -> tuple[
-        Dataset | None, Domain | None, list[RLSPredicateRule], list[CLSRule], dict[str, CLSAction]
+        Dataset | None,
+        Domain | None,
+        list[RLSPredicateRule],
+        list[CLSRule],
+        dict[str, CLSAction],
+        bool,
     ]:
         stmt = select(Dataset).where(
             Dataset.datasource_id == ds.id,
             Dataset.source_table == table_name,
-            Dataset.is_active.is_(True),
         )
         datasets = list((await self._session.execute(stmt)).scalars().all())
         dataset: Dataset | None = None
@@ -124,7 +155,9 @@ class ExplorerService:
                 break
 
         if dataset is None:
-            return None, None, [], [], {}
+            return None, None, [], [], {}, False
+        if not dataset.is_active:
+            return dataset, None, [], [], {}, True
 
         domain = (
             await self._session.execute(select(Domain).where(Domain.id == dataset.domain_id))
@@ -190,7 +223,50 @@ class ExplorerService:
             if prev is None or severity[action] >= severity[prev]:
                 effective_actions[key] = action
 
-        return dataset, domain, rls_rules, cls_rules, effective_actions
+        return dataset, domain, rls_rules, cls_rules, effective_actions, False
+
+    def _is_table_authorized(
+        self,
+        ds: DataSource,
+        dataset: Dataset | None,
+        is_inactive: bool,
+        user_ctx: UserSecurityContext,
+    ) -> bool:
+        if is_inactive:
+            return False
+        if dataset is not None:
+            return user_ctx.has_role("admin") or dataset.domain_id in user_ctx.allowed_domain_ids
+        if ds.engine_type.lower() == "duckdb":
+            return True
+        return user_ctx.has_role("admin")
+
+    def _assert_table_authorized(
+        self,
+        ds: DataSource,
+        dataset: Dataset | None,
+        is_inactive: bool,
+        user_ctx: UserSecurityContext,
+    ) -> None:
+        if is_inactive:
+            raise ForbiddenError(
+                "Dataset associated with this table is inactive",
+                code="DATASET_INACTIVE",
+            )
+        if dataset is not None:
+            allowed_domain = (
+                user_ctx.has_role("admin") or dataset.domain_id in user_ctx.allowed_domain_ids
+            )
+            if not allowed_domain:
+                raise ForbiddenError(
+                    "You do not have permission to access this dataset's domain",
+                    code="DOMAIN_FORBIDDEN",
+                )
+            return
+        if ds.engine_type.lower() != "duckdb" and not user_ctx.has_role("admin"):
+            raise ForbiddenError(
+                "Unregistered physical table cannot be browsed directly",
+                code="TABLE_NOT_REGISTERED",
+            )
 
     def _match_table(self, tables: list[TableMeta], table_ref: str) -> TableMeta:
         req_schema, req_table = _split_table_ref(table_ref)
@@ -211,15 +287,23 @@ class ExplorerService:
         datasource_id: uuid.UUID,
         user_ctx: UserSecurityContext,
     ) -> ExplorerTreeResponse:
-        ds = await self._ds_service.get_datasource_orm(datasource_id, user_ctx)
+        ds = await self._ds_service.get_datasource_orm(datasource_id, user_ctx, require_active=True)
+        _ensure_datasource_queryable(ds)
         connector = self._ds_service.build_connector_for(ds)
         tables = await connector.list_tables()
 
         result_tables: list[ExplorerTableSchema] = []
         for t in tables:
-            dataset, domain, rls_rules, _, cls_map = await self._find_dataset_and_policies(
-                ds, t.schema_name, t.table_name, user_ctx
-            )
+            (
+                dataset,
+                domain,
+                rls_rules,
+                _,
+                cls_map,
+                is_inactive,
+            ) = await self._find_dataset_and_policies(ds, t.schema_name, t.table_name, user_ctx)
+            if not self._is_table_authorized(ds, dataset, is_inactive, user_ctx):
+                continue
             columns = [
                 ExplorerColumnSchema(
                     name=col.name,
@@ -312,14 +396,16 @@ class ExplorerService:
         table_ref: str,
         user_ctx: UserSecurityContext,
     ) -> ExplorerTableSchemaResponse:
-        ds = await self._ds_service.get_datasource_orm(datasource_id, user_ctx)
+        ds = await self._ds_service.get_datasource_orm(datasource_id, user_ctx, require_active=True)
+        _ensure_datasource_queryable(ds)
         connector = self._ds_service.build_connector_for(ds)
         tables = await connector.list_tables()
         table = self._match_table(tables, table_ref)
 
-        _, _, rls_rules, _, cls_map = await self._find_dataset_and_policies(
+        dataset, _, rls_rules, _, cls_map, is_inactive = await self._find_dataset_and_policies(
             ds, table.schema_name, table.table_name, user_ctx
         )
+        self._assert_table_authorized(ds, dataset, is_inactive, user_ctx)
         columns = [
             ExplorerColumnSchema(
                 name=col.name,
@@ -355,16 +441,25 @@ class ExplorerService:
         req: ExplorerPreviewRequest,
         user_ctx: UserSecurityContext,
     ) -> ExplorerPreviewResponse:
-        ds = await self._ds_service.get_datasource_orm(datasource_id, user_ctx)
+        ds = await self._ds_service.get_datasource_orm(datasource_id, user_ctx, require_active=True)
+        _ensure_datasource_queryable(ds)
         connector = self._ds_service.build_connector_for(ds)
         tables = await connector.list_tables()
         table = self._match_table(tables, table_ref)
 
-        dataset, _, rls_rules, cls_rules, cls_map = await self._find_dataset_and_policies(
-            ds, table.schema_name, table.table_name, user_ctx
-        )
+        (
+            dataset,
+            _,
+            rls_rules,
+            cls_rules,
+            cls_map,
+            is_inactive,
+        ) = await self._find_dataset_and_policies(ds, table.schema_name, table.table_name, user_ctx)
+        self._assert_table_authorized(ds, dataset, is_inactive, user_ctx)
 
         effective_limit = min(req.page_size or req.limit, HARD_PREVIEW_LIMIT)
+        page = max(1, req.page)
+        offset = min((page - 1) * effective_limit, HARD_PREVIEW_OFFSET)
         dialect = normalize_dialect(connector.dialect)
         qualified_plain = (
             f"{table.schema_name}.{table.table_name}" if table.schema_name else table.table_name
@@ -386,8 +481,28 @@ class ExplorerService:
                 reason_code="CLS_ALL_COLUMNS_DENIED",
             )
 
+        # Deterministic ORDER BY on safe non-masked PK (or first non-masked readable column)
+        safe_order_cols = [
+            col.name
+            for col in table.columns
+            if col.is_primary_key and cls_map.get(col.name.lower(), "allow") == "allow"
+        ]
+        if not safe_order_cols:
+            safe_order_cols = [
+                c for c in visible_cols if cls_map.get(c.lower(), "allow") == "allow"
+            ][:1]
+        order_clause = (
+            " ORDER BY " + ", ".join(_quote_ident(c, dialect) for c in safe_order_cols)
+            if safe_order_cols
+            else ""
+        )
+        offset_clause = f" OFFSET {offset}" if offset > 0 else ""
+
         select_list = ", ".join(_quote_ident(c, dialect) for c in visible_cols)
-        raw_sql = f"SELECT {select_list} FROM {quoted_table} LIMIT {effective_limit + 1}"  # noqa: S608
+        raw_sql = (
+            f"SELECT {select_list} FROM {quoted_table}{order_clause} "  # noqa: S608
+            f"LIMIT {effective_limit + 1}{offset_clause}"
+        )
 
         guard_cfg = DatasetGuardConfig(
             dataset_id=dataset.id if dataset else uuid.uuid4(),
@@ -463,12 +578,15 @@ class ExplorerService:
         except Exception as exc:
             db_ms = max(0, int((time.perf_counter() - t_db) * 1000))
             total_ms = max(0, int((time.perf_counter() - t_total) * 1000))
+            safe_err = redact_text(f"Query failed ({type(exc).__name__})")
             trace = QueryTrace(
                 request_id=get_request_id(),
                 user_id=user_ctx.user_id,
                 dataset_id=dataset.id if dataset else None,
                 datasource_id=ds.id,
-                question=f"[数据浏览预览] {qualified_plain} (LIMIT {effective_limit})",
+                question=(
+                    f"[数据浏览预览] {qualified_plain} (PAGE {page}, LIMIT {effective_limit})"
+                ),
                 track="explorer_preview",
                 generated_sql=raw_sql,
                 guarded_sql=guarded.guarded_sql,
@@ -481,7 +599,7 @@ class ExplorerService:
                 llm_call_count=0,
                 is_recompute=False,
                 error_code="QUERY_EXECUTION_FAILED",
-                error_message=str(exc),
+                error_message=safe_err,
             )
             await self._audit_repo.create_trace(
                 trace,
@@ -512,12 +630,15 @@ class ExplorerService:
                         summary="只读查询执行失败",
                         after_sql=guarded.guarded_sql,
                         error_code="QUERY_EXECUTION_FAILED",
-                        error_message=str(exc),
+                        error_message=safe_err,
                     ),
                 ],
             )
             await self._audit_repo.commit()
-            raise
+            raise ServiceUnavailableError(
+                "Query execution failed on target datasource",
+                code="QUERY_EXECUTION_FAILED",
+            ) from exc
 
         has_more = qres.truncated or len(qres.rows) > effective_limit
         sliced_rows = qres.rows[:effective_limit]
@@ -598,4 +719,6 @@ class ExplorerService:
             auditWritten=True,
             executionTrack="explorer_preview",
             guardrailStatus="PASS",
+            page=page,
+            offset=offset,
         )

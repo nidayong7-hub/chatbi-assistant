@@ -25,10 +25,40 @@ from app.modules.datasources.connectors.base import (
 )
 
 _SAFE_DB_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SAFE_PARAM_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_CH_HOST_FORBIDDEN_RE = re.compile(r"[\s/@?#\\\x00-\x1f\x7f]")
+_CH_ALLOWED_PRIV_RE = re.compile(r"(?i)^SELECT(?:\s*\([^)]*\))?$")
 _CH_WRITE_PRIV_RE = re.compile(
     r"(?i)\b(ALL|INSERT|ALTER|CREATE|DROP|TRUNCATE|OPTIMIZE|KILL|SYSTEM|"
-    r"ACCESS\s+MANAGEMENT|DICTGET|REMOTE|URL|S3|FILE|HDFS)\b"
+    r"ACCESS\s+MANAGEMENT|DICTGET|REMOTE|URL|S3|FILE|HDFS|GRANT\s+OPTION|ROLE)\b"
 )
+
+
+def _is_clickhouse_grants_read_only(grant_rows: list[list[Any]]) -> bool:
+    """Strictly allowlist ClickHouse SELECT-only grants; fail-closed on empty/unknown."""
+    if not grant_rows:
+        return False
+    saw_select = False
+    for row in grant_rows:
+        grant_str = str(row[0]).strip() if row else ""
+        if not grant_str:
+            continue
+        upper = grant_str.upper()
+        if not upper.startswith("GRANT "):
+            return False
+        if " ON " not in upper or "WITH GRANT OPTION" in upper:
+            return False
+        priv_part = grant_str[6:].split(" ON ", 1)[0].strip()
+        if _CH_WRITE_PRIV_RE.search(priv_part):
+            return False
+        tokens = [tok.strip() for tok in priv_part.split(",") if tok.strip()]
+        if not tokens:
+            return False
+        for tok in tokens:
+            if not _CH_ALLOWED_PRIV_RE.match(tok):
+                return False
+            saw_select = True
+    return saw_select
 
 
 class ClickHouseConnector(InProcessAsyncJobMixin, DataSourceConnector):
@@ -59,15 +89,32 @@ class ClickHouseConnector(InProcessAsyncJobMixin, DataSourceConnector):
     def dialect(self) -> str:
         return "clickhouse"
 
-    @property
-    def _base_url(self) -> str:
+    def _build_url(self) -> httpx.URL:
+        cleaned_host = self.host.strip()
+        if not cleaned_host or "://" in cleaned_host or _CH_HOST_FORBIDDEN_RE.search(cleaned_host):
+            raise ValueError("Invalid ClickHouse host configuration")
+        if not (1 <= self.port <= 65535):
+            raise ValueError("Invalid ClickHouse port configuration")
         scheme = "https" if self.ssl else "http"
-        return f"{scheme}://{self.host}:{self.port}/"
+        return httpx.URL(scheme=scheme, host=cleaned_host.strip("[]"), port=self.port, path="/")
+
+    def _sanitize_error(self, exc: Exception) -> str:
+        if isinstance(exc, httpx.HTTPStatusError):
+            return f"ClickHouse HTTP error {exc.response.status_code}"
+        if isinstance(exc, httpx.RequestError):
+            return f"ClickHouse connection error ({type(exc).__name__})"
+        msg = safe_conn_error(exc)
+        if self._password:
+            msg = msg.replace(self._password, "[REDACTED]")
+        if self.username:
+            msg = msg.replace(self.username, "[USER]")
+        return msg
 
     async def _post_sql(
         self,
         sql: str,
         *,
+        query_params: dict[str, Any] | None = None,
         timeout_seconds: int = 30,
         max_rows: int | None = None,
     ) -> dict[str, Any]:
@@ -80,6 +127,11 @@ class ClickHouseConnector(InProcessAsyncJobMixin, DataSourceConnector):
         if max_rows is not None:
             params["max_result_rows"] = str(max(1, max_rows + 1))
             params["result_overflow_mode"] = "break"
+        if query_params:
+            for key, val in query_params.items():
+                if not _SAFE_PARAM_NAME_RE.match(key):
+                    raise ValueError(f"Invalid ClickHouse parameter name: {key!r}")
+                params[f"param_{key}"] = "" if val is None else str(val)
 
         headers = {
             "X-ClickHouse-User": self.username,
@@ -89,9 +141,10 @@ class ClickHouseConnector(InProcessAsyncJobMixin, DataSourceConnector):
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(timeout_seconds + 2.0, connect=5.0),
             transport=self._transport,
+            follow_redirects=False,
         ) as client:
             resp = await client.post(
-                self._base_url,
+                self._build_url(),
                 params=params,
                 headers=headers,
                 content=sql.encode("utf-8"),
@@ -113,23 +166,23 @@ class ClickHouseConnector(InProcessAsyncJobMixin, DataSourceConnector):
             ro_data = ro_resp.get("data", [])
             readonly_val = int(ro_data[0][0]) if ro_data and ro_data[0] else 0
 
-            has_write_grant = False
+            # Fail-closed: SHOW GRANTS must succeed and contain strictly SELECT-only privileges
             try:
                 grants_resp = await self._post_sql(
                     "SHOW GRANTS FOR CURRENT_USER",
                     timeout_seconds=10,
                 )
-                for row in grants_resp.get("data", []):
-                    grant_str = str(row[0]) if row else ""
-                    priv_part = grant_str.split(" ON ", 1)[0]
-                    if _CH_WRITE_PRIV_RE.search(priv_part):
-                        has_write_grant = True
-                        break
             except Exception:
-                # If SHOW GRANTS is denied by privileges, rely strictly on readonly setting
-                has_write_grant = False
+                return ConnectionTestResult(
+                    ok=True,
+                    latency_ms=elapsed_ms(t0),
+                    server_version=server_version,
+                    is_read_only_verified=False,
+                    error_message="Unable to verify ClickHouse grants (fail-closed)",
+                )
 
-            is_ro = readonly_val in (1, 2) and not has_write_grant
+            grants_ro = _is_clickhouse_grants_read_only(grants_resp.get("data", []))
+            is_ro = readonly_val in (1, 2) and grants_ro
             return ConnectionTestResult(
                 ok=True,
                 latency_ms=elapsed_ms(t0),
@@ -142,7 +195,7 @@ class ClickHouseConnector(InProcessAsyncJobMixin, DataSourceConnector):
                 ok=False,
                 latency_ms=elapsed_ms(t0),
                 is_read_only_verified=False,
-                error_message=safe_conn_error(exc),
+                error_message=self._sanitize_error(exc),
             )
 
     async def list_tables(self, schema: str | None = None) -> list[TableMeta]:
@@ -207,9 +260,12 @@ class ClickHouseConnector(InProcessAsyncJobMixin, DataSourceConnector):
         sql: str,
         params: dict[str, Any] | None = None,
     ) -> ExplainEstimate:
-        _ = params
         try:
-            resp = await self._post_sql(f"EXPLAIN ESTIMATE {sql}", timeout_seconds=15)
+            resp = await self._post_sql(
+                f"EXPLAIN ESTIMATE {sql}",
+                query_params=params,
+                timeout_seconds=15,
+            )
             data = resp.get("data", [])
             est_rows = (
                 sum(int(r[1]) for r in data if len(r) >= 2 and r[1] is not None) if data else None
@@ -223,7 +279,7 @@ class ClickHouseConnector(InProcessAsyncJobMixin, DataSourceConnector):
         except Exception as exc:
             return ExplainEstimate(
                 supported=False,
-                raw_plan_summary=safe_conn_error(exc),
+                raw_plan_summary=self._sanitize_error(exc),
                 recommend_async=False,
             )
 
@@ -235,12 +291,12 @@ class ClickHouseConnector(InProcessAsyncJobMixin, DataSourceConnector):
         timeout_seconds: int = 30,
         max_rows: int = 1000,
     ) -> QueryResult:
-        _ = params
         bounded_timeout = max(1, min(timeout_seconds, 120))
         bounded_rows = max(1, min(max_rows, 100_000))
         t0 = time.perf_counter()
         payload = await self._post_sql(
             sql,
+            query_params=params,
             timeout_seconds=bounded_timeout,
             max_rows=bounded_rows,
         )

@@ -230,7 +230,12 @@ class PostgresConnector(InProcessAsyncJobMixin, DataSourceConnector):
         sql: str,
         params: dict[str, Any] | None = None,
     ) -> ExplainEstimate:
-        _ = params
+        if params:
+            return ExplainEstimate(
+                supported=False,
+                raw_plan_summary="Named dict params are not supported by PostgresConnector",
+                recommend_async=False,
+            )
         conn = await self._open(timeout_seconds=15)
         try:
             raw = await conn.fetchval(f"EXPLAIN (FORMAT JSON) {sql}")
@@ -262,7 +267,10 @@ class PostgresConnector(InProcessAsyncJobMixin, DataSourceConnector):
         timeout_seconds: int = 30,
         max_rows: int = 1000,
     ) -> QueryResult:
-        _ = params
+        if params:
+            raise NotImplementedError(
+                "Named dict params are not supported by PostgresConnector; inline literals via AST"
+            )
         bounded_timeout = max(1, min(timeout_seconds, 120))
         bounded_rows = max(1, min(max_rows, 100_000))
         t0 = time.perf_counter()

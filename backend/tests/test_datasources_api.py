@@ -47,6 +47,37 @@ async def test_datasources_crud_and_aes_gcm_encryption(
         "password": "SuperSecretPgPassword!999",
     }
 
+    # SSRF: default allow_private_datasource_hosts=False blocks private/loopback/metadata IPs
+    assert (
+        await client.post("/api/v1/datasources/test", json=payload, headers=admin_headers)
+    ).status_code == 403
+    for ssrf_host in ["127.0.0.1", "localhost", "169.254.169.254", "user@evil.com"]:
+        r = await client.post(
+            "/api/v1/datasources/test",
+            json={**payload, "host": ssrf_host},
+            headers=admin_headers,
+        )
+        assert r.status_code in (400, 403)
+
+    # Enable private intranet hosts for remaining CRUD tests (metadata IP MUST still stay blocked)
+    test_settings.allow_private_datasource_hosts = True
+    assert (
+        await client.post(
+            "/api/v1/datasources/test",
+            json={**payload, "host": "169.254.169.254"},
+            headers=admin_headers,
+        )
+    ).status_code == 403
+
+    # Inline DuckDB probe / create forbidden
+    assert (
+        await client.post(
+            "/api/v1/datasources/test",
+            json={**payload, "engine": "DuckDB"},
+            headers=admin_headers,
+        )
+    ).status_code == 403
+
     # Viewer cannot create or inline-test datasources
     assert (
         await client.post("/api/v1/datasources", json=payload, headers=viewer_headers)
@@ -55,13 +86,39 @@ async def test_datasources_crud_and_aes_gcm_encryption(
         await client.post("/api/v1/datasources/test", json=payload, headers=viewer_headers)
     ).status_code == 403
 
-    # Admin creates datasource -> password encrypted at rest, never echoed in response
-    create_resp = await client.post("/api/v1/datasources", json=payload, headers=admin_headers)
+    # Admin create MUST fail when read-only verification returns False
+    unverified_result = ConnectionTestResult(
+        ok=True,
+        latency_ms=10,
+        server_version="PostgreSQL 16.3",
+        is_read_only_verified=False,
+    )
+    with patch(
+        "app.modules.datasources.connectors.postgres.PostgresConnector.test_connection",
+        new=AsyncMock(return_value=unverified_result),
+    ):
+        rej = await client.post("/api/v1/datasources", json=payload, headers=admin_headers)
+        assert rej.status_code == 403
+        assert rej.json()["code"] == "READ_ONLY_VERIFICATION_FAILED"
+
+    # Admin creates datasource with verified read-only account -> password encrypted at rest
+    fake_result = ConnectionTestResult(
+        ok=True,
+        latency_ms=14,
+        server_version="PostgreSQL 16.3",
+        is_read_only_verified=True,
+    )
+    with patch(
+        "app.modules.datasources.connectors.postgres.PostgresConnector.test_connection",
+        new=AsyncMock(return_value=fake_result),
+    ):
+        create_resp = await client.post("/api/v1/datasources", json=payload, headers=admin_headers)
     assert create_resp.status_code == 201
     created = create_resp.json()
     assert created["name"] == "核心交易分析库"
     assert created["engine"] == "PostgreSQL"
     assert created["abbr"] == "PG"
+    assert created["last_test_status"] == "ok_readonly"
     assert "SuperSecretPgPassword!999" not in create_resp.text
     assert "credentials_encrypted" not in created
 
@@ -79,12 +136,6 @@ async def test_datasources_crud_and_aes_gcm_encryption(
     assert decrypted["password"] == "SuperSecretPgPassword!999"
 
     # Inline & existing connection test return ok + is_read_only_verified
-    fake_result = ConnectionTestResult(
-        ok=True,
-        latency_ms=14,
-        server_version="PostgreSQL 16.3",
-        is_read_only_verified=True,
-    )
     with patch(
         "app.modules.datasources.connectors.postgres.PostgresConnector.test_connection",
         new=AsyncMock(return_value=fake_result),
@@ -107,12 +158,16 @@ async def test_datasources_crud_and_aes_gcm_encryption(
     assert len(lst.json()) == 1
     assert "SuperSecretPgPassword!999" not in lst.text
 
-    # Patch updates name & rotates encrypted password
-    patch_resp = await client.patch(
-        f"/api/v1/datasources/{ds_id}",
-        json={"name": "核心交易分析库 V2", "password": "RotatedPassword!888"},
-        headers=admin_headers,
-    )
+    # Patch updates name & rotates encrypted password (re-verifies read-only)
+    with patch(
+        "app.modules.datasources.connectors.postgres.PostgresConnector.test_connection",
+        new=AsyncMock(return_value=fake_result),
+    ):
+        patch_resp = await client.patch(
+            f"/api/v1/datasources/{ds_id}",
+            json={"name": "核心交易分析库 V2", "password": "RotatedPassword!888"},
+            headers=admin_headers,
+        )
     assert patch_resp.status_code == 200
     assert patch_resp.json()["name"] == "核心交易分析库 V2"
     await db_session.refresh(row)

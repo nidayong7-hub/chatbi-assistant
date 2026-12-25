@@ -81,3 +81,5 @@ class ExplorerPreviewResponse(BaseModel):
     auditWritten: bool = True  # noqa: N815
     executionTrack: str = "explorer_preview"  # noqa: N815
     guardrailStatus: str = "PASS"  # noqa: N815
+    page: int = 1
+    offset: int = 0

@@ -68,6 +68,23 @@ async def test_duckdb_connector_end_to_end_and_locked_down(tmp_path: Path) -> No
     assert res.truncated is True
     assert res.columns == ["id", "city", "amount"]
 
+    # Parameter binding works on DuckDB
+    pres = await connector.execute_sync(
+        "SELECT id, city FROM sandbox_u1.sales WHERE id = $target_id",
+        params={"target_id": 3},
+        max_rows=5,
+    )
+    assert pres.rows == [[3, "city_3"]]
+
+    # Path escaping allowed_root MUST be blocked before opening DuckDB
+    escaped = DuckDBConnector(
+        db_path=db_file,
+        allowed_root=tmp_path / "other_sandbox_root",
+        datasource_id="dk_escape",
+    )
+    with pytest.raises(PermissionError):
+        await escaped.execute_sync("SELECT 1")
+
     # External access MUST be disabled inside DuckDB sandbox
     with pytest.raises(Exception):  # noqa: B017
         await connector.execute_sync(f"SELECT * FROM read_csv_auto('{secret_csv}')")  # noqa: S608
@@ -151,20 +168,54 @@ async def test_postgres_connector_read_only_verification() -> None:
     assert res_fail.ok is False
     assert "supersecret" not in (res_fail.error_message or "")
 
+    # Dict params must be rejected explicitly rather than silently ignored
+    with pytest.raises(NotImplementedError):
+        await pg_ro.execute_sync("SELECT $1", params={"a": 1})
+
 
 def test_mysql_and_olap_grant_parsers() -> None:
     assert is_mysql_grants_read_only(
         ["GRANT USAGE ON *.* TO `ro`@`%`", "GRANT SELECT ON `dw`.* TO `ro`@`%`"]
     )
+    assert not is_mysql_grants_read_only(["GRANT USAGE ON *.* TO `ro`@`%`"])
     assert not is_mysql_grants_read_only(["GRANT ALL PRIVILEGES ON *.* TO `root`@`%`"])
     assert not is_mysql_grants_read_only(["GRANT SELECT, INSERT ON `dw`.* TO `rw`@`%`"])
     assert not is_mysql_grants_read_only(["GRANT SELECT ON `dw`.* TO `ro`@`%` WITH GRANT OPTION"])
+    assert not is_mysql_grants_read_only(["GRANT `writer_role`@`%` TO `u`@`%`"])
+    assert not is_mysql_grants_read_only(["GRANT SELECT, UNKNOWN_PRIV ON `dw`.* TO `u`@`%`"])
 
     assert is_olap_grants_read_only(["GRANT Select_priv ON default_cluster:dw.* TO 'ro'@'%'"])
+    assert is_olap_grants_read_only(
+        ["GRANT Usage_priv, Select_priv ON default_cluster:dw.* TO 'ro'@'%'"]
+    )
     assert not is_olap_grants_read_only(
         ["GRANT Select_priv, Load_priv ON default_cluster:dw.* TO 'rw'@'%'"]
     )
     assert not is_olap_grants_read_only(["GRANT Admin_priv ON *.*.* TO 'admin'@'%'"])
+    assert not is_olap_grants_read_only(["GRANT Select_priv, Custom_priv ON db.* TO 'u'@'%'"])
+
+
+def test_mysql_tls_context_and_rejections() -> None:
+    import ssl
+
+    from app.modules.datasources.connectors.mysql import build_mysql_ssl_context
+
+    assert build_mysql_ssl_context(use_ssl=False, ssl_mode=None) is None
+
+    ctx_full = build_mysql_ssl_context(use_ssl=True, ssl_mode="verify_full")
+    assert ctx_full is not None
+    assert ctx_full.minimum_version == ssl.TLSVersion.TLSv1_2
+    assert ctx_full.verify_mode == ssl.CERT_REQUIRED
+    assert ctx_full.check_hostname is True
+
+    ctx_ca = build_mysql_ssl_context(use_ssl=True, ssl_mode="verify_ca")
+    assert ctx_ca is not None
+    assert ctx_ca.check_hostname is False
+
+    with pytest.raises(BadRequestError):
+        build_mysql_ssl_context(use_ssl=True, ssl_mode="disabled")
+    with pytest.raises(BadRequestError):
+        build_mysql_ssl_context(use_ssl=True, ssl_mode="insecure_no_verify")
 
 
 class _FakeCursor:
@@ -291,6 +342,32 @@ async def test_clickhouse_connector_with_mock_transport() -> None:
     assert res.row_count == 2
     assert res.truncated is True
     assert json.loads(json.dumps(res.rows)) == [["Shanghai", 5], ["Beijing", 3]]
+
+    # ClickHouse SHOW GRANTS failure MUST fail-closed (is_read_only_verified=False)
+    def _grants_fail_handler(request: httpx.Request) -> httpx.Response:
+        sql = request.content.decode("utf-8")
+        if "SELECT version()" in sql:
+            return httpx.Response(200, json={"meta": [], "data": [["24.8.1"]]})
+        if "system.settings" in sql:
+            return httpx.Response(200, json={"meta": [], "data": [["2"]]})
+        return httpx.Response(403, text="ACCESS_DENIED secret_token_123")
+
+    ch_fail = ClickHouseConnector(
+        host="ch.internal",
+        database="dw",
+        username="bi_ro",
+        password="my_ch_password",
+        transport=httpx.MockTransport(_grants_fail_handler),
+    )
+    probe_fail = await ch_fail.test_connection()
+    assert probe_fail.ok is True
+    assert probe_fail.is_read_only_verified is False
+    assert "my_ch_password" not in (probe_fail.error_message or "")
+
+    # ClickHouse rejects invalid host URL smuggling
+    ch_bad = ClickHouseConnector(host="user:pass@evil.com/path", database="dw")
+    bad_probe = await ch_bad.test_connection()
+    assert bad_probe.ok is False
 
 
 def test_connector_factory_normalization() -> None:

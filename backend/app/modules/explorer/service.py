@@ -20,7 +20,7 @@ from app.db.models.datasources import DataSource, UploadedFile
 from app.db.models.governance import CLSPolicy, RLSPolicy
 from app.db.models.semantic import Dataset, Domain, GoldenSQL, Metric
 from app.modules.audit.repository import AuditRepository
-from app.modules.datasources.connectors.base import TableMeta
+from app.modules.datasources.connectors.base import TableMeta, mark_ambiguous_names
 from app.modules.datasources.service import DatasourceService
 from app.modules.explorer.schemas import (
     ClsStatus,
@@ -159,11 +159,20 @@ class ExplorerService:
         res = await self._session.execute(select(Role.id).where(Role.name.in_(role_names)))
         return set(res.scalars().all())
 
+    async def _datasets_by_table(
+        self, ds: DataSource, tables: list[TableMeta]
+    ) -> dict[str, list[Dataset]]:
+        mark_ambiguous_names(tables, ((t.schema_name, t.table_name) for t in tables))
+        rows = await self._session.scalars(select(Dataset).where(Dataset.datasource_id == ds.id))
+        by_name: dict[str, list[Dataset]] = {}
+        for dataset in rows:
+            by_name.setdefault(dataset.source_table.casefold(), []).append(dataset)
+        return by_name
+
     async def _find_dataset_and_policies(
         self,
-        ds: DataSource,
-        schema_name: str | None,
-        table_name: str,
+        table: TableMeta,
+        by_name: dict[str, list[Dataset]],
         user_ctx: UserSecurityContext,
     ) -> tuple[
         Dataset | None,
@@ -173,16 +182,25 @@ class ExplorerService:
         dict[str, CLSAction],
         bool,
     ]:
-        stmt = select(Dataset).where(
-            Dataset.datasource_id == ds.id,
-            Dataset.source_table == table_name,
-        )
-        datasets = list((await self._session.execute(stmt)).scalars().all())
-        matched: list[Dataset] = [
-            d
-            for d in datasets
-            if d.source_schema is None or schema_name is None or d.source_schema == schema_name
-        ]
+        if table.ambiguous_qualified_name:
+            raise ForbiddenError(
+                "Physical table identity is ambiguous", code="AMBIGUOUS_PHYSICAL_TABLE"
+            )
+        matched = []
+        for candidate in by_name.get(table.table_name.casefold(), []):
+            schema = candidate.source_schema
+            if schema and schema.strip():
+                if table.schema_name and schema.casefold() != table.schema_name.casefold():
+                    continue
+                if (schema, candidate.source_table) != (table.schema_name, table.table_name):
+                    raise ForbiddenError(
+                        "Qualified dataset identity is unconfirmed", code="AMBIGUOUS_PHYSICAL_TABLE"
+                    )
+            elif table.ambiguous_bare_name:
+                raise ForbiddenError(
+                    "Dataset requires an explicit source schema", code="AMBIGUOUS_PHYSICAL_TABLE"
+                )
+            matched.append(candidate)
         active_matches = [d for d in matched if d.is_active]
         if len(active_matches) > 1:
             raise ForbiddenError(
@@ -192,7 +210,7 @@ class ExplorerService:
         if len(active_matches) == 1:
             dataset = active_matches[0]
         elif matched:
-            return matched[0], None, [], [], {}, True
+            return None, None, [], [], {}, True
         else:
             return None, None, [], [], {}, False
 
@@ -307,13 +325,21 @@ class ExplorerService:
 
     def _match_table(self, tables: list[TableMeta], table_ref: str) -> TableMeta:
         req_schema, req_table = _split_table_ref(table_ref)
-        for t in tables:
-            if t.table_name.lower() != req_table.lower():
-                continue
-            if req_schema is None or (
-                t.schema_name and t.schema_name.lower() == req_schema.lower()
-            ):
-                return t
+        matches = [
+            t
+            for t in tables
+            if t.table_name.casefold() == req_table.casefold()
+            and (req_schema is None or (t.schema_name or "").casefold() == req_schema.casefold())
+        ]
+        if len(matches) > 1 or any(
+            t.ambiguous_qualified_name or (req_schema is None and t.ambiguous_bare_name)
+            for t in matches
+        ):
+            raise ForbiddenError(
+                "Physical table identity is ambiguous", code="AMBIGUOUS_PHYSICAL_TABLE"
+            )
+        if matches:
+            return matches[0]
         raise NotFoundError(
             f"Table '{table_ref}' not found in datasource",
             code="TABLE_NOT_FOUND",
@@ -329,6 +355,7 @@ class ExplorerService:
         await self._ensure_uploaded_file_valid(ds)
         connector = self._ds_service.build_connector_for(ds)
         tables = await connector.list_tables()
+        by_name = await self._datasets_by_table(ds, tables)
 
         result_tables: list[ExplorerTableSchema] = []
         for t in tables:
@@ -339,7 +366,7 @@ class ExplorerService:
                 _,
                 cls_map,
                 is_inactive,
-            ) = await self._find_dataset_and_policies(ds, t.schema_name, t.table_name, user_ctx)
+            ) = await self._find_dataset_and_policies(t, by_name, user_ctx)
             if not self._is_table_authorized(ds, dataset, is_inactive, user_ctx):
                 continue
             columns = [
@@ -439,10 +466,11 @@ class ExplorerService:
         await self._ensure_uploaded_file_valid(ds)
         connector = self._ds_service.build_connector_for(ds)
         tables = await connector.list_tables()
+        by_name = await self._datasets_by_table(ds, tables)
         table = self._match_table(tables, table_ref)
 
         dataset, _, rls_rules, _, cls_map, is_inactive = await self._find_dataset_and_policies(
-            ds, table.schema_name, table.table_name, user_ctx
+            table, by_name, user_ctx
         )
         self._assert_table_authorized(ds, dataset, is_inactive, user_ctx)
         columns = [
@@ -485,6 +513,7 @@ class ExplorerService:
         await self._ensure_uploaded_file_valid(ds)
         connector = self._ds_service.build_connector_for(ds)
         tables = await connector.list_tables()
+        by_name = await self._datasets_by_table(ds, tables)
         table = self._match_table(tables, table_ref)
 
         (
@@ -494,7 +523,7 @@ class ExplorerService:
             cls_rules,
             cls_map,
             is_inactive,
-        ) = await self._find_dataset_and_policies(ds, table.schema_name, table.table_name, user_ctx)
+        ) = await self._find_dataset_and_policies(table, by_name, user_ctx)
         self._assert_table_authorized(ds, dataset, is_inactive, user_ctx)
 
         effective_limit = min(req.page_size or req.limit, HARD_PREVIEW_LIMIT)
@@ -549,17 +578,28 @@ class ExplorerService:
             f"LIMIT {effective_limit + 1}{offset_clause}"
         )
 
+        physical_cls: list[CLSRule] = []
+        for rule in cls_rules:
+            columns = [c for c in table.columns if c.name.lower() == rule.column_name.lower()]
+            if columns:
+                physical_cls.extend(
+                    rule.model_copy(update={"column_name": _quote_ident(c.name, dialect)})
+                    for c in columns
+                )
+            else:
+                physical_cls.append(rule)
+
         guard_cfg = DatasetGuardConfig(
             dataset_id=dataset.id if dataset else uuid.uuid4(),
             datasource_id=ds.id,
             dialect=dialect,
-            allowed_tables=[qualified_plain],
-            allowed_columns=visible_cols,
+            allowed_tables=[quoted_table],
+            allowed_columns=[_quote_ident(c, dialect) for c in visible_cols],
             default_time_column=dataset.default_time_column if dataset else None,
             allow_track2_sql=False,
             max_rows=effective_limit + 1,
             rls_rules=rls_rules,
-            cls_rules=cls_rules,
+            cls_rules=physical_cls,
         )
 
         t_total = time.perf_counter()

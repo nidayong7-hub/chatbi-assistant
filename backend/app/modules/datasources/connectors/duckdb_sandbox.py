@@ -23,6 +23,7 @@ from app.modules.datasources.connectors.base import (
     ExplainEstimate,
     QueryResult,
     TableMeta,
+    mark_ambiguous_names,
 )
 
 
@@ -94,25 +95,14 @@ class DuckDBConnector(InProcessAsyncJobMixin, DataSourceConnector):
         conn = self._open_locked_ro()
         try:
             target_schema = schema or self.default_schema
-            if target_schema:
-                t_rows = conn.execute(
-                    """
-                    SELECT table_schema, table_name, table_type
-                    FROM information_schema.tables
-                    WHERE table_schema = ?
-                    ORDER BY table_schema, table_name
-                    """,
-                    [target_schema],
-                ).fetchall()
-            else:
-                t_rows = conn.execute(
-                    """
-                    SELECT table_schema, table_name, table_type
-                    FROM information_schema.tables
-                    WHERE table_schema NOT IN ('information_schema', 'pg_catalog')
-                    ORDER BY table_schema, table_name
-                    """
-                ).fetchall()
+            t_rows = conn.execute(
+                """
+                SELECT table_schema, table_name, table_type
+                FROM information_schema.tables
+                WHERE table_schema NOT IN ('information_schema', 'pg_catalog')
+                ORDER BY table_schema, table_name
+                """
+            ).fetchall()
 
             c_rows = conn.execute(
                 """
@@ -136,6 +126,8 @@ class DuckDBConnector(InProcessAsyncJobMixin, DataSourceConnector):
 
             tables: list[TableMeta] = []
             for r in t_rows:
+                if target_schema and r[0] != target_schema:
+                    continue
                 s_name, t_name, raw_type = str(r[0]), str(r[1]), str(r[2]).upper()
                 t_type = "view" if "VIEW" in raw_type else "table"
                 qs = s_name.replace('"', '""')
@@ -156,6 +148,7 @@ class DuckDBConnector(InProcessAsyncJobMixin, DataSourceConnector):
                         columns=cols_by_key.get((s_name, t_name), []),
                     )
                 )
+            mark_ambiguous_names(tables, ((r[0], r[1]) for r in t_rows))
             return tables
         finally:
             conn.close()

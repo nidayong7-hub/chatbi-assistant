@@ -210,7 +210,35 @@ async def test_postgres_connector_read_only_verification() -> None:
     from app.modules.datasources.connectors.postgres import _WRITE_PRIVILEGE_PROBE_SQL
 
     assert "has_database_privilege" in _WRITE_PRIVILEGE_PROBE_SQL
-    assert "column_privileges" in _WRITE_PRIVILEGE_PROBE_SQL
+    assert "pg_catalog.pg_attribute" in _WRITE_PRIVILEGE_PROBE_SQL
+    assert (
+        "pg_catalog.has_column_privilege(current_user, c.oid, a.attnum,"
+        in _WRITE_PRIVILEGE_PROBE_SQL
+    )
+    assert "'INSERT, UPDATE, REFERENCES'" in _WRITE_PRIVILEGE_PROBE_SQL
+    assert "grantee =" not in _WRITE_PRIVILEGE_PROBE_SQL
+
+
+@pytest.mark.parametrize(
+    ("mode", "rows", "expected_error"),
+    [
+        ("on", [{"reason": "column_write_priv"}], "Account holds write/DDL/admin privileges"),
+        ("off", [], "Session default_transaction_read_only is disabled"),
+    ],
+)
+async def test_postgres_account_and_session_readonly_checks(
+    mode: str, rows: list[dict[str, str]], expected_error: str
+) -> None:
+    async def connect(**kwargs: Any) -> _FakePgConn:
+        assert kwargs["server_settings"]["default_transaction_read_only"] == "on"
+        return _FakePgConn(mode, rows)
+
+    pg = PostgresConnector(
+        host="test", database="warehouse", username="reader", password="", connect_fn=connect
+    )
+    result = await pg.test_connection()
+    assert result.ok and not result.is_read_only_verified
+    assert result.error_message == expected_error
 
 
 def test_mysql_and_olap_grant_parsers() -> None:
@@ -446,3 +474,47 @@ def test_connector_factory_normalization() -> None:
         credentials={"username": "ro", "password": "pw"},
     )
     assert isinstance(conn, ClickHouseConnector)
+
+
+@pytest.mark.parametrize(
+    ("other_schema", "other_name", "qualified_collision"),
+    [("archive", "Orders", False), ("reporting", "ORDERS", True)],
+)
+async def test_postgres_default_schema_checks_wider_catalog(
+    other_schema: str, other_name: str, qualified_collision: bool
+) -> None:
+    class Catalog(_FakePgConn):
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+            if "information_schema.tables t" in sql:
+                assert args == ("reporting",)
+                return [
+                    dict(
+                        table_schema="reporting",
+                        table_name="orders",
+                        table_type="BASE TABLE",
+                        row_estimate=1,
+                        comment=None,
+                    )
+                ]
+            if "information_schema.columns c" in sql:
+                return []
+            assert "FROM pg_catalog.pg_class" in sql and not args
+            return [
+                dict(nspname="reporting", relname="orders"),
+                dict(nspname=other_schema, relname=other_name),
+            ]
+
+    async def connect(**_kw: Any) -> Catalog:
+        return Catalog("on", [])
+
+    connector = PostgresConnector(
+        host="test",
+        database="warehouse",
+        username="reader",
+        password="",
+        default_schema="reporting",
+        connect_fn=connect,
+    )
+    (table,) = await connector.list_tables()
+    assert table.ambiguous_bare_name
+    assert table.ambiguous_qualified_name == qualified_collision

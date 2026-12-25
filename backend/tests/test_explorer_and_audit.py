@@ -398,3 +398,62 @@ def test_alembic_migration_upgrade_downgrade_roundtrip(tmp_path: Path) -> None:
         assert proc.returncode == 0, (
             f"alembic {' '.join(args)} failed:\n{proc.stderr}\n{proc.stdout}"
         )
+
+
+async def test_schemaless_dataset_requires_unique_physical_object(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    test_settings: Settings,
+    tmp_path: Path,
+    seeded_users: dict[str, dict[str, object]],
+) -> None:
+    import duckdb
+    from app.db.models.datasources import DataSource
+
+    test_settings.duckdb_storage_dir = str(tmp_path)
+    token = await _login(client, "viewer", str(seeded_users["viewer"]["password"]))
+    headers = {"Authorization": f"Bearer {token}"}
+    upload = await client.post(
+        "/api/v1/files/upload",
+        files={"file": ("items.csv", b"id\n1\n", "text/csv")},
+        headers=headers,
+    )
+    assert upload.status_code == 201
+    meta = upload.json()
+    source = await db_session.get(DataSource, uuid.UUID(meta["datasource_id"]))
+    assert source is not None
+    name, schema = meta["table_name"], meta["schema_name"]
+    domain = (await db_session.scalars(select(Domain).where(Domain.code == "sales"))).one()
+    registration = Dataset(
+        domain_id=domain.id,
+        datasource_id=source.id,
+        code="items",
+        name="Items",
+        source_table=name,
+        source_schema=None,
+    )
+    db_session.add(registration)
+    await db_session.commit()
+
+    explorer = f"/api/v1/datasources/{source.id}/explorer"
+    qualified = f"{explorer}/tables/{schema}.{name}"
+    assert (await client.get(f"{qualified}/schema", headers=headers)).status_code == 200
+    # Create a second physical object outside the connector's configured default schema.
+    with duckdb.connect(source.connection_meta_json["db_path"]) as conn:
+        conn.execute("CREATE SCHEMA other")
+        conn.execute(f'CREATE TABLE other."{name.upper()}" (id INT)')
+    for response in [
+        await client.get(f"{explorer}/tree", headers=headers),
+        await client.get(f"{qualified}/schema", headers=headers),
+        await client.post(f"{qualified}/preview", json={"limit": 1}, headers=headers),
+        await client.get(f"{explorer}/tables/{name}/schema", headers=headers),
+    ]:
+        assert response.status_code == 403
+        assert response.json()["code"] == "AMBIGUOUS_PHYSICAL_TABLE"
+
+    registration.source_schema = schema
+    await db_session.commit()
+    assert (await client.get(f"{qualified}/schema", headers=headers)).status_code == 200
+    assert (
+        await client.get(f"{explorer}/tables/{name}/schema", headers=headers)
+    ).status_code == 403

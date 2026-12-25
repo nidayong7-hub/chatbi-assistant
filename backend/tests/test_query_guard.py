@@ -556,3 +556,140 @@ def test_cte_declaration_order_and_quoted_case_and_error_redaction() -> None:
             dataset_cfg=scope_cfg,
         )
     assert scope_exc.value.reason_code == "COLUMN_NOT_ALLOWED"
+
+
+@pytest.mark.parametrize(
+    ("dialect", "declaration", "reference"),
+    [
+        ("postgres", '"Report"', '"Report"'),
+        ("postgres", "REPORT", '"report"'),
+        ("duckdb", '"Report"', "REPORT"),
+        ("sqlite", '"Report"', "report"),
+        ("mysql", "`Report`", "Report"),
+        ("clickhouse", "`Report`", "Report"),
+    ],
+)
+def test_cte_identity_in_target_dialect(dialect: str, declaration: str, reference: str) -> None:
+    cfg = _make_cfg(dialect=dialect, allowed_tables=["orders"])
+    cfg.allowed_columns = ["id"]
+    cfg.rls_rules = [
+        RLSPredicateRule(policy_name="region", predicate_json={"column": "region", "value": 1})
+    ]
+    result = SqlGlotQueryGuardrail().validate_and_rewrite(
+        f"WITH {declaration} AS (SELECT id AS item FROM orders) SELECT item FROM {reference}",  # noqa: S608
+        dataset_cfg=cfg,
+        user_ctx=_make_ctx(),
+    )
+    assert result.referenced_tables == ["orders"]
+    assert result.guarded_sql.count("orders.region = 1") == 1
+
+
+def test_postgres_quoted_cte_and_physical_table_have_separate_policies() -> None:
+    cfg = _make_cfg(allowed_tables=["orders"])
+    cfg.allowed_columns = ["id"]
+    cfg.rls_rules = [
+        RLSPredicateRule(policy_name="region", predicate_json={"column": "region", "value": 1})
+    ]
+    result = SqlGlotQueryGuardrail().validate_and_rewrite(
+        'WITH "Orders" AS (SELECT 9 AS item) SELECT "P".id FROM orders AS "P" '
+        'UNION ALL SELECT item FROM "Orders"',
+        dataset_cfg=cfg,
+        user_ctx=_make_ctx(),
+    )
+    assert result.referenced_tables == ["orders"]
+    assert result.guarded_sql.count('"P".region = 1') == 1
+
+
+@pytest.mark.parametrize(("dialect", "cte"), [("postgres", '"Report"'), ("mysql", "`Report`")])
+def test_unconfirmed_case_binding_is_refused(dialect: str, cte: str) -> None:
+    with pytest.raises(QueryGuardError):
+        SqlGlotQueryGuardrail().validate_and_rewrite(
+            f"WITH {cte} AS (SELECT 1 AS id) SELECT id FROM report",  # noqa: S608
+            dataset_cfg=_make_cfg(dialect=dialect, allowed_tables=["orders"]),
+            user_ctx=_make_ctx(),
+        )
+
+
+def test_table_qualification_copies_exact_identifier_sequence() -> None:
+    cfg = _make_cfg(allowed_tables=['"My.DB"."Sales.West"."Daily.Orders"', '"Daily.Orders"'])
+    result = SqlGlotQueryGuardrail().validate_and_rewrite(
+        'SELECT id FROM "Daily.Orders"', dataset_cfg=cfg, user_ctx=_make_ctx()
+    )
+    assert 'FROM "My.DB"."Sales.West"."Daily.Orders"' in result.guarded_sql
+    assert result.referenced_tables == ['"My.DB"."Sales.West"."Daily.Orders"']
+    with pytest.raises(QueryGuardError) as denied:
+        SqlGlotQueryGuardrail().validate_and_rewrite(
+            'SELECT id FROM "My.DB.Sales"."West"."Daily.Orders"',
+            dataset_cfg=cfg,
+            user_ctx=_make_ctx(),
+        )
+    assert denied.value.reason_code == "TABLE_NOT_ALLOWED"
+
+
+def test_output_recheck_detects_a_different_allowlisted_object(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlglot import exp
+
+    original = exp.Select.sql
+
+    def emit_changed(select: exp.Select, **kwargs: object) -> str:
+        return original(select, **kwargs).replace('"Sales".orders', "sales.orders")
+
+    monkeypatch.setattr(exp.Select, "sql", emit_changed)
+    with pytest.raises(QueryGuardError) as denied:
+        SqlGlotQueryGuardrail().validate_and_rewrite(
+            'SELECT id FROM "Sales".orders',
+            dataset_cfg=_make_cfg(allowed_tables=['"Sales".orders', "sales.orders"]),
+            user_ctx=_make_ctx(),
+        )
+    assert denied.value.reason_code == "TABLE_IDENTITY_CHANGED"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT DISTINCT ON (category) id FROM orders",
+        "SELECT row_number() OVER w FROM orders WINDOW w AS (PARTITION BY category)",
+        "SELECT id AS category FROM orders GROUP BY category",
+        "SELECT id AS category FROM orders ORDER BY category + 1",
+        "SELECT id AS category FROM orders ORDER BY (SELECT category FROM orders)",
+        "SELECT id AS category, row_number() OVER (ORDER BY category) FROM orders",
+        "SELECT a.id FROM orders a JOIN orders b USING (category)",
+        "SELECT id FROM orders a CROSS JOIN orders b",
+        "SELECT other.id FROM orders o",
+        "SELECT o.id FROM orders AS o(id)",
+        "WITH c AS (SELECT id AS item FROM orders) SELECT c.id FROM c",
+        "WITH c AS (SELECT id AS item FROM orders) SELECT item FROM c CROSS JOIN orders",
+        "WITH c AS (SELECT id AS item FROM orders) SELECT (WITH c AS "
+        "(SELECT id AS local_item FROM orders) SELECT c.item FROM c) FROM c",
+    ],
+)
+def test_column_reference_requires_a_proven_local_source(sql: str) -> None:
+    cfg = _make_cfg(allowed_tables=["orders"])
+    cfg.allowed_columns = ["id"]
+    with pytest.raises(QueryGuardError) as denied:
+        SqlGlotQueryGuardrail().validate_and_rewrite(sql, dataset_cfg=cfg, user_ctx=_make_ctx())
+    assert denied.value.reason_code == "COLUMN_NOT_ALLOWED"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        'WITH "C"("Item") AS (SELECT id FROM orders) SELECT "Item" FROM "C"',
+        "SELECT q.item FROM (SELECT id + 1 AS item FROM orders) q ORDER BY q.item",
+        "WITH c AS (SELECT id AS item FROM orders) SELECT (WITH c AS "
+        "(SELECT id AS local_item FROM orders) SELECT c.local_item FROM c), c.item FROM c",
+        "SELECT DISTINCT ON (id) row_number() OVER w FROM orders WINDOW w AS (ORDER BY id)",
+        "SELECT (SELECT a.id) FROM orders a",
+        "SELECT count(*) FROM orders",
+        "SELECT id AS item FROM orders UNION ALL SELECT id FROM orders ORDER BY item",
+    ],
+)
+def test_columns_from_verified_projections_and_clauses(sql: str) -> None:
+    cfg = _make_cfg(allowed_tables=["orders"])
+    cfg.allowed_columns = ["id"]
+    result = SqlGlotQueryGuardrail().validate_and_rewrite(
+        sql, dataset_cfg=cfg, user_ctx=_make_ctx()
+    )
+    assert result.referenced_tables == ["orders"]

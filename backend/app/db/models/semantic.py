@@ -48,6 +48,7 @@ class Dataset(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     code: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # Legacy schema-less registrations bind only to a unique physical table in the datasource.
     source_schema: Mapped[str | None] = mapped_column(String(128), nullable=True)
     source_table: Mapped[str] = mapped_column(String(255), nullable=False)
     # Optional controlled SQL view/CTE expression for Track 2 / multi-table joins

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Iterable
 from datetime import datetime
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -39,6 +41,26 @@ class TableMeta(BaseModel):
     row_estimate: int | None = None
     comment: str | None = None
     columns: list[ColumnMeta] = Field(default_factory=list)
+
+    ambiguous_bare_name: bool = False
+    ambiguous_qualified_name: bool = False
+
+
+def mark_ambiguous_names(
+    tables: list[TableMeta], identities: Iterable[tuple[str | None, str]]
+) -> None:
+    """Track collisions even when a connector only returns metadata for its default schema."""
+    bare: Counter[str] = Counter()
+    qualified: Counter[tuple[str, str]] = Counter()
+    for schema, name in set(identities):
+        bare[name.casefold()] += 1
+        qualified[((schema or "").casefold(), name.casefold())] += 1
+    for table in tables:
+        name = table.table_name.casefold()
+        table.ambiguous_bare_name |= bare[name] > 1
+        table.ambiguous_qualified_name |= (
+            qualified[((table.schema_name or "").casefold(), name)] > 1
+        )
 
 
 class ExplainEstimate(BaseModel):

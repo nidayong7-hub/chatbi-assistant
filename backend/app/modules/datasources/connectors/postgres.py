@@ -24,6 +24,7 @@ from app.modules.datasources.connectors.base import (
     ExplainEstimate,
     QueryResult,
     TableMeta,
+    mark_ambiguous_names,
 )
 
 _SAFE_SCHEMA_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -97,10 +98,13 @@ WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
   )
 UNION ALL
 SELECT 'column_write_priv' AS reason
-FROM information_schema.column_privileges
-WHERE grantee = current_user
-  AND table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
-  AND privilege_type IN ('INSERT', 'UPDATE', 'REFERENCES')
+FROM pg_catalog.pg_attribute a
+JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+  AND a.attnum > 0 AND NOT a.attisdropped
+  AND pg_catalog.has_column_privilege(current_user, c.oid, a.attnum, 'INSERT, UPDATE, REFERENCES')
 LIMIT 1
 """
 
@@ -168,14 +172,18 @@ class PostgresConnector(InProcessAsyncJobMixin, DataSourceConnector):
             version_raw = await conn.fetchval("SELECT version()")
             ro_mode = await conn.fetchval("SHOW default_transaction_read_only")
             write_rows = await conn.fetch(_WRITE_PRIVILEGE_PROBE_SQL)
-            is_ro = (str(ro_mode).lower() == "on") and len(write_rows) == 0
+            error = None
+            if write_rows:
+                error = "Account holds write/DDL/admin privileges"
+            elif str(ro_mode).lower() != "on":
+                error = "Session default_transaction_read_only is disabled"
             server_version = str(version_raw).split(",")[0] if version_raw else None
             return ConnectionTestResult(
                 ok=True,
                 latency_ms=elapsed_ms(t0),
                 server_version=server_version,
-                is_read_only_verified=is_ro,
-                error_message=None if is_ro else "Account holds write/DDL/admin privileges",
+                is_read_only_verified=error is None,
+                error_message=error,
             )
         except Exception as exc:
             return ConnectionTestResult(
@@ -273,6 +281,17 @@ class PostgresConnector(InProcessAsyncJobMixin, DataSourceConnector):
                         columns=cols_by_key.get((s_name, t_name), []),
                     )
                 )
+            # Include catalog-visible objects outside the metadata/search-path filter,
+            # including materialized views omitted by information_schema.tables.
+            identities = await conn.fetch(
+                """
+                SELECT n.nspname, c.relname
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                """
+            )
+            mark_ambiguous_names(tables, ((r["nspname"], r["relname"]) for r in identities))
             return tables
         finally:
             await conn.close()

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.datasources import DataSource
+from app.db.models.semantic import Dataset
 
 
 class DatasourceRepository:
@@ -32,6 +33,25 @@ class DatasourceRepository:
     async def get_by_name(self, name: str) -> DataSource | None:
         result = await self._session.execute(select(DataSource).where(DataSource.name == name))
         return result.scalar_one_or_none()
+
+    async def list_active_schemaless_datasets(self, datasource_id: uuid.UUID) -> list[Dataset]:
+        stmt = select(Dataset).where(
+            Dataset.datasource_id == datasource_id,
+            Dataset.is_active.is_(True),
+            or_(
+                Dataset.source_schema.is_(None),
+                func.trim(Dataset.source_schema) == "",
+            ),
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def deactivate_datasets(self, datasets: list[Dataset]) -> int:
+        for ds in datasets:
+            ds.is_active = False
+        if datasets:
+            await self._session.flush()
+        return len(datasets)
 
     async def add(self, ds: DataSource) -> DataSource:
         self._session.add(ds)

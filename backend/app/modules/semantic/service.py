@@ -1,0 +1,921 @@
+"""Business service for Semantic Layer governance CRUD, lifecycle, and 4-Tab projections."""
+
+from __future__ import annotations
+
+import uuid
+from typing import Literal
+
+from sqlalchemy.exc import IntegrityError
+
+from app.core.errors import ConflictError, NotFoundError
+from app.db.models.semantic import BusinessRule, Dataset, Dimension, Domain, GoldenSQL, Metric
+from app.modules.query_guard.contracts import UserSecurityContext
+from app.modules.semantic.authz import (
+    allowed_domain_filter,
+    assert_admin,
+    assert_domain_manage,
+    assert_domain_read,
+)
+from app.modules.semantic.repository import SemanticRepository
+from app.modules.semantic.retrieval import hybrid_search
+from app.modules.semantic.schemas import (
+    BusinessRuleCreate,
+    BusinessRuleUpdate,
+    DatasetCreate,
+    DatasetUpdate,
+    DimensionCreate,
+    DimensionUiType,
+    DimensionUpdate,
+    DomainCreate,
+    DomainResponse,
+    DomainUpdate,
+    GoldenSQLCreate,
+    GoldenSQLUpdate,
+    GoldenSQLVerifyRequest,
+    MetricCreate,
+    MetricStatusLabel,
+    MetricStatusUpdate,
+    MetricUpdate,
+    SemanticSearchRequest,
+    SemanticSearchResponse,
+    SemanticWorkspaceResponse,
+    UiBusinessRule,
+    UiDimensionEnumItem,
+    UiGoldenSqlItem,
+    UiGoldenSqlRef,
+    UiMetricConfusedRef,
+    UiMetricSamplePoint,
+    UiSemanticDimension,
+    UiSemanticMetric,
+    YamlImportRequest,
+    YamlImportSummary,
+)
+from app.modules.semantic.yaml_io import export_domain_yaml, import_yaml_bundle
+
+_METRIC_STATUS_LABELS: dict[str, MetricStatusLabel] = {
+    "certified": "已认证",
+    "draft": "草稿",
+    "deprecated": "已废弃",
+}
+
+
+def _domain_key_for(code: str) -> Literal["sales", "finance", "excel"]:
+    lower = code.lower()
+    if "fin" in lower:
+        return "finance"
+    if "excel" in lower or "file" in lower:
+        return "excel"
+    return "sales"
+
+
+def _priority_label(priority: int) -> Literal["P0 强制", "P1 高", "P2 中"]:
+    if priority <= 10:
+        return "P0 强制"
+    if priority <= 50:
+        return "P1 高"
+    return "P2 中"
+
+
+class SemanticService:
+    def __init__(self, repo: SemanticRepository) -> None:
+        self._repo = repo
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+    async def _require_domain(self, domain_id: uuid.UUID) -> Domain:
+        domain = await self._repo.get_domain_by_id(domain_id)
+        if domain is None:
+            raise NotFoundError("Semantic domain not found", code="DOMAIN_NOT_FOUND")
+        return domain
+
+    async def _require_dataset(self, dataset_id: uuid.UUID) -> Dataset:
+        dataset = await self._repo.get_dataset_by_id(dataset_id)
+        if dataset is None:
+            raise NotFoundError("Dataset not found", code="DATASET_NOT_FOUND")
+        return dataset
+
+    # ------------------------------------------------------------------
+    # Domains
+    # ------------------------------------------------------------------
+    async def list_domains(
+        self, ctx: UserSecurityContext, *, active_only: bool = False
+    ) -> list[Domain]:
+        return await self._repo.list_domains(
+            allowed_domain_ids=allowed_domain_filter(ctx),
+            active_only=active_only,
+        )
+
+    async def get_domain(self, domain_id: uuid.UUID, ctx: UserSecurityContext) -> Domain:
+        domain = await self._require_domain(domain_id)
+        assert_domain_read(ctx, domain.id)
+        return domain
+
+    async def create_domain(self, payload: DomainCreate, ctx: UserSecurityContext) -> Domain:
+        assert_admin(ctx, "create semantic domains")
+        existing = await self._repo.get_domain_by_code(payload.code)
+        if existing is not None:
+            raise ConflictError(
+                f"Domain code '{payload.code}' already exists",
+                code="DOMAIN_EXISTS",
+            )
+        domain = Domain(
+            code=payload.code,
+            name=payload.name,
+            description=payload.description,
+            egress_dlp_level=payload.egress_dlp_level,
+            no_egress=payload.no_egress,
+            is_active=payload.is_active,
+            owner_id=ctx.user_id,
+        )
+        self._repo.add(domain)
+        await self._repo.commit()
+        await self._repo.refresh(domain)
+        return domain
+
+    async def update_domain(
+        self, domain_id: uuid.UUID, payload: DomainUpdate, ctx: UserSecurityContext
+    ) -> Domain:
+        domain = await self._require_domain(domain_id)
+        assert_admin(ctx, "update semantic domains")
+        for field in ("name", "description", "egress_dlp_level", "no_egress", "is_active"):
+            val = getattr(payload, field)
+            if val is not None:
+                setattr(domain, field, val)
+        await self._repo.commit()
+        await self._repo.refresh(domain)
+        return domain
+
+    async def delete_domain(self, domain_id: uuid.UUID, ctx: UserSecurityContext) -> None:
+        domain = await self._require_domain(domain_id)
+        assert_admin(ctx, "delete semantic domains")
+        await self._repo.delete(domain)
+        await self._repo.commit()
+
+    # ------------------------------------------------------------------
+    # Datasets
+    # ------------------------------------------------------------------
+    async def list_datasets(
+        self,
+        ctx: UserSecurityContext,
+        *,
+        domain_id: uuid.UUID | None = None,
+        datasource_id: uuid.UUID | None = None,
+        active_only: bool = False,
+    ) -> list[Dataset]:
+        if domain_id is not None:
+            assert_domain_read(ctx, domain_id)
+        return await self._repo.list_datasets(
+            allowed_domain_ids=allowed_domain_filter(ctx),
+            domain_id=domain_id,
+            datasource_id=datasource_id,
+            active_only=active_only,
+        )
+
+    async def get_dataset(self, dataset_id: uuid.UUID, ctx: UserSecurityContext) -> Dataset:
+        ds = await self._require_dataset(dataset_id)
+        assert_domain_read(ctx, ds.domain_id)
+        return ds
+
+    async def create_dataset(self, payload: DatasetCreate, ctx: UserSecurityContext) -> Dataset:
+        await self._require_domain(payload.domain_id)
+        await assert_domain_manage(self._repo.session, ctx, payload.domain_id)
+        if await self._repo.get_datasource_by_id(payload.datasource_id) is None:
+            raise NotFoundError("Datasource not found", code="DATASOURCE_NOT_FOUND")
+        if await self._repo.get_dataset_by_domain_code(payload.domain_id, payload.code) is not None:
+            raise ConflictError(
+                f"Dataset code '{payload.code}' already exists in this domain",
+                code="DATASET_EXISTS",
+            )
+        ds = Dataset(
+            domain_id=payload.domain_id,
+            datasource_id=payload.datasource_id,
+            code=payload.code,
+            name=payload.name,
+            description=payload.description,
+            source_schema=payload.source_schema,
+            source_table=payload.source_table,
+            base_sql=payload.base_sql,
+            default_time_column=payload.default_time_column,
+            allow_track2_sql=payload.allow_track2_sql,
+            egress_dlp_level=payload.egress_dlp_level,
+            no_egress=payload.no_egress,
+            columns_json=payload.columns_json,
+            is_active=payload.is_active,
+        )
+        self._repo.add(ds)
+        try:
+            await self._repo.commit()
+        except IntegrityError as exc:
+            raise ConflictError(
+                "Dataset conflicts with existing record", code="DATASET_CONFLICT"
+            ) from exc
+        await self._repo.refresh(ds)
+        return ds
+
+    async def update_dataset(
+        self, dataset_id: uuid.UUID, payload: DatasetUpdate, ctx: UserSecurityContext
+    ) -> Dataset:
+        ds = await self._require_dataset(dataset_id)
+        await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
+        if payload.no_egress is False and ds.no_egress is True:
+            assert_admin(ctx, "disable no_egress protection on a dataset")
+        if payload.datasource_id is not None:
+            if await self._repo.get_datasource_by_id(payload.datasource_id) is None:
+                raise NotFoundError("Datasource not found", code="DATASOURCE_NOT_FOUND")
+            ds.datasource_id = payload.datasource_id
+        for field in (
+            "name",
+            "description",
+            "source_schema",
+            "source_table",
+            "base_sql",
+            "default_time_column",
+            "allow_track2_sql",
+            "egress_dlp_level",
+            "no_egress",
+            "columns_json",
+            "is_active",
+        ):
+            val = getattr(payload, field)
+            if val is not None:
+                setattr(ds, field, val)
+        await self._repo.commit()
+        await self._repo.refresh(ds)
+        return ds
+
+    async def delete_dataset(self, dataset_id: uuid.UUID, ctx: UserSecurityContext) -> None:
+        ds = await self._require_dataset(dataset_id)
+        await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
+        await self._repo.delete(ds)
+        await self._repo.commit()
+
+    # ------------------------------------------------------------------
+    # Metrics
+    # ------------------------------------------------------------------
+    async def list_metrics(
+        self,
+        ctx: UserSecurityContext,
+        *,
+        domain_id: uuid.UUID | None = None,
+        dataset_id: uuid.UUID | None = None,
+        status: str | None = None,
+    ) -> list[Metric]:
+        if domain_id is not None:
+            assert_domain_read(ctx, domain_id)
+        if dataset_id is not None:
+            ds = await self._require_dataset(dataset_id)
+            assert_domain_read(ctx, ds.domain_id)
+        return await self._repo.list_metrics(
+            allowed_domain_ids=allowed_domain_filter(ctx),
+            domain_id=domain_id,
+            dataset_id=dataset_id,
+            status=status,
+        )
+
+    async def get_metric(self, metric_id: uuid.UUID, ctx: UserSecurityContext) -> Metric:
+        m = await self._repo.get_metric_by_id(metric_id)
+        if m is None:
+            raise NotFoundError("Metric not found", code="METRIC_NOT_FOUND")
+        ds = await self._require_dataset(m.dataset_id)
+        assert_domain_read(ctx, ds.domain_id)
+        return m
+
+    async def create_metric(self, payload: MetricCreate, ctx: UserSecurityContext) -> Metric:
+        ds = await self._require_dataset(payload.dataset_id)
+        await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
+        if payload.status == "certified":
+            assert_admin(ctx, "publish certified metrics")
+        if await self._repo.get_metric_by_dataset_code(ds.id, payload.code) is not None:
+            raise ConflictError(
+                f"Metric code '{payload.code}' already exists in this dataset",
+                code="METRIC_EXISTS",
+            )
+        m = Metric(
+            dataset_id=ds.id,
+            code=payload.code,
+            name=payload.name,
+            description=payload.description,
+            expression_sql=payload.expression_sql,
+            agg_type=payload.agg_type,
+            unit=payload.unit,
+            status=payload.status,
+            version=payload.version,
+            no_egress=payload.no_egress,
+            synonyms_json=payload.synonyms_json,
+            metadata_json=payload.metadata_json,
+            is_active=payload.is_active,
+        )
+        self._repo.add(m)
+        await self._repo.commit()
+        await self._repo.refresh(m)
+        return m
+
+    async def update_metric(
+        self, metric_id: uuid.UUID, payload: MetricUpdate, ctx: UserSecurityContext
+    ) -> Metric:
+        m = await self._repo.get_metric_by_id(metric_id)
+        if m is None:
+            raise NotFoundError("Metric not found", code="METRIC_NOT_FOUND")
+        ds = await self._require_dataset(m.dataset_id)
+        await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
+        if payload.no_egress is False and m.no_egress is True:
+            assert_admin(ctx, "disable no_egress protection on a metric")
+        for field in (
+            "name",
+            "description",
+            "expression_sql",
+            "agg_type",
+            "unit",
+            "version",
+            "no_egress",
+            "synonyms_json",
+            "metadata_json",
+            "is_active",
+        ):
+            val = getattr(payload, field)
+            if val is not None:
+                setattr(m, field, val)
+        await self._repo.commit()
+        await self._repo.refresh(m)
+        return m
+
+    async def update_metric_status(
+        self, metric_id: uuid.UUID, payload: MetricStatusUpdate, ctx: UserSecurityContext
+    ) -> Metric:
+        assert_admin(ctx, "change metric certification status")
+        m = await self._repo.get_metric_by_id(metric_id)
+        if m is None:
+            raise NotFoundError("Metric not found", code="METRIC_NOT_FOUND")
+        m.status = payload.status
+        if payload.version is not None:
+            m.version = payload.version
+        meta = dict(m.metadata_json or {})
+        if payload.change_note is not None:
+            meta["change_note"] = payload.change_note
+        if payload.replaced_by is not None:
+            meta["replaced_by"] = payload.replaced_by
+        m.metadata_json = meta
+        await self._repo.commit()
+        await self._repo.refresh(m)
+        return m
+
+    async def delete_metric(self, metric_id: uuid.UUID, ctx: UserSecurityContext) -> None:
+        m = await self._repo.get_metric_by_id(metric_id)
+        if m is None:
+            raise NotFoundError("Metric not found", code="METRIC_NOT_FOUND")
+        ds = await self._require_dataset(m.dataset_id)
+        await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
+        await self._repo.delete(m)
+        await self._repo.commit()
+
+    # ------------------------------------------------------------------
+    # Dimensions
+    # ------------------------------------------------------------------
+    async def list_dimensions(
+        self,
+        ctx: UserSecurityContext,
+        *,
+        domain_id: uuid.UUID | None = None,
+        dataset_id: uuid.UUID | None = None,
+    ) -> list[Dimension]:
+        if domain_id is not None:
+            assert_domain_read(ctx, domain_id)
+        if dataset_id is not None:
+            ds = await self._require_dataset(dataset_id)
+            assert_domain_read(ctx, ds.domain_id)
+        return await self._repo.list_dimensions(
+            allowed_domain_ids=allowed_domain_filter(ctx),
+            domain_id=domain_id,
+            dataset_id=dataset_id,
+        )
+
+    async def get_dimension(self, dimension_id: uuid.UUID, ctx: UserSecurityContext) -> Dimension:
+        dim = await self._repo.get_dimension_by_id(dimension_id)
+        if dim is None:
+            raise NotFoundError("Dimension not found", code="DIMENSION_NOT_FOUND")
+        ds = await self._require_dataset(dim.dataset_id)
+        assert_domain_read(ctx, ds.domain_id)
+        return dim
+
+    async def create_dimension(
+        self, payload: DimensionCreate, ctx: UserSecurityContext
+    ) -> Dimension:
+        ds = await self._require_dataset(payload.dataset_id)
+        await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
+        if await self._repo.get_dimension_by_dataset_code(ds.id, payload.code) is not None:
+            raise ConflictError(
+                f"Dimension code '{payload.code}' already exists in this dataset",
+                code="DIMENSION_EXISTS",
+            )
+        dim = Dimension(
+            dataset_id=ds.id,
+            code=payload.code,
+            name=payload.name,
+            description=payload.description,
+            column_expr=payload.column_expr,
+            data_type=payload.data_type,
+            is_time_dimension=payload.is_time_dimension,
+            is_sensitive=payload.is_sensitive,
+            no_egress=payload.no_egress,
+            enum_values_json=payload.enum_values_json,
+            synonyms_json=payload.synonyms_json,
+            metadata_json=payload.metadata_json,
+            is_active=payload.is_active,
+        )
+        self._repo.add(dim)
+        await self._repo.commit()
+        await self._repo.refresh(dim)
+        return dim
+
+    async def update_dimension(
+        self, dimension_id: uuid.UUID, payload: DimensionUpdate, ctx: UserSecurityContext
+    ) -> Dimension:
+        dim = await self._repo.get_dimension_by_id(dimension_id)
+        if dim is None:
+            raise NotFoundError("Dimension not found", code="DIMENSION_NOT_FOUND")
+        ds = await self._require_dataset(dim.dataset_id)
+        await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
+        if payload.no_egress is False and dim.no_egress is True:
+            assert_admin(ctx, "disable no_egress protection on a dimension")
+        for field in (
+            "name",
+            "description",
+            "column_expr",
+            "data_type",
+            "is_time_dimension",
+            "is_sensitive",
+            "no_egress",
+            "enum_values_json",
+            "synonyms_json",
+            "metadata_json",
+            "is_active",
+        ):
+            val = getattr(payload, field)
+            if val is not None:
+                setattr(dim, field, val)
+        await self._repo.commit()
+        await self._repo.refresh(dim)
+        return dim
+
+    async def delete_dimension(self, dimension_id: uuid.UUID, ctx: UserSecurityContext) -> None:
+        dim = await self._repo.get_dimension_by_id(dimension_id)
+        if dim is None:
+            raise NotFoundError("Dimension not found", code="DIMENSION_NOT_FOUND")
+        ds = await self._require_dataset(dim.dataset_id)
+        await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
+        await self._repo.delete(dim)
+        await self._repo.commit()
+
+    # ------------------------------------------------------------------
+    # BusinessRules
+    # ------------------------------------------------------------------
+    async def list_rules(
+        self,
+        ctx: UserSecurityContext,
+        *,
+        domain_id: uuid.UUID | None = None,
+        dataset_id: uuid.UUID | None = None,
+        rule_type: str | None = None,
+        is_active: bool | None = None,
+    ) -> list[BusinessRule]:
+        if domain_id is not None:
+            assert_domain_read(ctx, domain_id)
+        if dataset_id is not None:
+            ds = await self._require_dataset(dataset_id)
+            assert_domain_read(ctx, ds.domain_id)
+        return await self._repo.list_rules(
+            allowed_domain_ids=allowed_domain_filter(ctx),
+            domain_id=domain_id,
+            dataset_id=dataset_id,
+            rule_type=rule_type,
+            is_active=is_active,
+        )
+
+    async def get_rule(self, rule_id: uuid.UUID, ctx: UserSecurityContext) -> BusinessRule:
+        rule = await self._repo.get_rule_by_id(rule_id)
+        if rule is None:
+            raise NotFoundError("Business rule not found", code="RULE_NOT_FOUND")
+        assert_domain_read(ctx, rule.domain_id)
+        return rule
+
+    async def create_rule(
+        self, payload: BusinessRuleCreate, ctx: UserSecurityContext
+    ) -> BusinessRule:
+        await self._require_domain(payload.domain_id)
+        await assert_domain_manage(self._repo.session, ctx, payload.domain_id)
+        if payload.dataset_id is not None:
+            ds = await self._require_dataset(payload.dataset_id)
+            if ds.domain_id != payload.domain_id:
+                raise ConflictError(
+                    "Dataset does not belong to the specified domain",
+                    code="DATASET_DOMAIN_MISMATCH",
+                )
+        if payload.code:
+            dup = await self._repo.get_rule_by_domain_code(payload.domain_id, payload.code)
+            if dup is not None:
+                raise ConflictError(
+                    f"Business rule code '{payload.code}' already exists in this domain",
+                    code="RULE_EXISTS",
+                )
+        rule = BusinessRule(
+            domain_id=payload.domain_id,
+            dataset_id=payload.dataset_id,
+            code=payload.code,
+            title=payload.title,
+            rule_text=payload.rule_text,
+            rule_type=payload.rule_type,
+            sql_expr=payload.sql_expr,
+            triggers_json=payload.triggers_json,
+            metadata_json=payload.metadata_json,
+            priority=payload.priority,
+            is_active=payload.is_active,
+        )
+        self._repo.add(rule)
+        await self._repo.commit()
+        await self._repo.refresh(rule)
+        return rule
+
+    async def update_rule(
+        self, rule_id: uuid.UUID, payload: BusinessRuleUpdate, ctx: UserSecurityContext
+    ) -> BusinessRule:
+        rule = await self._repo.get_rule_by_id(rule_id)
+        if rule is None:
+            raise NotFoundError("Business rule not found", code="RULE_NOT_FOUND")
+        await assert_domain_manage(self._repo.session, ctx, rule.domain_id)
+        if payload.dataset_id is not None:
+            ds = await self._require_dataset(payload.dataset_id)
+            if ds.domain_id != rule.domain_id:
+                raise ConflictError(
+                    "Dataset does not belong to the rule's domain",
+                    code="DATASET_DOMAIN_MISMATCH",
+                )
+            rule.dataset_id = payload.dataset_id
+        for field in (
+            "code",
+            "title",
+            "rule_text",
+            "rule_type",
+            "sql_expr",
+            "triggers_json",
+            "metadata_json",
+            "priority",
+            "is_active",
+        ):
+            val = getattr(payload, field)
+            if val is not None:
+                setattr(rule, field, val)
+        await self._repo.commit()
+        await self._repo.refresh(rule)
+        return rule
+
+    async def delete_rule(self, rule_id: uuid.UUID, ctx: UserSecurityContext) -> None:
+        rule = await self._repo.get_rule_by_id(rule_id)
+        if rule is None:
+            raise NotFoundError("Business rule not found", code="RULE_NOT_FOUND")
+        await assert_domain_manage(self._repo.session, ctx, rule.domain_id)
+        await self._repo.delete(rule)
+        await self._repo.commit()
+
+    # ------------------------------------------------------------------
+    # GoldenSQLs
+    # ------------------------------------------------------------------
+    async def list_golden_sqls(
+        self,
+        ctx: UserSecurityContext,
+        *,
+        domain_id: uuid.UUID | None = None,
+        dataset_id: uuid.UUID | None = None,
+        status: str | None = None,
+        is_verified: bool | None = None,
+    ) -> list[GoldenSQL]:
+        if domain_id is not None:
+            assert_domain_read(ctx, domain_id)
+        if dataset_id is not None:
+            ds = await self._require_dataset(dataset_id)
+            assert_domain_read(ctx, ds.domain_id)
+        return await self._repo.list_golden_sqls(
+            allowed_domain_ids=allowed_domain_filter(ctx),
+            domain_id=domain_id,
+            dataset_id=dataset_id,
+            status=status,
+            is_verified=is_verified,
+        )
+
+    async def get_golden_sql(self, golden_sql_id: uuid.UUID, ctx: UserSecurityContext) -> GoldenSQL:
+        gs = await self._repo.get_golden_sql_by_id(golden_sql_id)
+        if gs is None:
+            raise NotFoundError("Golden SQL not found", code="GOLDEN_SQL_NOT_FOUND")
+        ds = await self._require_dataset(gs.dataset_id)
+        assert_domain_read(ctx, ds.domain_id)
+        return gs
+
+    async def create_golden_sql(
+        self, payload: GoldenSQLCreate, ctx: UserSecurityContext
+    ) -> GoldenSQL:
+        ds = await self._require_dataset(payload.dataset_id)
+        await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
+        if payload.is_verified or payload.status == "verified":
+            assert_admin(ctx, "create pre-verified Golden SQL entries")
+        if payload.code:
+            dup = await self._repo.get_golden_sql_by_dataset_code(ds.id, payload.code)
+            if dup is not None:
+                raise ConflictError(
+                    f"Golden SQL code '{payload.code}' already exists in this dataset",
+                    code="GOLDEN_SQL_EXISTS",
+                )
+        gs = GoldenSQL(
+            dataset_id=ds.id,
+            code=payload.code,
+            question=payload.question,
+            dialect=payload.dialect,
+            sql_text=payload.sql_text,
+            spec_json=payload.spec_json,
+            tags_json=payload.tags_json,
+            variants_json=payload.variants_json,
+            metric_codes_json=payload.metric_codes_json,
+            source=payload.source,
+            status=payload.status,
+            is_verified=payload.is_verified,
+            created_by=ctx.user_id,
+        )
+        self._repo.add(gs)
+        await self._repo.commit()
+        await self._repo.refresh(gs)
+        return gs
+
+    async def update_golden_sql(
+        self, golden_sql_id: uuid.UUID, payload: GoldenSQLUpdate, ctx: UserSecurityContext
+    ) -> GoldenSQL:
+        gs = await self._repo.get_golden_sql_by_id(golden_sql_id)
+        if gs is None:
+            raise NotFoundError("Golden SQL not found", code="GOLDEN_SQL_NOT_FOUND")
+        ds = await self._require_dataset(gs.dataset_id)
+        await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
+        for field in (
+            "code",
+            "question",
+            "dialect",
+            "sql_text",
+            "spec_json",
+            "tags_json",
+            "variants_json",
+            "metric_codes_json",
+            "source",
+        ):
+            val = getattr(payload, field)
+            if val is not None:
+                setattr(gs, field, val)
+        await self._repo.commit()
+        await self._repo.refresh(gs)
+        return gs
+
+    async def verify_golden_sql(
+        self,
+        golden_sql_id: uuid.UUID,
+        payload: GoldenSQLVerifyRequest,
+        ctx: UserSecurityContext,
+    ) -> GoldenSQL:
+        assert_admin(ctx, "verify or revoke Golden SQL entries")
+        gs = await self._repo.get_golden_sql_by_id(golden_sql_id)
+        if gs is None:
+            raise NotFoundError("Golden SQL not found", code="GOLDEN_SQL_NOT_FOUND")
+        gs.is_verified = payload.is_verified
+        gs.status = payload.status or ("verified" if payload.is_verified else "pending_review")
+        await self._repo.commit()
+        await self._repo.refresh(gs)
+        return gs
+
+    async def delete_golden_sql(self, golden_sql_id: uuid.UUID, ctx: UserSecurityContext) -> None:
+        gs = await self._repo.get_golden_sql_by_id(golden_sql_id)
+        if gs is None:
+            raise NotFoundError("Golden SQL not found", code="GOLDEN_SQL_NOT_FOUND")
+        ds = await self._require_dataset(gs.dataset_id)
+        await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
+        await self._repo.delete(gs)
+        await self._repo.commit()
+
+    # ------------------------------------------------------------------
+    # YAML Import / Export & Hybrid Search
+    # ------------------------------------------------------------------
+    async def import_yaml(
+        self, payload: YamlImportRequest, ctx: UserSecurityContext
+    ) -> YamlImportSummary:
+        assert_admin(ctx, "import semantic YAML bundles")
+        return await import_yaml_bundle(
+            self._repo,
+            payload.yaml_content,
+            owner_id=ctx.user_id,
+            default_datasource_id=payload.default_datasource_id,
+            dry_run=payload.dry_run,
+        )
+
+    async def export_yaml(
+        self, domain_code: str, ctx: UserSecurityContext
+    ) -> tuple[str, dict[str, int]]:
+        domain = await self._repo.get_domain_by_code(domain_code)
+        if domain is None:
+            raise NotFoundError(
+                f"Semantic domain '{domain_code}' not found", code="DOMAIN_NOT_FOUND"
+            )
+        assert_domain_read(ctx, domain.id)
+        return await export_domain_yaml(self._repo, domain)
+
+    async def search(
+        self, payload: SemanticSearchRequest, ctx: UserSecurityContext
+    ) -> SemanticSearchResponse:
+        if payload.domain_id is not None:
+            assert_domain_read(ctx, payload.domain_id)
+        if payload.dataset_id is not None:
+            ds = await self._require_dataset(payload.dataset_id)
+            assert_domain_read(ctx, ds.domain_id)
+        return await hybrid_search(
+            self._repo.session,
+            payload,
+            allowed_domain_ids=allowed_domain_filter(ctx),
+        )
+
+    # ------------------------------------------------------------------
+    # 4-Tab Frontend Workspace Projection (aligned with contracts.ts)
+    # ------------------------------------------------------------------
+    async def get_workspace(
+        self, domain_code: str, ctx: UserSecurityContext
+    ) -> SemanticWorkspaceResponse:
+        domain = await self._repo.get_domain_by_code(domain_code)
+        if domain is None:
+            raise NotFoundError(
+                f"Semantic domain '{domain_code}' not found", code="DOMAIN_NOT_FOUND"
+            )
+        assert_domain_read(ctx, domain.id)
+        domain_key = _domain_key_for(domain.code)
+        datasets = await self._repo.list_datasets(domain_id=domain.id)
+        ds_by_id = {d.id: d for d in datasets}
+        metrics = await self._repo.list_metrics(domain_id=domain.id)
+        dims = await self._repo.list_dimensions(domain_id=domain.id)
+        rules = await self._repo.list_rules(domain_id=domain.id)
+        goldens = await self._repo.list_golden_sqls(domain_id=domain.id)
+
+        goldens_by_metric: dict[str, list[UiGoldenSqlRef]] = {}
+        for g in goldens:
+            for mc in g.metric_codes_json or []:
+                goldens_by_metric.setdefault(mc, []).append(
+                    UiGoldenSqlRef(q=g.question, sql=g.sql_text)
+                )
+
+        ui_metrics: list[UiSemanticMetric] = []
+        for m in metrics:
+            ds = ds_by_id.get(m.dataset_id)
+            meta = m.metadata_json or {}
+            table_name = (
+                f"{ds.source_schema}.{ds.source_table}"
+                if ds and ds.source_schema
+                else (ds.source_table if ds else "")
+            )
+            confused = [
+                UiMetricConfusedRef(
+                    targetCode=str(c.get("targetCode", "")),
+                    targetName=str(c.get("targetName", "")),
+                    diff=str(c.get("diff", "")),
+                )
+                for c in (meta.get("confused_with") or [])
+                if isinstance(c, dict)
+            ]
+            samples = [
+                UiMetricSamplePoint(
+                    name=str(p.get("name", "")),
+                    val=float(p.get("val", 0)),
+                    target=float(p.get("target", 0)),
+                )
+                for p in (meta.get("sample_series") or [])
+                if isinstance(p, dict)
+            ]
+            ui_metrics.append(
+                UiSemanticMetric(
+                    code=m.code,
+                    aliases=list(meta.get("aliases") or []),
+                    name=m.name,
+                    domain=domain.name,
+                    domainKey=domain_key,
+                    status=_METRIC_STATUS_LABELS.get(m.status, "草稿"),
+                    version=m.version,
+                    noEgress=bool(
+                        m.no_egress or (ds.no_egress if ds else False) or domain.no_egress
+                    ),
+                    unit=m.unit or "",
+                    table=table_name,
+                    timeField=str(
+                        meta.get("time_field") or (ds.default_time_column if ds else "") or ""
+                    ),
+                    timeDesc=str(meta.get("time_desc") or ""),
+                    synonyms=list(m.synonyms_json or []),
+                    bizDef=str(meta.get("biz_def") or m.description),
+                    formula=str(meta.get("formula") or m.expression_sql),
+                    expr=m.expression_sql,
+                    defaultFilter=str(meta.get("default_filter") or ""),
+                    dims=list(meta.get("dims") or []),
+                    owner=str(meta.get("owner") or ""),
+                    team=str(meta.get("team") or ""),
+                    updatedAt=m.updated_at.strftime("%Y-%m-%d") if m.updated_at else "",
+                    changeNote=str(meta.get("change_note") or ""),
+                    replacedBy=str(meta["replaced_by"]) if meta.get("replaced_by") else None,
+                    confusedWith=confused,
+                    goldenSqls=goldens_by_metric.get(m.code, []),
+                    sampleSeries=samples,
+                )
+            )
+
+        ui_dims: list[UiSemanticDimension] = []
+        for dim in dims:
+            ds = ds_by_id.get(dim.dataset_id)
+            meta = dim.metadata_json or {}
+            table_name = (
+                f"{ds.source_schema}.{ds.source_table}"
+                if ds and ds.source_schema
+                else (ds.source_table if ds else "")
+            )
+            raw_type = str(meta.get("dim_type") or ("time" if dim.is_time_dimension else "enum"))
+            dim_type: DimensionUiType = (
+                raw_type if raw_type in ("time", "hierarchy", "enum") else "enum"  # type: ignore[assignment]
+            )
+            enum_items = [
+                UiDimensionEnumItem(
+                    code=str(e.get("code", e)) if isinstance(e, dict) else str(e),
+                    label=str(e.get("label", e)) if isinstance(e, dict) else str(e),
+                    alias=str(e.get("alias", "")) if isinstance(e, dict) else "",
+                    note=str(e.get("note", "")) if isinstance(e, dict) else "",
+                )
+                for e in (meta.get("enum_items") or dim.enum_values_json or [])
+            ]
+            ui_dims.append(
+                UiSemanticDimension(
+                    code=dim.code,
+                    name=dim.name,
+                    domain=domain.name,
+                    type=dim_type,
+                    table=table_name,
+                    column=dim.column_expr,
+                    synonyms=list(dim.synonyms_json or []),
+                    hierarchy=list(meta.get("hierarchy") or []),
+                    allowGroup=bool(meta.get("allow_group", True)),
+                    allowFilter=bool(meta.get("allow_filter", True)),
+                    pgTrgmLocal=bool(meta.get("pg_trgm_local", True)),
+                    trgmThreshold=float(meta.get("trgm_threshold", 0.35)),
+                    noEgressEntity=bool(
+                        dim.no_egress
+                        or dim.is_sensitive
+                        or (ds.no_egress if ds else False)
+                        or domain.no_egress
+                    ),
+                    desc=dim.description,
+                    enumValues=enum_items,
+                    linkedMetrics=list(meta.get("linked_metrics") or []),
+                    owner=str(meta.get("owner") or ""),
+                    updatedAt=dim.updated_at.strftime("%Y-%m-%d") if dim.updated_at else "",
+                )
+            )
+
+        ui_rules: list[UiBusinessRule] = []
+        for r in rules:
+            meta = r.metadata_json or {}
+            ui_rules.append(
+                UiBusinessRule(
+                    id=r.code or str(r.id),
+                    name=r.title,
+                    type=r.rule_type,
+                    domain=domain.name,
+                    priority=_priority_label(r.priority),
+                    enabled=r.is_active,
+                    triggers=list(r.triggers_json or []),
+                    desc=r.rule_text,
+                    sqlExpr=r.sql_expr or "",
+                    owner=str(meta.get("owner") or ""),
+                    updatedAt=r.updated_at.strftime("%Y-%m-%d") if r.updated_at else "",
+                )
+            )
+
+        ui_goldens: list[UiGoldenSqlItem] = []
+        for g in goldens:
+            ui_goldens.append(
+                UiGoldenSqlItem(
+                    id=g.code or str(g.id),
+                    question=g.question,
+                    variants=list(g.variants_json or []),
+                    domain=domain.name,
+                    domainKey=domain_key,
+                    metricCodes=list(g.metric_codes_json or []),
+                    source="反馈池晋升" if g.source == "feedback_promoted" else "人工录入",
+                    status="已验证" if g.is_verified else "待复核",
+                    hits=g.hit_count,
+                    verifiedAt=g.updated_at.strftime("%Y-%m-%d") if g.updated_at else "",
+                    author=str(g.created_by) if g.created_by else "系统种子",
+                    sql=g.sql_text,
+                )
+            )
+
+        return SemanticWorkspaceResponse(
+            domain=DomainResponse.model_validate(domain),
+            metrics=ui_metrics,
+            dimensions=ui_dims,
+            rules=ui_rules,
+            goldenSqls=ui_goldens,
+        )

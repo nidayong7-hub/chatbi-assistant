@@ -693,3 +693,65 @@ def test_columns_from_verified_projections_and_clauses(sql: str) -> None:
         sql, dataset_cfg=cfg, user_ctx=_make_ctx()
     )
     assert result.referenced_tables == ["orders"]
+
+
+def test_rls_preserves_quoted_identifier_identity_for_dual_case_pg_columns() -> None:
+    guard = SqlGlotQueryGuardrail()
+    ctx = _make_ctx(region_lower="east", region_quoted="west")
+    cfg = _make_cfg(
+        dialect="postgres",
+        allowed_tables=["orders"],
+        rls_rules=[
+            RLSPredicateRule(
+                policy_name="lower_region",
+                predicate_json={"column": "region", "op": "eq", "attr_key": "region_lower"},
+            ),
+            RLSPredicateRule(
+                policy_name="quoted_region",
+                predicate_json={"column": '"Region"', "op": "eq", "attr_key": "region_quoted"},
+            ),
+        ],
+    )
+    res = guard.validate_and_rewrite(
+        'SELECT o.region, o."Region" FROM orders o',
+        user_ctx=ctx,
+        dataset_cfg=cfg,
+    )
+    assert "o.region = 'east'" in res.guarded_sql
+    assert "o.\"Region\" = 'west'" in res.guarded_sql
+
+    # column_quoted flag also preserves quoted identity
+    cfg_flag = _make_cfg(
+        dialect="postgres",
+        allowed_tables=["orders"],
+        rls_rules=[
+            RLSPredicateRule(
+                policy_name="flag_quoted",
+                predicate_json={
+                    "column": "Region",
+                    "column_quoted": True,
+                    "op": "eq",
+                    "value": "north",
+                },
+            )
+        ],
+    )
+    res_flag = guard.validate_and_rewrite(
+        "SELECT id FROM orders o", user_ctx=ctx, dataset_cfg=cfg_flag
+    )
+    assert "o.\"Region\" = 'north'" in res_flag.guarded_sql
+
+    # Injection / malformed column name rejected
+    bad_cfg = _make_cfg(
+        dialect="postgres",
+        allowed_tables=["orders"],
+        rls_rules=[
+            RLSPredicateRule(
+                policy_name="bad",
+                predicate_json={"column": '"Region"; DROP TABLE orders', "op": "eq", "value": 1},
+            )
+        ],
+    )
+    with pytest.raises(QueryGuardError) as exc:
+        guard.validate_and_rewrite("SELECT id FROM orders", user_ctx=ctx, dataset_cfg=bad_cfg)
+    assert exc.value.reason_code == "RLS_INVALID_CONFIG"

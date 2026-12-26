@@ -49,6 +49,7 @@ class UpdateDatasourceRequest(BaseModel):
     is_active: bool | None = None
     default_timeout_seconds: int | None = Field(default=None, ge=1, le=300)
     max_rows: int | None = Field(default=None, ge=1, le=100000)
+    confirm_database_change: bool = False
 
 
 class DatasourceItemResponse(BaseModel):

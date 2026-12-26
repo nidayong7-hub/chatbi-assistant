@@ -1,0 +1,395 @@
+"""Single audited egress gateway coordinating DLP, provider routing, and audit logging."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import time
+import uuid
+from typing import Any, TypeVar
+
+from pydantic import BaseModel, ValidationError
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import EgressMode, Settings
+from app.core.logging import get_request_id
+from app.db.models.audit import LLMEgressAudit, QueryTrace, QueryTraceStep
+from app.modules.llm_gateway.contracts import (
+    DlpLevel,
+    EgressBlockedError,
+    SanitizedEgressPayload,
+)
+from app.modules.llm_gateway.dlp import EnterpriseEgressDLP
+from app.modules.llm_gateway.providers import (
+    LLMProvider,
+    LLMProviderError,
+    LLMRequest,
+    LLMResponse,
+    build_provider,
+)
+
+logger = logging.getLogger("app.llm_gateway")
+
+TModel = TypeVar("TModel", bound=BaseModel)
+
+_MODE_TO_MAX_LEVEL: dict[EgressMode, DlpLevel] = {
+    "strict": "L1",
+    "summary": "L2",
+    "approved": "L3",
+}
+_LEVEL_ORDER: dict[DlpLevel, int] = {"L1": 1, "L2": 2, "L3": 3}
+
+
+def resolve_effective_dlp_level(
+    requested: DlpLevel,
+    settings_mode: EgressMode,
+    *,
+    domain_level: DlpLevel | None = None,
+    dataset_level: DlpLevel | None = None,
+) -> DlpLevel:
+    """Choose the strictest DLP level across runtime config, domain, dataset, and request."""
+    candidates: list[DlpLevel] = [requested, _MODE_TO_MAX_LEVEL[settings_mode]]
+    if domain_level is not None:
+        candidates.append(domain_level)
+    if dataset_level is not None:
+        candidates.append(dataset_level)
+    return min(candidates, key=lambda lv: _LEVEL_ORDER[lv])
+
+
+class GatewayResult(BaseModel):
+    response: LLMResponse
+    egress: SanitizedEgressPayload
+    audit_id: uuid.UUID | None = None
+    trace_step_id: uuid.UUID | None = None
+
+
+class LLMGateway:
+    """Mandatory egress boundary for every outbound LLM call (ADR-002)."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        session: AsyncSession | None = None,
+        provider: LLMProvider | None = None,
+        dlp: EnterpriseEgressDLP | None = None,
+        auto_commit: bool = True,
+    ) -> None:
+        self._settings = settings
+        self._session = session
+        self._provider = provider or build_provider(
+            settings.llm_provider,
+            api_base_url=settings.llm_api_base_url,
+            api_key=settings.llm_api_key,
+        )
+        self._dlp = dlp or EnterpriseEgressDLP()
+        self._auto_commit = auto_commit
+
+    async def _next_step_order(self, query_trace_id: uuid.UUID) -> int:
+        if self._session is None:
+            return 1
+        current = (
+            await self._session.execute(
+                select(func.max(QueryTraceStep.step_order)).where(
+                    QueryTraceStep.query_trace_id == query_trace_id
+                )
+            )
+        ).scalar()
+        return int(current or 0) + 1
+
+    async def _persist_audit(
+        self,
+        *,
+        request_id: str,
+        user_id: uuid.UUID | None,
+        query_trace_id: uuid.UUID | None,
+        provider_name: str,
+        model_name: str,
+        dlp_level: DlpLevel,
+        allowed: bool,
+        payload_sha256: str,
+        matched_rules: list[str],
+        redaction_count: int,
+        prompt_tokens: int | None,
+        completion_tokens: int | None,
+        latency_ms: int | None,
+        block_reason: str | None,
+        step_status: str,
+        step_name: str,
+        stage: str,
+        summary: str,
+        temperature: float,
+        max_tokens: int,
+        sanitized_messages: list[dict[str, Any]] | None,
+        output_payload: Any,
+        output_format: str | None,
+        error_code: str | None,
+        error_message: str | None,
+        attributes: dict[str, Any],
+        increment_trace_llm_count: bool,
+    ) -> tuple[uuid.UUID | None, uuid.UUID | None]:
+        if self._session is None:
+            return None, None
+
+        audit = LLMEgressAudit(
+            request_id=request_id,
+            user_id=user_id,
+            query_trace_id=query_trace_id,
+            provider=provider_name,
+            model_name=model_name,
+            dlp_level=dlp_level,
+            allowed=allowed,
+            payload_sha256=payload_sha256,
+            matched_rules_json=matched_rules,
+            redaction_count=redaction_count,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            latency_ms=latency_ms,
+            block_reason=block_reason,
+        )
+        self._session.add(audit)
+        await self._session.flush()
+
+        step_id: uuid.UUID | None = None
+        if query_trace_id is not None:
+            step_order = await self._next_step_order(query_trace_id)
+            step = QueryTraceStep(
+                query_trace_id=query_trace_id,
+                span_kind="LLM",
+                step_order=step_order,
+                name=step_name,
+                stage=stage,
+                status=step_status,
+                start_offset_ms=0,
+                duration_ms=latency_ms or 0,
+                model_name=model_name,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                dlp_masks_json=matched_rules,
+                redaction_count=redaction_count,
+                summary=summary,
+                messages_json=sanitized_messages,
+                output_payload_json=output_payload,
+                output_format=output_format,
+                error_code=error_code,
+                error_message=error_message,
+                attributes_json=attributes,
+            )
+            self._session.add(step)
+            if increment_trace_llm_count:
+                trace = await self._session.get(QueryTrace, query_trace_id)
+                if trace is not None:
+                    trace.llm_call_count = int(trace.llm_call_count or 0) + 1
+            await self._session.flush()
+            step_id = step.id
+
+        if self._auto_commit:
+            await self._session.commit()
+        return audit.id, step_id
+
+    async def chat_completion(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        model: str | None = None,
+        dlp_level: DlpLevel = "L1",
+        domain_dlp_level: DlpLevel | None = None,
+        dataset_dlp_level: DlpLevel | None = None,
+        metadata: dict[str, Any] | None = None,
+        temperature: float = 0.0,
+        max_tokens: int = 1024,
+        json_mode: bool = False,
+        timeout_seconds: float | None = None,
+        max_retries: int = 2,
+        user_id: uuid.UUID | None = None,
+        query_trace_id: uuid.UUID | None = None,
+        stage: str = "llm_completion",
+        step_name: str = "LLM 推理调用（已过 DLP 网关）",
+        request_id: str | None = None,
+    ) -> GatewayResult:
+        """Sanitize via Egress DLP, route to provider, and persist audit + trace step."""
+        req_id = request_id or get_request_id()
+        model_name = model or self._settings.llm_model_sql or "default-model"
+        effective_level = resolve_effective_dlp_level(
+            dlp_level,
+            self._settings.llm_egress_mode,
+            domain_level=domain_dlp_level,
+            dataset_level=dataset_dlp_level,
+        )
+        t0 = time.perf_counter()
+
+        try:
+            redaction = self._dlp.sanitize_with_map(
+                provider=self._provider.name,
+                model_name=model_name,
+                messages=messages,
+                dlp_level=effective_level,
+                metadata=metadata,
+            )
+        except EgressBlockedError as exc:
+            blocked_ms = max(0, int((time.perf_counter() - t0) * 1000))
+            # Hash metadata marker + rule names only; never persist raw sensitive content!
+            blocked_hash = hashlib.sha256(
+                json.dumps(
+                    {
+                        "blocked": True,
+                        "request_id": req_id,
+                        "rules": sorted(exc.matched_rules),
+                        "dlp_level": exc.dlp_level,
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+            ).hexdigest()
+            await self._persist_audit(
+                request_id=req_id,
+                user_id=user_id,
+                query_trace_id=query_trace_id,
+                provider_name=self._provider.name,
+                model_name=model_name,
+                dlp_level=effective_level,
+                allowed=False,
+                payload_sha256=blocked_hash,
+                matched_rules=exc.matched_rules,
+                redaction_count=0,
+                prompt_tokens=None,
+                completion_tokens=None,
+                latency_ms=blocked_ms,
+                block_reason=exc.detail,
+                step_status="blocked",
+                step_name=step_name,
+                stage=stage,
+                summary=f"DLP 阻断: {', '.join(exc.matched_rules)}",
+                temperature=temperature,
+                max_tokens=max_tokens,
+                sanitized_messages=None,
+                output_payload=None,
+                output_format="json" if json_mode else "text",
+                error_code=exc.code,
+                error_message=exc.detail,
+                attributes={"blocked": True, "matched_rules": exc.matched_rules},
+                increment_trace_llm_count=False,
+            )
+            raise
+
+        egress = redaction.payload
+        llm_req = LLMRequest(
+            model=model_name,
+            messages=egress.sanitized_messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout_seconds=timeout_seconds or float(self._settings.llm_request_timeout_seconds),
+            max_retries=max_retries,
+            json_mode=json_mode,
+        )
+
+        try:
+            response = await self._provider.complete(llm_req)
+        except LLMProviderError as exc:
+            err_ms = max(0, int((time.perf_counter() - t0) * 1000))
+            await self._persist_audit(
+                request_id=req_id,
+                user_id=user_id,
+                query_trace_id=query_trace_id,
+                provider_name=self._provider.name,
+                model_name=model_name,
+                dlp_level=effective_level,
+                allowed=True,
+                payload_sha256=egress.payload_sha256,
+                matched_rules=egress.matched_rules,
+                redaction_count=egress.redaction_count,
+                prompt_tokens=None,
+                completion_tokens=None,
+                latency_ms=err_ms,
+                block_reason=None,
+                step_status="error",
+                step_name=step_name,
+                stage=stage,
+                summary=f"DLP {egress.redaction_summary} · Provider 错误: {exc.code}",
+                temperature=temperature,
+                max_tokens=max_tokens,
+                sanitized_messages=egress.sanitized_messages,
+                output_payload=None,
+                output_format="json" if json_mode else "text",
+                error_code=exc.code,
+                error_message=exc.detail,
+                attributes={
+                    "placeholder_counts": egress.placeholder_counts,
+                    "redaction_summary": egress.redaction_summary,
+                },
+                increment_trace_llm_count=True,
+            )
+            raise
+
+        audit_id, step_id = await self._persist_audit(
+            request_id=req_id,
+            user_id=user_id,
+            query_trace_id=query_trace_id,
+            provider_name=response.provider,
+            model_name=response.model,
+            dlp_level=effective_level,
+            allowed=True,
+            payload_sha256=egress.payload_sha256,
+            matched_rules=egress.matched_rules,
+            redaction_count=egress.redaction_count,
+            prompt_tokens=response.prompt_tokens,
+            completion_tokens=response.completion_tokens,
+            latency_ms=response.latency_ms,
+            block_reason=None,
+            step_status="ok",
+            step_name=step_name,
+            stage=stage,
+            summary=(
+                f"DLP {egress.redaction_summary} · 脱敏 {egress.redaction_count} 处 · "
+                f"耗时 {response.latency_ms}ms"
+            ),
+            temperature=temperature,
+            max_tokens=max_tokens,
+            sanitized_messages=egress.sanitized_messages,
+            output_payload=response.parsed_json
+            if response.parsed_json is not None
+            else {"text": response.content},
+            output_format="json" if json_mode else "text",
+            error_code=None,
+            error_message=None,
+            attributes={
+                "placeholder_counts": egress.placeholder_counts,
+                "redaction_summary": egress.redaction_summary,
+                "payload_sha256": egress.payload_sha256,
+            },
+            increment_trace_llm_count=True,
+        )
+        return GatewayResult(
+            response=response,
+            egress=egress,
+            audit_id=audit_id,
+            trace_step_id=step_id,
+        )
+
+    async def structured_json(
+        self,
+        *,
+        response_model: type[TModel],
+        messages: list[dict[str, Any]],
+        **kwargs: Any,
+    ) -> tuple[TModel, GatewayResult]:
+        """Call gateway with json_mode=True and validate output into a Pydantic model."""
+        kwargs["json_mode"] = True
+        result = await self.chat_completion(messages=messages, **kwargs)
+        parsed = result.response.parsed_json
+        if parsed is None:
+            raise LLMProviderError(
+                "Structured JSON output missing from LLM response",
+                code="LLM_INVALID_JSON",
+            )
+        try:
+            model_obj = response_model.model_validate(parsed)
+        except ValidationError as exc:
+            raise LLMProviderError(
+                "LLM JSON output failed target schema validation",
+                code="LLM_SCHEMA_VALIDATION_FAILED",
+            ) from exc
+        return model_obj, result

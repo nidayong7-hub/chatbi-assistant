@@ -473,8 +473,23 @@ class DatasourceService:
         if payload.port is not None:
             meta["port"] = payload.port
             conn_changed = True
+        schemaless_to_invalidate = []
         if payload.database is not None:
-            meta["database"] = payload.database.strip()
+            old_db = str(meta.get("database") or "").strip()
+            new_db = payload.database.strip()
+            if new_db != old_db:
+                schemaless = await self._repo.list_active_schemaless_datasets(ds.id)
+                if schemaless and not payload.confirm_database_change:
+                    codes = ", ".join(sorted(d.code for d in schemaless)[:5])
+                    raise ConflictError(
+                        f"Changing database from '{old_db}' to '{new_db}' affects "
+                        f"{len(schemaless)} active dataset(s) without an explicit source_schema "
+                        f"({codes}). Re-submit with confirm_database_change=true to invalidate "
+                        "those bindings.",
+                        code="DATABASE_CHANGE_REQUIRES_CONFIRMATION",
+                    )
+                schemaless_to_invalidate = schemaless
+            meta["database"] = new_db
             conn_changed = True
         if payload.schema_name is not None:
             meta["schema"] = payload.schema_name
@@ -545,6 +560,9 @@ class DatasourceService:
             encrypted, key_version = encrypt_credentials(self._settings, ds.id, current_creds)
             ds.credentials_encrypted = encrypted
             ds.encryption_key_version = key_version
+
+        if schemaless_to_invalidate:
+            await self._repo.deactivate_datasets(schemaless_to_invalidate)
 
         ds.connection_meta_json = meta
         await self._repo.commit()

@@ -1,7 +1,7 @@
 """Aggregate ORM model exports so Alembic metadata discovers every table."""
 
 from app.db.base import Base
-from app.db.models.audit import LLMEgressAudit, QueryTrace
+from app.db.models.audit import LLMEgressAudit, QueryTrace, QueryTraceStep
 from app.db.models.auth import RefreshToken, Role, User, UserRole
 from app.db.models.chat import ChatMessage, ChatSession
 from app.db.models.datasources import DataSource, UploadedFile
@@ -28,6 +28,7 @@ __all__ = [
     "LLMEgressAudit",
     "Metric",
     "QueryTrace",
+    "QueryTraceStep",
     "RLSPolicy",
     "RefreshToken",
     "Role",

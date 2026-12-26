@@ -74,6 +74,9 @@ class Settings(BaseSettings):
     duckdb_storage_dir: str = "./data/duckdb"
     max_upload_file_mb: int = Field(default=50, ge=1, le=500)
 
+    # Datasource outbound network safety (SSRF protection; keep False unless intranet deployment)
+    allow_private_datasource_hosts: bool = False
+
     # External LLM Egress Gateway
     llm_egress_mode: EgressMode = "strict"
     llm_provider: str = "openai_compatible"

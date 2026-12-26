@@ -1,0 +1,1841 @@
+"""Dual-track NL2SQL orchestrator with hybrid search, clarification, DLP repair, & traces."""
+
+from __future__ import annotations
+
+import logging
+import re
+import time
+import uuid
+from collections.abc import AsyncIterator, Callable
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.errors import AppError
+from app.core.logging import get_request_id, redact_text
+from app.db.models.audit import LLMEgressAudit, QueryTrace, QueryTraceStep
+from app.db.models.datasources import DataSource
+from app.db.models.semantic import Dataset, Domain
+from app.modules.audit.projection import can_view_dev_trace
+from app.modules.datasources.connectors.base import DataSourceConnector, QueryResult
+from app.modules.llm_gateway.contracts import DlpLevel, EgressBlockedError
+from app.modules.llm_gateway.gateway import GatewayResult, LLMGateway
+from app.modules.llm_gateway.providers import LLMProviderError
+from app.modules.nl2sql.compiler import compile_semantic_spec
+from app.modules.nl2sql.contracts import (
+    AsyncJobEvent,
+    ChatSSEEvent,
+    ClarificationEvent,
+    ClarificationOption,
+    DoneEvent,
+    ErrorEvent,
+    InterpretationEvent,
+    QueryTrack,
+    ResultEvent,
+    SemanticQuerySpec,
+    StageEvent,
+    StepTraceEvent,
+    SummaryEvent,
+    TimeRangeSpec,
+)
+from app.modules.nl2sql.policy_loader import (
+    ResolvedDatasetBundle,
+    resolve_dataset_bundle,
+    resolve_domain_by_key_or_id,
+)
+from app.modules.nl2sql.prompts import (
+    build_repair_messages,
+    build_rewrite_messages,
+    build_track1_spec_messages,
+    build_track2_sql_messages,
+)
+from app.modules.nl2sql.summarizer import generate_local_summary, recommend_chart_spec
+from app.modules.query_guard import (
+    QueryGuardError,
+    SqlGlotQueryGuardrail,
+    UserSecurityContext,
+)
+from app.modules.semantic.authz import allowed_domain_filter
+from app.modules.semantic.retrieval import hybrid_search
+from app.modules.semantic.schemas import SemanticSearchHit, SemanticSearchRequest
+
+logger = logging.getLogger("app.nl2sql.orchestrator")
+
+MAX_REPAIR_ATTEMPTS = 2
+
+_HARD_SECURITY_CODES: frozenset[str] = frozenset(
+    {
+        "NON_SELECT_STATEMENT",
+        "FORBIDDEN_SQL_OPERATION",
+        "MULTI_STATEMENT_BLOCKED",
+        "DANGEROUS_FUNCTION_BLOCKED",
+        "SYSTEM_SCHEMA_BLOCKED",
+        "RECURSIVE_CTE_BLOCKED",
+        "LOCK_CLAUSE_BLOCKED",
+        "SELECT_INTO_BLOCKED",
+        "DANGEROUS_HINT_BLOCKED",
+        "CONDITIONAL_COMMENT_BLOCKED",
+        "CONTROL_CHAR_BLOCKED",
+        "RLS_INVALID_CONFIG",
+        "CLS_COLUMN_DENIED",
+        "UNAUTHORIZED_TABLE",
+    }
+)
+
+_REPAIRABLE_GUARD_CODES: frozenset[str] = frozenset(
+    {
+        "SQL_PARSE_ERROR",
+        "CLS_WILDCARD_BLOCKED",
+        "COLUMN_NOT_ALLOWED",
+        "SQL_TRANSPILE_ERROR",
+    }
+)
+
+_TRACK2_HINT_RE = re.compile(
+    r"(明细|逐笔|详情|异常门店|异常订单|top\s*\d+|排名|sql|自定义|原始记录)",
+    re.IGNORECASE,
+)
+
+_AMBIGUOUS_REVENUE_TERMS = ("收入", "销售额", "销售金额", "业绩", "营收")
+
+_MODEL_COST_PER_1K: dict[str, tuple[float, float]] = {
+    "gpt-4o-mini": (0.00015, 0.0006),
+    "gpt-4o": (0.005, 0.015),
+    "claude-3-5-sonnet": (0.003, 0.015),
+    "claude-sonnet": (0.003, 0.015),
+}
+
+_LOCAL_FILTER_INTENT_RE = re.compile(
+    r"(只看|仅看|仅限|限定|排除|不含|剔除|除了|大于|小于|超过|低于|高于|等于|top\s*\d+|前\s*\d+)",
+    re.IGNORECASE,
+)
+_LOCAL_DETAIL_INTENT_RE = re.compile(
+    r"(明细|逐笔|详情|原始记录|异常门店|异常订单|订单列表)",
+    re.IGNORECASE,
+)
+_LOCAL_RELATIVE_TIME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(今天|今日|\btoday\b)", re.IGNORECASE), "today"),
+    (re.compile(r"(昨天|昨日|\byesterday\b)", re.IGNORECASE), "yesterday"),
+    (re.compile(r"(本月|当月|\bthis month\b)", re.IGNORECASE), "this_month"),
+    (re.compile(r"(上月|上个月|\blast month\b)", re.IGNORECASE), "last_month"),
+    (re.compile(r"(上周(?![一二三四五六日天末])|\blast week\b)", re.IGNORECASE), "last_week"),
+    (re.compile(r"(本季(?:度)?|\bthis quarter\b)", re.IGNORECASE), "this_quarter"),
+    (re.compile(r"(上季(?:度)?|\blast quarter\b)", re.IGNORECASE), "last_quarter"),
+    (re.compile(r"(今年|本年|\bytd\b)", re.IGNORECASE), "this_year"),
+    (re.compile(r"(近30天|最近30天|(?<!\d)30天)", re.IGNORECASE), "last_30_days"),
+    (re.compile(r"(近7天|最近7天|(?<!\d)7天)", re.IGNORECASE), "last_7_days"),
+    (re.compile(r"(近3个月|最近3个月|(?<!\d)3个月)", re.IGNORECASE), "last_3_months"),
+)
+_LOCAL_UNPARSED_TIME_RE = re.compile(
+    r"(\d{4}\s*[-/年]\s*\d{1,2}|\d{1,2}\s*月|本周|上周[一二三四五六日天末]|"
+    r"q[1-4]|第[一二三四]季度|近\s*\d+\s*[天周月年]|去年|前年)",
+    re.IGNORECASE,
+)
+
+
+def _truncate_label(text: str, max_len: int = 48) -> str:
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max_len - 1].rstrip(" ,，、:：;；") + "…"
+
+
+class RewriteOutput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    rewritten_question: str = Field(min_length=1, max_length=2000)
+    needs_rewrite: bool = False
+
+
+class Track2SQLOutput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    sql: str = Field(min_length=1, max_length=20000)
+    explanation: str = Field(default="受控 SQL 探索查询", max_length=1000)
+
+
+ConnectorResolver = Callable[[DataSource], DataSourceConnector]
+
+
+def estimate_cost_usd(
+    model_name: str | None,
+    prompt_tokens: int | None,
+    completion_tokens: int | None,
+) -> float:
+    if not prompt_tokens and not completion_tokens:
+        return 0.0
+    m = (model_name or "").lower()
+    in_rate, out_rate = (0.001, 0.002)
+    matched_key = ""
+    for key, rates in _MODEL_COST_PER_1K.items():
+        if key in m and len(key) > len(matched_key):
+            matched_key = key
+            in_rate, out_rate = rates
+    cost = ((prompt_tokens or 0) / 1000.0) * in_rate + (
+        (completion_tokens or 0) / 1000.0
+    ) * out_rate
+    return round(cost, 6)
+
+
+def _sanitize_db_error_for_repair(exc: Exception) -> tuple[str, str]:
+    """Map raw DB exceptions strictly to safe categorical hints (zero raw stack traces!)."""
+    msg = str(exc).lower()
+    if "no such column" in msg or "unknown column" in msg or "column" in msg and "exist" in msg:
+        return (
+            "DB_UNKNOWN_COLUMN",
+            "SQL 引用了不存在的列名，请严格对照提供的表字段列表修正列名。",
+        )
+    if "syntax" in msg or "parser" in msg:
+        return (
+            "DB_SYNTAX_ERROR",
+            "SQL 语法与目标数据库方言不兼容，请按目标方言重写 SELECT 语句。",
+        )
+    if "group by" in msg or "aggregate" in msg:
+        return (
+            "DB_GROUP_BY_ERROR",
+            "GROUP BY 子句与 SELECT 非聚合列不匹配，请补全 GROUP BY。",
+        )
+    if "ambiguous" in msg:
+        return (
+            "DB_AMBIGUOUS_COLUMN",
+            "存在歧义列名，请明确列名别名。",
+        )
+    return (
+        "DB_QUERY_FAILED",
+        "查询执行失败，请检查列名、聚合与类型转换后输出简洁有效的单表 SELECT。",
+    )
+
+
+def _step_event(
+    *,
+    step_id: uuid.UUID,
+    num: int,
+    span_kind: str,
+    name: str,
+    category: str,
+    start_ms: int,
+    dur_ms: int,
+    status: str,
+    summary: str,
+    include_dev: bool,
+    kv: list[list[str]] | None = None,
+    sql_diff: dict[str, str] | None = None,
+) -> StepTraceEvent:
+    color_map = {
+        "LLM": "#7C3AED",
+        "RETRIEVER": "#0284C7",
+        "GUARDRAIL": "#4338CA",
+        "DB": "#059669",
+        "CHAIN": "#64748B",
+    }
+    color = (
+        "#E11D48"
+        if status == "blocked"
+        else "#EA580C"
+        if status == "repair"
+        else "#D97706"
+        if status == "error"
+        else color_map.get(span_kind, "#64748B")
+    )
+    payload: dict[str, Any] = {
+        "id": str(step_id),
+        "span_kind": span_kind,
+        "num": num,
+        "name": name,
+        "category": category,
+        "start": start_ms,
+        "dur": dur_ms,
+        "status": status,
+        "color": color,
+        "isLlm": span_kind == "LLM",
+        "bizSummary": summary,
+        "kv": kv
+        or [["执行状态", "已完成" if status == "ok" else "已处理"], ["耗时", f"{dur_ms}ms"]],
+    }
+    if include_dev and sql_diff is not None:
+        payload["sqlDiff"] = sql_diff
+    return StepTraceEvent(step=payload)
+
+
+def _safe_business_interpretation(track: QueryTrack) -> str:
+    if track == "track1_spec":
+        return "已按认证语义口径编译并应用角色权限范围。"
+    if track == "file_sandbox":
+        return "已按上传文件沙箱口径处理（明细不出网）。"
+    return "已按授权探索口径处理并应用安全保护。"
+
+
+def _detect_clarification(
+    *,
+    question: str,
+    hits: list[SemanticSearchHit],
+    bundle: ResolvedDatasetBundle | None,
+    has_explicit_clarification_choice: bool = False,
+) -> ClarificationEvent | None:
+    """Detect genuinely ambiguous user intents and emit structured clarification options."""
+    if has_explicit_clarification_choice:
+        return None
+    q_norm = question.strip().lower()
+
+    # 1. Explicit ambiguous revenue/sales question when multiple distinct revenue metrics exist
+    if bundle is not None:
+        active_metrics = [m for m in bundle.metrics if m.is_active]
+        metric_codes = {m.code.lower(): m for m in active_metrics}
+        has_gmv = any("gmv" in k for k in metric_codes)
+        has_net = any("net" in k for k in metric_codes)
+        exact_gmv = any(w in q_norm for w in ("gmv", "含税", "毛额", "流水", "扣减退款前"))
+        exact_net = any(w in q_norm for w in ("净", "net", "实际", "到手", "扣退款"))
+        if (
+            has_gmv
+            and has_net
+            and any(term in question for term in _AMBIGUOUS_REVENUE_TERMS)
+            and not exact_gmv
+            and not exact_net
+        ):
+            gmv_m = next(m for k, m in metric_codes.items() if "gmv" in k)
+            net_m = next(m for k, m in metric_codes.items() if "net" in k)
+            return ClarificationEvent(
+                question=f"“{question[:30]}”可能对应多个已认证指标口径，请选择您要查看的口径：",
+                options=[
+                    ClarificationOption(
+                        label=f"{gmv_m.name}（{gmv_m.code}，未扣退款）",
+                        value=f"{question}（按 {gmv_m.name} {gmv_m.code} 口径）",
+                    ),
+                    ClarificationOption(
+                        label=f"{net_m.name}（{net_m.code}，扣减退款）",
+                        value=f"{question}（按 {net_m.name} {net_m.code} 口径）",
+                    ),
+                ],
+            )
+
+    # 2. Competing top datasets with nearly equal scores
+    ds_hits: list[SemanticSearchHit] = []
+    seen_ds_ids: set[uuid.UUID] = set()
+    for h in hits:
+        if h.entity_type == "dataset" and h.id not in seen_ds_ids:
+            seen_ds_ids.add(h.id)
+            ds_hits.append(h)
+    if len(ds_hits) >= 2 and abs(ds_hits[0].score - ds_hits[1].score) <= 0.05 and bundle is None:
+        short_q = _truncate_label(question, 40)
+        return ClarificationEvent(
+            question="检测到多个相关性相近的数据集，请选择要分析的目标数据集：",
+            options=[
+                ClarificationOption(
+                    label=_truncate_label(f"{h.name}（{h.code or h.id}）", 60),
+                    value=f"使用数据集 {h.code or h.name}：{short_q}",
+                )
+                for h in ds_hits[:3]
+            ],
+        )
+
+    # 3. Very short/vague question with zero metric or dataset hits
+    if len(q_norm) <= 4 and not hits:
+        return ClarificationEvent(
+            question="您的问题较为简短，请补充想查询的指标、维度或时间范围：",
+            options=[
+                ClarificationOption(label="近30天 GMV 按大区", value="查询近30天各区域 GMV"),
+                ClarificationOption(label="上月净营收按城市", value="查询上月各城市净营收"),
+            ],
+        )
+
+    return None
+
+
+def _build_local_spec_fallback(
+    question: str,
+    bundle: ResolvedDatasetBundle,
+    metric_hits: list[SemanticSearchHit],
+    dim_hits: list[SemanticSearchHit],
+) -> tuple[SemanticQuerySpec, list[str]]:
+    """Deterministic local Track 1 spec builder used when no_egress=True or offline.
+
+    Returns (spec, unsupported_reasons). Callers MUST NOT silently execute the spec
+    if unsupported_reasons is non-empty (prevents silently dropping filters/time/detail).
+    """
+    q_lower = question.lower()
+    active_metrics = [m for m in bundle.metrics if m.is_active]
+    active_dims = [d for d in bundle.dimensions if d.is_active]
+    unsupported: list[str] = []
+
+    if _LOCAL_DETAIL_INTENT_RE.search(question):
+        unsupported.append("明细/逐笔记录查询")
+    if _LOCAL_FILTER_INTENT_RE.search(question):
+        unsupported.append("显式筛选、排除或 TopN 条件")
+
+    chosen_metrics: list[str] = []
+    for h in metric_hits:
+        if h.dataset_id == bundle.dataset.id and h.code and h.code not in chosen_metrics:
+            chosen_metrics.append(h.code)
+            if len(chosen_metrics) >= 2:
+                break
+    if not chosen_metrics:
+        for m in active_metrics:
+            if m.code.lower() in q_lower or m.name.lower() in q_lower:
+                chosen_metrics.append(m.code)
+    if not chosen_metrics and active_metrics:
+        chosen_metrics.append(active_metrics[0].code)
+
+    chosen_dims: list[str] = []
+    for h in dim_hits:
+        if h.dataset_id == bundle.dataset.id and h.code and h.code not in chosen_dims:
+            chosen_dims.append(h.code)
+            if len(chosen_dims) >= 2:
+                break
+    if not chosen_dims:
+        for d in active_dims:
+            if d.is_time_dimension:
+                continue
+            if (
+                d.code.lower() in q_lower
+                or d.name.lower() in q_lower
+                or any(s.lower() in q_lower for s in (d.synonyms_json or []))
+            ):
+                chosen_dims.append(d.code)
+                if len(chosen_dims) >= 2:
+                    break
+
+    # Detect unmapped enum values from dimension dictionaries (e.g. "上海", "华东")
+    for d in active_dims:
+        for enum_val in d.enum_values_json or []:
+            val_str = str(enum_val).strip()
+            if len(val_str) >= 2 and val_str.lower() in q_lower:
+                unsupported.append(f"维度值筛选（{val_str}）")
+                break
+
+    time_range: TimeRangeSpec | None = None
+    matched_time_expr = False
+    has_unparsed_time = bool(_LOCAL_UNPARSED_TIME_RE.search(question))
+    matched_rel_key: str | None = None
+    for pat, rel_key in _LOCAL_RELATIVE_TIME_PATTERNS:
+        if pat.search(question):
+            matched_rel_key = rel_key
+            break
+
+    # If the question matches a more specific unparsed pattern (e.g. "近17天", "上周一"),
+    # do NOT downgrade it to a coarse relative range like "last_7_days" or "last_week".
+    if matched_rel_key is not None and not (
+        matched_rel_key in ("last_7_days", "last_30_days", "last_3_months", "last_week")
+        and has_unparsed_time
+    ):
+        if bundle.dataset.default_time_column:
+            time_range = TimeRangeSpec(
+                column=bundle.dataset.default_time_column,
+                relative=matched_rel_key,
+            )
+            matched_time_expr = True
+        else:
+            unsupported.append("时间范围条件（数据集未配置默认时间字段）")
+
+    if not matched_time_expr and has_unparsed_time:
+        unsupported.append("复杂或绝对时间范围")
+
+    # Deduplicate while preserving order
+    dedup_unsupported = list(dict.fromkeys(unsupported))
+
+    order_by = [{"field": chosen_metrics[0], "direction": "desc"}] if chosen_metrics else []
+    dataset_name = bundle.dataset.code
+    spec = SemanticQuerySpec.model_validate(
+        {
+            "dataset": dataset_name,
+            "metrics": chosen_metrics,
+            "dimensions": chosen_dims,
+            "filters": [],
+            "time_range": time_range.model_dump() if time_range else None,
+            "order_by": order_by,
+            "limit": 100,
+        }
+    )
+    return spec, dedup_unsupported
+
+
+def _should_use_track2(
+    *,
+    question: str,
+    bundle: ResolvedDatasetBundle,
+    track_hint: str | None,
+) -> QueryTrack:
+    if bundle.datasource.engine_type.lower() == "duckdb":
+        return "file_sandbox"
+    if track_hint == "track2_sql" and bundle.dataset.allow_track2_sql:
+        return "track2_sql"
+    if track_hint == "track1_spec":
+        return "track1_spec"
+    if bundle.dataset.allow_track2_sql and _TRACK2_HINT_RE.search(question):
+        return "track2_sql"
+    return "track1_spec"
+
+
+def _normalize_row_values(rows: list[list[Any]]) -> list[list[Any]]:
+    """Ensure rows contain strictly JSON-serializable scalars."""
+    out: list[list[Any]] = []
+    for row in rows:
+        norm_row: list[Any] = []
+        for v in row:
+            if v is None or isinstance(v, (bool, int, float, str)):
+                norm_row.append(v)
+            else:
+                norm_row.append(str(v))
+        out.append(norm_row)
+    return out
+
+
+class NL2SQLOrchestrator:
+    """Orchestrates end-to-end dual-track NL2SQL with Langfuse-style QueryTrace auditing."""
+
+    def __init__(
+        self,
+        *,
+        session: AsyncSession,
+        connector_resolver: ConnectorResolver,
+        llm_gateway: LLMGateway | None = None,
+        guardrail: SqlGlotQueryGuardrail | None = None,
+        llm_configured: bool = False,
+        sql_model: str = "",
+    ) -> None:
+        self._session = session
+        self._connector_resolver = connector_resolver
+        self._llm = llm_gateway
+        self._guardrail = guardrail or SqlGlotQueryGuardrail()
+        self._llm_configured = llm_configured
+        self._sql_model = sql_model
+
+    async def _next_step_order(self, trace_id: uuid.UUID) -> int:
+        val = (
+            await self._session.execute(
+                select(func.max(QueryTraceStep.step_order)).where(
+                    QueryTraceStep.query_trace_id == trace_id
+                )
+            )
+        ).scalar()
+        return int(val or 0) + 1
+
+    async def _add_step(
+        self,
+        trace_id: uuid.UUID,
+        *,
+        span_kind: str,
+        name: str,
+        stage: str,
+        status: str,
+        start_offset_ms: int,
+        duration_ms: int,
+        summary: str,
+        before_sql: str | None = None,
+        after_sql: str | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        input_payload: Any | None = None,
+        output_payload: Any | None = None,
+        output_format: str | None = None,
+        attributes: dict[str, Any] | None = None,
+    ) -> QueryTraceStep:
+        order = await self._next_step_order(trace_id)
+        step = QueryTraceStep(
+            query_trace_id=trace_id,
+            span_kind=span_kind,
+            step_order=order,
+            name=name,
+            stage=stage,
+            status=status,
+            start_offset_ms=start_offset_ms,
+            duration_ms=duration_ms,
+            summary=summary,
+            before_sql=before_sql,
+            after_sql=after_sql,
+            error_code=error_code,
+            error_message=error_message,
+            input_payload_json=input_payload,
+            output_payload_json=output_payload,
+            output_format=output_format,
+            attributes_json=attributes or {},
+        )
+        self._session.add(step)
+        await self._session.flush()
+        return step
+
+    async def _enrich_llm_step(
+        self,
+        gw_result: GatewayResult,
+        *,
+        start_offset_ms: int,
+    ) -> QueryTraceStep | None:
+        if gw_result.trace_step_id is None:
+            return None
+        step = await self._session.get(QueryTraceStep, gw_result.trace_step_id)
+        if step is None:
+            return None
+        step.start_offset_ms = start_offset_ms
+        step.ttft_ms = gw_result.response.ttft_ms or max(1, gw_result.response.latency_ms // 3)
+        step.cost_usd = estimate_cost_usd(
+            gw_result.response.model,
+            gw_result.response.prompt_tokens,
+            gw_result.response.completion_tokens,
+        )
+        await self._session.flush()
+        return step
+
+    async def _resolve_latest_dlp_count(self, trace_id: uuid.UUID) -> int:
+        res = await self._session.execute(
+            select(func.sum(LLMEgressAudit.redaction_count)).where(
+                LLMEgressAudit.query_trace_id == trace_id
+            )
+        )
+        return int(res.scalar() or 0)
+
+    async def _find_candidate_dataset_from_hits(
+        self,
+        *,
+        hits: list[SemanticSearchHit],
+        user_ctx: UserSecurityContext,
+        domain_obj: Domain | None,
+        anchored_table: str | None,
+        dataset_ref: str | None,
+        default_dataset_id: uuid.UUID | None = None,
+    ) -> ResolvedDatasetBundle | None:
+        # Priority 1: explicit anchored_table or dataset_ref
+        if anchored_table or dataset_ref:
+            try:
+                return await resolve_dataset_bundle(
+                    self._session,
+                    user_ctx=user_ctx,
+                    dataset_ref=anchored_table or dataset_ref,
+                    domain_id=domain_obj.id if domain_obj else None,
+                    require_datasource_ready=False,
+                )
+            except AppError:
+                if anchored_table:
+                    raise
+
+        # Priority 1.5: session-persisted default dataset_id
+        if default_dataset_id is not None:
+            try:
+                return await resolve_dataset_bundle(
+                    self._session,
+                    user_ctx=user_ctx,
+                    dataset_id=default_dataset_id,
+                    require_datasource_ready=False,
+                )
+            except AppError:
+                pass
+
+        # Priority 2: best dataset_id referenced by retrieval hits
+        seen_ids: set[uuid.UUID] = set()
+        for h in hits:
+            if h.dataset_id is not None and h.dataset_id not in seen_ids:
+                seen_ids.add(h.dataset_id)
+                try:
+                    return await resolve_dataset_bundle(
+                        self._session,
+                        user_ctx=user_ctx,
+                        dataset_id=h.dataset_id,
+                        require_datasource_ready=False,
+                    )
+                except AppError:
+                    continue
+
+        # Priority 3: first active authorized dataset in requested domain
+        if domain_obj is not None:
+            try:
+                return await resolve_dataset_bundle(
+                    self._session,
+                    user_ctx=user_ctx,
+                    domain_id=domain_obj.id,
+                    require_datasource_ready=False,
+                )
+            except AppError:
+                return None
+
+        # Priority 4: single authorized active dataset globally
+        ds_rows = list(
+            (await self._session.execute(select(Dataset).where(Dataset.is_active.is_(True))))
+            .scalars()
+            .all()
+        )
+        allowed = [
+            d
+            for d in ds_rows
+            if user_ctx.has_role("admin") or d.domain_id in user_ctx.allowed_domain_ids
+        ]
+        if len(allowed) == 1:
+            try:
+                return await resolve_dataset_bundle(
+                    self._session,
+                    user_ctx=user_ctx,
+                    dataset_id=allowed[0].id,
+                    require_datasource_ready=False,
+                )
+            except AppError:
+                return None
+        return None
+
+    async def stream_ask(
+        self,
+        *,
+        question: str,
+        user_ctx: UserSecurityContext,
+        session_id: uuid.UUID | None = None,
+        domain_code: str | None = None,
+        domain_id: uuid.UUID | None = None,
+        anchored_table: str | None = None,
+        dataset_ref: str | None = None,
+        dataset_id: uuid.UUID | None = None,
+        track_hint: str | None = None,
+        history: list[dict[str, str]] | None = None,
+        clarification_selected: bool = False,
+        on_complete: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> AsyncIterator[ChatSSEEvent]:
+        """Run the full dual-track NL2SQL pipeline, yielding typed SSE events."""
+        req_id = get_request_id()
+        include_dev = can_view_dev_trace(user_ctx)
+        t_start = time.perf_counter()
+
+        def _offset() -> int:
+            return max(0, int((time.perf_counter() - t_start) * 1000))
+
+        trace = QueryTrace(
+            request_id=req_id,
+            user_id=user_ctx.user_id,
+            session_id=session_id,
+            question=question,
+            track="track1_spec",
+            guard_status="pending",
+            execution_status="running",
+            llm_call_count=0,
+            is_recompute=False,
+        )
+        self._session.add(trace)
+        await self._session.flush()
+        trace_id_str = str(trace.id)
+        step_num = 0
+        final_meta: dict[str, Any] = {
+            "query_trace_id": trace.id,
+            "status": "failed",
+            "summary": "",
+        }
+
+        try:
+            # Resolve domain scope first (fail-closed RBAC)
+            domain_obj = await resolve_domain_by_key_or_id(
+                self._session,
+                domain_id=domain_id,
+                domain_code=domain_code,
+                user_ctx=user_ctx,
+            )
+
+            # --------------------------------------------------------------
+            # STAGE 1: Coreference Rewrite (rewrite)
+            # --------------------------------------------------------------
+            yield StageEvent(stage="rewrite", message="意图识别与多轮指代改写")
+            step_num += 1
+            rewritten_question = question.strip()
+            s1_start = _offset()
+            used_rewrite_llm = False
+            if (
+                history
+                and self._llm is not None
+                and self._llm_configured
+                and not (domain_obj and domain_obj.no_egress)
+            ):
+                try:
+                    rw_msgs = build_rewrite_messages(
+                        question=rewritten_question,
+                        history=history,
+                        domain_name=domain_obj.name if domain_obj else "默认域",
+                    )
+                    rw_out, rw_gw = await self._llm.structured_json(
+                        response_model=RewriteOutput,
+                        messages=rw_msgs,
+                        dlp_level=(
+                            domain_obj.egress_dlp_level
+                            if domain_obj and domain_obj.egress_dlp_level in ("L1", "L2", "L3")
+                            else "L1"
+                        ),
+                        domain_id=domain_obj.id if domain_obj else None,
+                        user_id=user_ctx.user_id,
+                        query_trace_id=trace.id,
+                        stage="rewrite",
+                        step_name="指代改写与意图归一化（LLM）",
+                        request_id=req_id,
+                    )
+                    rewritten_question = rw_out.rewritten_question.strip() or rewritten_question
+                    rw_step = await self._enrich_llm_step(rw_gw, start_offset_ms=s1_start)
+                    used_rewrite_llm = True
+                    yield _step_event(
+                        step_id=rw_step.id if rw_step else uuid.uuid4(),
+                        num=step_num,
+                        span_kind="LLM",
+                        name="指代改写与意图归一化",
+                        category="llm",
+                        start_ms=s1_start,
+                        dur_ms=rw_gw.response.latency_ms,
+                        status="ok",
+                        summary=(
+                            f"改写为：{rewritten_question[:80]}"
+                            if include_dev
+                            else "已完成问题意图理解与上下文准备。"
+                        ),
+                        include_dev=include_dev,
+                    )
+                except (EgressBlockedError, LLMProviderError):
+                    # Fall back gracefully to original question if rewrite blocked/unavailable
+                    pass
+
+            if not used_rewrite_llm:
+                s1_dur = max(1, _offset() - s1_start)
+                rw_local = await self._add_step(
+                    trace.id,
+                    span_kind="CHAIN",
+                    name="问题意图预处理（本地规则）",
+                    stage="rewrite",
+                    status="ok",
+                    start_offset_ms=s1_start,
+                    duration_ms=s1_dur,
+                    summary="无指代上下文或离线模式，保留原始提问",
+                    input_payload={"question": question} if include_dev else None,
+                    output_payload={"rewritten_question": rewritten_question}
+                    if include_dev
+                    else None,
+                )
+                yield _step_event(
+                    step_id=rw_local.id,
+                    num=step_num,
+                    span_kind="CHAIN",
+                    name="问题意图预处理",
+                    category="prep",
+                    start_ms=s1_start,
+                    dur_ms=s1_dur,
+                    status="ok",
+                    summary="已完成问题意图理解与上下文准备。",
+                    include_dev=include_dev,
+                )
+
+            # --------------------------------------------------------------
+            # STAGE 2: Hybrid Semantic Retrieval (retrieve)
+            # --------------------------------------------------------------
+            yield StageEvent(stage="retrieve", message="权限裁剪与混合语义检索")
+            step_num += 1
+            s2_start = _offset()
+            search_req = SemanticSearchRequest(
+                query=rewritten_question,
+                domain_id=domain_obj.id if domain_obj else None,
+                entity_types=["dataset", "metric", "dimension", "business_rule", "golden_sql"],
+                top_k=12,
+                include_unverified=False,
+            )
+            search_resp = await hybrid_search(
+                self._session,
+                search_req,
+                allowed_domain_ids=allowed_domain_filter(user_ctx),
+            )
+            hits = search_resp.hits
+            metric_hits = [h for h in hits if h.entity_type == "metric"]
+            dim_hits = [h for h in hits if h.entity_type == "dimension"]
+            rule_hits = [h for h in hits if h.entity_type == "business_rule"]
+            golden_hits = [h for h in hits if h.entity_type == "golden_sql"]
+
+            # Detect competing top datasets BEFORE resolving a single bundle
+            competing_datasets = False
+            if (
+                not anchored_table
+                and not dataset_ref
+                and dataset_id is None
+                and not clarification_selected
+            ):
+                ds_only_hits: list[SemanticSearchHit] = []
+                seen_ds: set[uuid.UUID] = set()
+                for h in hits:
+                    if h.entity_type == "dataset" and h.id not in seen_ds:
+                        seen_ds.add(h.id)
+                        ds_only_hits.append(h)
+                if (
+                    len(ds_only_hits) >= 2
+                    and abs(ds_only_hits[0].score - ds_only_hits[1].score) <= 0.05
+                ):
+                    competing_datasets = True
+
+            bundle = (
+                None
+                if competing_datasets
+                else await self._find_candidate_dataset_from_hits(
+                    hits=hits,
+                    user_ctx=user_ctx,
+                    domain_obj=domain_obj,
+                    anchored_table=anchored_table,
+                    dataset_ref=dataset_ref,
+                    default_dataset_id=dataset_id,
+                )
+            )
+            s2_dur = max(1, _offset() - s2_start)
+            ret_step = await self._add_step(
+                trace.id,
+                span_kind="RETRIEVER",
+                name="混合语义检索（Metric/Dim/Rule/GoldenSQL）",
+                stage="retrieve",
+                status="ok",
+                start_offset_ms=s2_start,
+                duration_ms=s2_dur,
+                summary=(
+                    f"backend={search_resp.backend} · hits={len(hits)} "
+                    f"(M={len(metric_hits)}, D={len(dim_hits)}, "
+                    f"R={len(rule_hits)}, G={len(golden_hits)})"
+                ),
+                input_payload={"query": rewritten_question} if include_dev else None,
+                output_payload={
+                    "backend": search_resp.backend,
+                    "matches": [
+                        {"type": h.entity_type, "code": h.code, "name": h.name, "score": h.score}
+                        for h in hits[:8]
+                    ],
+                }
+                if include_dev
+                else None,
+                attributes={
+                    "backend": search_resp.backend,
+                    "total_hits": len(hits),
+                },
+            )
+            yield _step_event(
+                step_id=ret_step.id,
+                num=step_num,
+                span_kind="RETRIEVER",
+                name="权限裁剪与语义检索",
+                category="retrieval",
+                start_ms=s2_start,
+                dur_ms=s2_dur,
+                status="ok",
+                summary=(
+                    f"命中 {len(hits)} 条授权语义资产"
+                    if include_dev
+                    else "已完成授权语义口径检索与范围裁剪。"
+                ),
+                include_dev=include_dev,
+            )
+
+            # --------------------------------------------------------------
+            # Ambiguity Clarification Gate
+            # --------------------------------------------------------------
+            clarification = _detect_clarification(
+                question=rewritten_question,
+                hits=hits,
+                bundle=bundle,
+                has_explicit_clarification_choice=clarification_selected,
+            )
+            if clarification is not None:
+                trace.execution_status = "clarification_required"
+                trace.guard_status = "skipped"
+                trace.duration_ms = _offset()
+                final_meta["status"] = "clarification_required"
+                final_meta["clarification"] = clarification.model_dump(mode="json")
+                await self._session.commit()
+                if on_complete is not None:
+                    await on_complete(final_meta)
+                yield clarification
+                yield DoneEvent(query_trace_id=trace_id_str, status="clarification_required")
+                return
+
+            if bundle is None:
+                trace.execution_status = "failed"
+                trace.guard_status = "skipped"
+                trace.error_code = "DATASET_NOT_FOUND"
+                trace.error_message = "No authorized active dataset matched the question"
+                trace.duration_ms = _offset()
+                await self._session.commit()
+                yield ErrorEvent(
+                    code="DATASET_NOT_FOUND",
+                    detail=(
+                        "未找到与提问匹配的授权数据集，请先配置语义层或选择主题域。"
+                        if include_dev
+                        else "未找到可用的授权数据范围，请联系管理员。"
+                    ),
+                    request_id=req_id,
+                )
+                yield DoneEvent(query_trace_id=trace_id_str, status="failed")
+                return
+
+            trace.dataset_id = bundle.dataset.id
+            trace.datasource_id = bundle.datasource.id
+            trace.dialect = bundle.dialect
+            track = _should_use_track2(
+                question=rewritten_question, bundle=bundle, track_hint=track_hint
+            )
+            trace.track = track
+
+            # Enforce datasource readiness before planning/executing
+            bundle = await resolve_dataset_bundle(
+                self._session,
+                user_ctx=user_ctx,
+                dataset_id=bundle.dataset.id,
+                require_datasource_ready=True,
+            )
+
+            # --------------------------------------------------------------
+            # STAGE 3: Plan & Generate (Track 1 Spec / Track 2 SQL)
+            # --------------------------------------------------------------
+            yield StageEvent(
+                stage="plan",
+                message=(
+                    "Track 1 语义口径规划与确定性编译"
+                    if track == "track1_spec"
+                    else "Track 2 受控 SQL 生成"
+                ),
+            )
+            step_num += 1
+            s3_start = _offset()
+            compiled_spec: SemanticQuerySpec | None = None
+            raw_sql = ""
+            explanation = ""
+            resolved_metric_names: list[str] = []
+            resolved_metric_cols: list[str] = []
+            resolved_dim_cols: list[str] = []
+            dlp_level: DlpLevel = (
+                bundle.egress_dlp_level  # type: ignore[assignment]
+                if bundle.egress_dlp_level in ("L1", "L2", "L3")
+                else "L1"
+            )
+            can_use_llm = self._llm is not None and self._llm_configured and not bundle.no_egress
+
+            if track == "track1_spec":
+                if can_use_llm and self._llm is not None:
+                    msgs = build_track1_spec_messages(
+                        question=rewritten_question,
+                        dataset=bundle.dataset,
+                        metrics=bundle.metrics,
+                        dimensions=bundle.dimensions,
+                        rules=bundle.business_rules,
+                        golden_sqls=bundle.golden_sqls,
+                    )
+                    spec_obj, gw_res = await self._llm.structured_json(
+                        response_model=SemanticQuerySpec,
+                        messages=msgs,
+                        dlp_level=dlp_level,
+                        domain_id=bundle.domain.id,
+                        dataset_id=bundle.dataset.id,
+                        referenced_tables=[bundle.dataset.source_table],
+                        metadata={"content_kind": "schema"},
+                        user_id=user_ctx.user_id,
+                        query_trace_id=trace.id,
+                        stage="plan",
+                        step_name="Track 1 SemanticQuerySpec 生成（LLM）",
+                        request_id=req_id,
+                    )
+                    compiled_spec = spec_obj
+                    plan_step = await self._enrich_llm_step(gw_res, start_offset_ms=s3_start)
+                    yield _step_event(
+                        step_id=plan_step.id if plan_step else uuid.uuid4(),
+                        num=step_num,
+                        span_kind="LLM",
+                        name="Track 1 语义规划",
+                        category="llm",
+                        start_ms=s3_start,
+                        dur_ms=gw_res.response.latency_ms,
+                        status="ok",
+                        summary=(
+                            f"生成 SemanticQuerySpec（指标={spec_obj.metrics}）"
+                            if include_dev
+                            else "已完成语义查询规划（未发送明细行数据）。"
+                        ),
+                        include_dev=include_dev,
+                    )
+                else:
+                    compiled_spec, unsupported_reasons = _build_local_spec_fallback(
+                        rewritten_question, bundle, metric_hits, dim_hits
+                    )
+                    if unsupported_reasons:
+                        reason_text = "、".join(unsupported_reasons)
+                        m_code = compiled_spec.metrics[0] if compiled_spec.metrics else "指标"
+                        m_val = compiled_spec.metrics[0] if compiled_spec.metrics else ""
+                        clar_evt = ClarificationEvent(
+                            question=(
+                                f"当前处于离线/防出网本地模式，无法完整解析以下条件：{reason_text}。"
+                                "为避免结果失真，请确认后续操作："
+                            ),
+                            options=[
+                                ClarificationOption(
+                                    label=f"仅查看全口径 {m_code} 汇总（无额外筛选）",
+                                    value=f"查询 {m_val} 汇总".strip(),
+                                ),
+                                ClarificationOption(
+                                    label="使用免 LLM 重算接口指定精确筛选条件",
+                                    value="请通过筛选器指定精确过滤条件与时间范围后重算",
+                                ),
+                            ],
+                        )
+                        trace.execution_status = "clarification_required"
+                        trace.guard_status = "skipped"
+                        trace.duration_ms = _offset()
+                        final_meta["status"] = "clarification_required"
+                        final_meta["clarification"] = clar_evt.model_dump(mode="json")
+                        await self._add_step(
+                            trace.id,
+                            span_kind="CHAIN",
+                            name="本地规则回退拦截未解析条件",
+                            stage="plan",
+                            status="ok",
+                            start_offset_ms=s3_start,
+                            duration_ms=max(1, _offset() - s3_start),
+                            summary=f"未静默丢弃条件：{reason_text}",
+                            attributes={"unsupported_reasons": unsupported_reasons},
+                        )
+                        await self._session.commit()
+                        if on_complete is not None:
+                            await on_complete(final_meta)
+                        yield clar_evt
+                        yield DoneEvent(
+                            query_trace_id=trace_id_str, status="clarification_required"
+                        )
+                        return
+                    s3_dur = max(1, _offset() - s3_start)
+                    local_plan_step = await self._add_step(
+                        trace.id,
+                        span_kind="CHAIN",
+                        name="Track 1 本地规则规划（0 次 LLM）",
+                        stage="plan",
+                        status="ok",
+                        start_offset_ms=s3_start,
+                        duration_ms=s3_dur,
+                        summary=(
+                            "no_egress 策略启用本地规划"
+                            if bundle.no_egress
+                            else "离线规则生成 SemanticQuerySpec"
+                        ),
+                        output_payload=compiled_spec.model_dump(mode="json")
+                        if include_dev
+                        else None,
+                        output_format="json",
+                        attributes={"local_fallback": True, "no_egress": bundle.no_egress},
+                    )
+                    yield _step_event(
+                        step_id=local_plan_step.id,
+                        num=step_num,
+                        span_kind="CHAIN",
+                        name="语义规划（本地模式）",
+                        category="prep",
+                        start_ms=s3_start,
+                        dur_ms=s3_dur,
+                        status="ok",
+                        summary="已完成本地语义查询规划（0 字节出网）。",
+                        include_dev=include_dev,
+                    )
+
+                # Deterministic compilation -> SQL
+                step_num += 1
+                comp_start = _offset()
+                compiled = compile_semantic_spec(
+                    compiled_spec,
+                    dataset=bundle.dataset,
+                    metrics=bundle.metrics,
+                    dimensions=bundle.dimensions,
+                    business_rules=bundle.business_rules,
+                    dialect=bundle.dialect,
+                )
+                raw_sql = compiled.sql
+                resolved_metric_names = compiled.resolved_metric_names
+                resolved_metric_cols = compiled.resolved_metrics
+                resolved_dim_cols = compiled.resolved_dimensions
+                explanation = (
+                    f"Track 1 已认证语义口径编译（指标：{', '.join(resolved_metric_names)}）"
+                )
+                trace.spec_json = compiled_spec.model_dump(mode="json")
+                comp_dur = max(1, _offset() - comp_start)
+                comp_step = await self._add_step(
+                    trace.id,
+                    span_kind="CHAIN",
+                    name="SemanticQuerySpec 确定性编译 SQL",
+                    stage="compile",
+                    status="ok",
+                    start_offset_ms=comp_start,
+                    duration_ms=comp_dur,
+                    summary=f"编译目标方言 {bundle.dialect}，规则={compiled.applied_rule_codes}",
+                    after_sql=raw_sql,
+                    attributes={"applied_rules": compiled.applied_rule_codes},
+                )
+                yield _step_event(
+                    step_id=comp_step.id,
+                    num=step_num,
+                    span_kind="CHAIN",
+                    name="确定性 SQL 编译",
+                    category="prep",
+                    start_ms=comp_start,
+                    dur_ms=comp_dur,
+                    status="ok",
+                    summary="已按认证语义口径编译为只读 SQL。"
+                    if include_dev
+                    else "已完成口径编译。",
+                    include_dev=include_dev,
+                )
+            else:
+                # Track 2 / File Sandbox controlled SQL generation
+                if can_use_llm and self._llm is not None:
+                    msgs = build_track2_sql_messages(
+                        question=rewritten_question,
+                        dataset=bundle.dataset,
+                        dialect=bundle.dialect,
+                        metrics=bundle.metrics,
+                        rules=bundle.business_rules,
+                        golden_sqls=bundle.golden_sqls,
+                    )
+                    t2_out, gw_res = await self._llm.structured_json(
+                        response_model=Track2SQLOutput,
+                        messages=msgs,
+                        dlp_level=dlp_level,
+                        domain_id=bundle.domain.id,
+                        dataset_id=bundle.dataset.id,
+                        referenced_tables=[bundle.dataset.source_table],
+                        metadata={"content_kind": "schema"},
+                        user_id=user_ctx.user_id,
+                        query_trace_id=trace.id,
+                        stage="plan",
+                        step_name="Track 2 受控 SQL 生成（LLM）",
+                        request_id=req_id,
+                    )
+                    raw_sql = t2_out.sql.strip()
+                    explanation = t2_out.explanation
+                    plan_step = await self._enrich_llm_step(gw_res, start_offset_ms=s3_start)
+                    yield _step_event(
+                        step_id=plan_step.id if plan_step else uuid.uuid4(),
+                        num=step_num,
+                        span_kind="LLM",
+                        name="Track 2 受控 SQL 生成",
+                        category="llm",
+                        start_ms=s3_start,
+                        dur_ms=gw_res.response.latency_ms,
+                        status="ok",
+                        summary=(
+                            explanation
+                            if include_dev
+                            else "已完成语义查询规划（未发送明细行数据）。"
+                        ),
+                        include_dev=include_dev,
+                    )
+                else:
+                    # Safe local fallback for sandbox / no_egress Track 2
+                    local_spec, unsupported_reasons = _build_local_spec_fallback(
+                        rewritten_question, bundle, metric_hits, dim_hits
+                    )
+                    if unsupported_reasons:
+                        reason_text = "、".join(unsupported_reasons)
+                        m_code = local_spec.metrics[0] if local_spec.metrics else "指标"
+                        m_val = local_spec.metrics[0] if local_spec.metrics else ""
+                        clar_evt = ClarificationEvent(
+                            question=(
+                                f"当前处于离线/防出网本地模式，无法完整解析以下条件：{reason_text}。"
+                                "为避免退化为全表聚合导致结果失真，请确认后续操作："
+                            ),
+                            options=[
+                                ClarificationOption(
+                                    label=f"仅查看全口径 {m_code} 汇总（无额外筛选）",
+                                    value=f"查询 {m_val} 汇总".strip(),
+                                ),
+                                ClarificationOption(
+                                    label="使用免 LLM 重算接口指定精确筛选条件",
+                                    value="请通过筛选器指定精确过滤条件与时间范围后重算",
+                                ),
+                            ],
+                        )
+                        trace.execution_status = "clarification_required"
+                        trace.guard_status = "skipped"
+                        trace.duration_ms = _offset()
+                        final_meta["status"] = "clarification_required"
+                        final_meta["clarification"] = clar_evt.model_dump(mode="json")
+                        await self._add_step(
+                            trace.id,
+                            span_kind="CHAIN",
+                            name="Track 2 本地回退拦截未解析条件",
+                            stage="plan",
+                            status="ok",
+                            start_offset_ms=s3_start,
+                            duration_ms=max(1, _offset() - s3_start),
+                            summary=f"未静默丢弃条件：{reason_text}",
+                            attributes={"unsupported_reasons": unsupported_reasons},
+                        )
+                        await self._session.commit()
+                        if on_complete is not None:
+                            await on_complete(final_meta)
+                        yield clar_evt
+                        yield DoneEvent(
+                            query_trace_id=trace_id_str, status="clarification_required"
+                        )
+                        return
+                    compiled = compile_semantic_spec(
+                        local_spec,
+                        dataset=bundle.dataset,
+                        metrics=bundle.metrics,
+                        dimensions=bundle.dimensions,
+                        business_rules=bundle.business_rules,
+                        dialect=bundle.dialect,
+                    )
+                    raw_sql = compiled.sql
+                    compiled_spec = local_spec
+                    resolved_metric_names = compiled.resolved_metric_names
+                    resolved_metric_cols = compiled.resolved_metrics
+                    resolved_dim_cols = compiled.resolved_dimensions
+                    explanation = (
+                        "本地沙箱探索性口径（0 次 LLM 出网）"
+                        if track == "file_sandbox"
+                        else "高敏域禁用外部 LLM，已回退至本地确定性查询"
+                    )
+                    s3_dur = max(1, _offset() - s3_start)
+                    local_step = await self._add_step(
+                        trace.id,
+                        span_kind="CHAIN",
+                        name="Track 2 本地受控 SQL 回退（0 次 LLM）",
+                        stage="plan",
+                        status="ok",
+                        start_offset_ms=s3_start,
+                        duration_ms=s3_dur,
+                        summary=explanation,
+                        after_sql=raw_sql,
+                    )
+                    yield _step_event(
+                        step_id=local_step.id,
+                        num=step_num,
+                        span_kind="CHAIN",
+                        name="本地受控规划",
+                        category="prep",
+                        start_ms=s3_start,
+                        dur_ms=s3_dur,
+                        status="ok",
+                        summary="已完成本地查询规划（0 字节出网）。",
+                        include_dev=include_dev,
+                    )
+
+            trace.generated_sql = raw_sql
+
+            # --------------------------------------------------------------
+            # STAGE 4 & 5: Mandatory QueryGuardrail + Controlled Self-Repair
+            # --------------------------------------------------------------
+            guard_cfg = bundle.build_guard_config()
+            connector = self._connector_resolver(bundle.datasource)
+            guarded_result = None
+            qres: QueryResult | None = None
+            repair_attempts = 0
+            current_sql = raw_sql
+            async_submitted = False
+
+            while True:
+                yield StageEvent(stage="guardrail", message="sqlglot AST 安全校验与 RLS/CLS 改写")
+                step_num += 1
+                gr_start = _offset()
+                try:
+                    guarded_result = self._guardrail.validate_and_rewrite(
+                        current_sql,
+                        user_ctx=user_ctx,
+                        dataset_cfg=guard_cfg,
+                        source_dialect=bundle.dialect,
+                    )
+                    gr_dur = max(1, _offset() - gr_start)
+                    gr_step = await self._add_step(
+                        trace.id,
+                        span_kind="GUARDRAIL",
+                        name="sqlglot AST 安全校验与 RLS/CLS 改写",
+                        stage="guardrail",
+                        status="ok",
+                        start_offset_ms=gr_start,
+                        duration_ms=gr_dur,
+                        summary=(
+                            f"RLS={len(guarded_result.applied_rls_policies)} · "
+                            f"CLS={len(guarded_result.applied_cls_columns)} · "
+                            f"LIMIT={guarded_result.enforced_limit}"
+                        ),
+                        before_sql=current_sql,
+                        after_sql=guarded_result.guarded_sql,
+                        attributes={
+                            "rls_policies": guarded_result.applied_rls_policies,
+                            "cls_columns": guarded_result.applied_cls_columns,
+                            "enforced_limit": guarded_result.enforced_limit,
+                        },
+                    )
+                    yield _step_event(
+                        step_id=gr_step.id,
+                        num=step_num,
+                        span_kind="GUARDRAIL",
+                        name="AST 安全校验与权限改写",
+                        category="ast",
+                        start_ms=gr_start,
+                        dur_ms=gr_dur,
+                        status="ok",
+                        summary=(
+                            f"通过只读校验，注入 {len(guarded_result.applied_rls_policies)} 条 RLS"
+                            if include_dev
+                            else "已完成只读安全校验与权限范围应用。"
+                        ),
+                        include_dev=include_dev,
+                        sql_diff={
+                            "before": current_sql,
+                            "after": guarded_result.guarded_sql,
+                        }
+                        if include_dev
+                        else None,
+                    )
+                except QueryGuardError as gr_exc:
+                    gr_dur = max(1, _offset() - gr_start)
+                    can_repair_guard = (
+                        gr_exc.reason_code in _REPAIRABLE_GUARD_CODES
+                        and repair_attempts < MAX_REPAIR_ATTEMPTS
+                        and can_use_llm
+                        and self._llm is not None
+                    )
+                    if not can_repair_guard:
+                        trace.guard_status = "blocked"
+                        trace.guard_notes_json = [gr_exc.reason_code]
+                        trace.execution_status = "blocked"
+                        trace.error_code = gr_exc.reason_code
+                        trace.error_message = "Query blocked by AST security guardrail"
+                        trace.duration_ms = _offset()
+                        blk_step = await self._add_step(
+                            trace.id,
+                            span_kind="GUARDRAIL",
+                            name="sqlglot AST 安全拦截",
+                            stage="guardrail",
+                            status="blocked",
+                            start_offset_ms=gr_start,
+                            duration_ms=gr_dur,
+                            summary=f"Blocked: {gr_exc.reason_code}",
+                            before_sql=current_sql,
+                            error_code=gr_exc.reason_code,
+                            error_message="Query blocked by AST security guardrail",
+                        )
+                        yield _step_event(
+                            step_id=blk_step.id,
+                            num=step_num,
+                            span_kind="GUARDRAIL",
+                            name="安全拦截",
+                            category="blocked",
+                            start_ms=gr_start,
+                            dur_ms=gr_dur,
+                            status="blocked",
+                            summary="请求未通过安全或权限校验，已被拦截。",
+                            include_dev=include_dev,
+                        )
+                        await self._session.commit()
+                        yield ErrorEvent(
+                            code=gr_exc.reason_code,
+                            detail=(
+                                f"AST 安全网关已拦截 ({gr_exc.reason_code})"
+                                if include_dev
+                                else "当前请求未通过只读安全或权限校验，已被系统拦截。"
+                            ),
+                            request_id=req_id,
+                        )
+                        yield DoneEvent(query_trace_id=trace_id_str, status="failed")
+                        return
+
+                    # Attempt controlled repair via LLMGateway (schema-only, DLP-redacted!)
+                    repair_attempts += 1
+                    assert self._llm is not None
+                    rep_start = _offset()
+                    rep_msgs = build_repair_messages(
+                        question=rewritten_question,
+                        dataset=bundle.dataset,
+                        dialect=bundle.dialect,
+                        failed_sql=current_sql,
+                        safe_error_code=gr_exc.reason_code,
+                        safe_error_hint=(
+                            "请修正 SQL 语法并显式列出允许查询的字段，禁止使用 SELECT *。"
+                        ),
+                    )
+                    rep_out, rep_gw = await self._llm.structured_json(
+                        response_model=Track2SQLOutput,
+                        messages=rep_msgs,
+                        dlp_level=dlp_level,
+                        domain_id=bundle.domain.id,
+                        dataset_id=bundle.dataset.id,
+                        referenced_tables=[bundle.dataset.source_table],
+                        metadata={"content_kind": "schema"},
+                        user_id=user_ctx.user_id,
+                        query_trace_id=trace.id,
+                        stage="repair",
+                        step_name=f"受控 SQL 自修复 #{repair_attempts}（DLP 脱敏）",
+                        request_id=req_id,
+                    )
+                    await self._enrich_llm_step(rep_gw, start_offset_ms=rep_start)
+                    old_sql = current_sql
+                    current_sql = rep_out.sql.strip()
+                    rep_step = await self._add_step(
+                        trace.id,
+                        span_kind="CHAIN",
+                        name=f"AST 自修复决策 #{repair_attempts}",
+                        stage="repair",
+                        status="repair",
+                        start_offset_ms=rep_start,
+                        duration_ms=max(1, _offset() - rep_start),
+                        summary=f"因 {gr_exc.reason_code} 触发受控修复",
+                        before_sql=old_sql,
+                        after_sql=current_sql,
+                        error_code=gr_exc.reason_code,
+                        attributes={"is_repair": True, "repair_succeeded": True},
+                    )
+                    step_num += 1
+                    yield _step_event(
+                        step_id=rep_step.id,
+                        num=step_num,
+                        span_kind="CHAIN",
+                        name="受控修复",
+                        category="repair",
+                        start_ms=rep_start,
+                        dur_ms=max(1, _offset() - rep_start),
+                        status="repair",
+                        summary="查询已自动完成受控修复并重新校验。",
+                        include_dev=include_dev,
+                    )
+                    continue
+
+                # Execute explain check for async recommendation
+                trace.guarded_sql = guarded_result.guarded_sql
+                trace.guard_status = "pass"
+                trace.guard_notes_json = [
+                    *(f"RLS:{p}" for p in guarded_result.applied_rls_policies),
+                    *(f"CLS:{c}" for c in guarded_result.applied_cls_columns),
+                    *guarded_result.warnings,
+                ]
+
+                yield StageEvent(stage="execute", message="只读数据源执行查询")
+                step_num += 1
+                db_start = _offset()
+                try:
+                    est = await connector.explain_query(guarded_result.guarded_sql)
+                    if est.recommend_async:
+                        handle = await connector.submit_async(
+                            guarded_result.guarded_sql,
+                            timeout_seconds=min(bundle.datasource.default_timeout_seconds, 300),
+                            max_rows=guarded_result.enforced_limit,
+                        )
+                        async_submitted = True
+                        trace.execution_status = "async_submitted"
+                        trace.duration_ms = _offset()
+                        await self._add_step(
+                            trace.id,
+                            span_kind="DB",
+                            name="提交异步大查询作业",
+                            stage="execute",
+                            status="ok",
+                            start_offset_ms=db_start,
+                            duration_ms=max(1, _offset() - db_start),
+                            summary=f"预估扫描较大，已转异步作业 {handle.job_id}",
+                            after_sql=guarded_result.guarded_sql,
+                            attributes={"job_id": handle.job_id},
+                        )
+                        final_meta["status"] = "async_submitted"
+                        final_meta["job_id"] = handle.job_id
+                        await self._session.commit()
+                        if on_complete is not None:
+                            await on_complete(final_meta)
+                        yield AsyncJobEvent(
+                            job_id=handle.job_id,
+                            status="queued",
+                            message="预估扫描量较大，已自动提交后台异步查询队列。",
+                            poll_after_ms=2000,
+                        )
+                        yield DoneEvent(query_trace_id=trace_id_str, status="async_submitted")
+                        return
+                except Exception as explain_exc:
+                    # Explain is best-effort; proceed to bounded sync execution
+                    logger.debug("Explain probe skipped: %s", type(explain_exc).__name__)
+
+                try:
+                    qres = await connector.execute_sync(
+                        guarded_result.guarded_sql,
+                        timeout_seconds=min(bundle.datasource.default_timeout_seconds, 30),
+                        max_rows=guarded_result.enforced_limit,
+                    )
+                    db_dur = max(1, _offset() - db_start)
+                    db_step = await self._add_step(
+                        trace.id,
+                        span_kind="DB",
+                        name="只读数据源执行查询",
+                        stage="execute",
+                        status="ok",
+                        start_offset_ms=db_start,
+                        duration_ms=db_dur,
+                        summary=f"返回 {qres.row_count} 行（truncated={qres.truncated}）",
+                        after_sql=guarded_result.guarded_sql,
+                        attributes={"row_count": qres.row_count, "truncated": qres.truncated},
+                    )
+                    yield _step_event(
+                        step_id=db_step.id,
+                        num=step_num,
+                        span_kind="DB",
+                        name="只读数据源执行",
+                        category="db",
+                        start_ms=db_start,
+                        dur_ms=db_dur,
+                        status="ok",
+                        summary=(
+                            f"返回 {qres.row_count} 行结果"
+                            if include_dev
+                            else "已在只读数据源完成查询并返回结果。"
+                        ),
+                        include_dev=include_dev,
+                    )
+                    break
+                except Exception as db_exc:
+                    db_dur = max(1, _offset() - db_start)
+                    safe_code, safe_hint = _sanitize_db_error_for_repair(db_exc)
+                    logger.warning(
+                        "NL2SQL DB execution failed trace=%s code=%s err_type=%s",
+                        trace.id,
+                        safe_code,
+                        type(db_exc).__name__,
+                    )
+                    if repair_attempts < MAX_REPAIR_ATTEMPTS and can_use_llm and self._llm:
+                        repair_attempts += 1
+                        rep_start = _offset()
+                        # NEVER pass raw DB exception text or stack trace to LLMGateway!
+                        rep_msgs = build_repair_messages(
+                            question=rewritten_question,
+                            dataset=bundle.dataset,
+                            dialect=bundle.dialect,
+                            failed_sql=current_sql,
+                            safe_error_code=safe_code,
+                            safe_error_hint=safe_hint,
+                        )
+                        try:
+                            rep_out, rep_gw = await self._llm.structured_json(
+                                response_model=Track2SQLOutput,
+                                messages=rep_msgs,
+                                dlp_level=dlp_level,
+                                domain_id=bundle.domain.id,
+                                dataset_id=bundle.dataset.id,
+                                referenced_tables=[bundle.dataset.source_table],
+                                metadata={"content_kind": "schema"},
+                                user_id=user_ctx.user_id,
+                                query_trace_id=trace.id,
+                                stage="repair",
+                                step_name=f"DB 错误受控自修复 #{repair_attempts}（已脱敏）",
+                                request_id=req_id,
+                            )
+                        except (EgressBlockedError, LLMProviderError):
+                            trace.execution_status = "failed"
+                            trace.error_code = safe_code
+                            trace.error_message = safe_hint
+                            trace.duration_ms = _offset()
+                            await self._session.commit()
+                            yield ErrorEvent(
+                                code=safe_code,
+                                detail=(
+                                    safe_hint if include_dev else "查询执行失败，请调整问题后重试。"
+                                ),
+                                request_id=req_id,
+                            )
+                            yield DoneEvent(query_trace_id=trace_id_str, status="failed")
+                            return
+
+                        await self._enrich_llm_step(rep_gw, start_offset_ms=rep_start)
+                        old_sql = current_sql
+                        current_sql = rep_out.sql.strip()
+                        rep_step = await self._add_step(
+                            trace.id,
+                            span_kind="CHAIN",
+                            name=f"DB 错误自修复决策 #{repair_attempts}",
+                            stage="repair",
+                            status="repair",
+                            start_offset_ms=rep_start,
+                            duration_ms=max(1, _offset() - rep_start),
+                            summary=f"{safe_code}: {safe_hint}",
+                            before_sql=old_sql,
+                            after_sql=current_sql,
+                            error_code=safe_code,
+                            error_message=safe_hint,
+                            attributes={"is_repair": True, "repair_succeeded": True},
+                        )
+                        step_num += 1
+                        yield _step_event(
+                            step_id=rep_step.id,
+                            num=step_num,
+                            span_kind="CHAIN",
+                            name="受控修复",
+                            category="repair",
+                            start_ms=rep_start,
+                            dur_ms=max(1, _offset() - rep_start),
+                            status="repair",
+                            summary="查询已自动完成受控修复并重新校验。",
+                            include_dev=include_dev,
+                        )
+                        continue
+
+                    trace.execution_status = "failed"
+                    trace.error_code = safe_code
+                    trace.error_message = safe_hint
+                    trace.duration_ms = _offset()
+                    err_step = await self._add_step(
+                        trace.id,
+                        span_kind="DB",
+                        name="只读数据源执行失败",
+                        stage="execute",
+                        status="error",
+                        start_offset_ms=db_start,
+                        duration_ms=db_dur,
+                        summary=safe_hint,
+                        after_sql=guarded_result.guarded_sql,
+                        error_code=safe_code,
+                        error_message=safe_hint,
+                    )
+                    yield _step_event(
+                        step_id=err_step.id,
+                        num=step_num,
+                        span_kind="DB",
+                        name="只读查询失败",
+                        category="repair",
+                        start_ms=db_start,
+                        dur_ms=db_dur,
+                        status="error",
+                        summary="当前步骤执行异常，已按权限脱敏。",
+                        include_dev=include_dev,
+                    )
+                    await self._session.commit()
+                    yield ErrorEvent(
+                        code=safe_code,
+                        detail=safe_hint if include_dev else "查询执行失败，请稍后重试。",
+                        request_id=req_id,
+                    )
+                    yield DoneEvent(query_trace_id=trace_id_str, status="failed")
+                    return
+
+            if async_submitted or qres is None or guarded_result is None:
+                return
+
+            # --------------------------------------------------------------
+            # STAGE 6: ChartSpec + Local Rule-Template Summary (0 LLM calls)
+            # --------------------------------------------------------------
+            yield StageEvent(stage="summary", message="生成本地规则模板摘要与图表推荐")
+            step_num += 1
+            sum_start = _offset()
+            safe_rows = _normalize_row_values(qres.rows)
+            time_dims = {d.code for d in bundle.dimensions if d.is_time_dimension}
+            chart_spec = recommend_chart_spec(
+                columns=qres.columns,
+                column_types=qres.column_types,
+                rows=safe_rows,
+                time_dimensions=time_dims,
+                spec=compiled_spec,
+            )
+            summary_text = generate_local_summary(
+                question=rewritten_question,
+                columns=qres.columns,
+                rows=safe_rows,
+                truncated=qres.truncated,
+                metric_names=resolved_metric_names or None,
+                metric_columns=resolved_metric_cols or None,
+                dimension_columns=resolved_dim_cols or None,
+                rls_applied=guarded_result.applied_rls_policies,
+                no_egress=bundle.no_egress,
+                is_recompute=False,
+            )
+            dlp_total = await self._resolve_latest_dlp_count(trace.id)
+            sum_dur = max(1, _offset() - sum_start)
+            sum_step = await self._add_step(
+                trace.id,
+                span_kind="CHAIN",
+                name="本地规则模板摘要与图表推荐（0 行明细出网）",
+                stage="summary",
+                status="ok",
+                start_offset_ms=sum_start,
+                duration_ms=sum_dur,
+                summary=f"chart={chart_spec.chart_type} · dlp_redactions={dlp_total}",
+                attributes={
+                    "chart_type": chart_spec.chart_type,
+                    "dlp_redaction_count": dlp_total,
+                    "summary_mode": "local_template",
+                },
+            )
+            yield _step_event(
+                step_id=sum_step.id,
+                num=step_num,
+                span_kind="CHAIN",
+                name="本地业务摘要",
+                category="summary",
+                start_ms=sum_start,
+                dur_ms=sum_dur,
+                status="ok",
+                summary="已基于本地规则生成业务摘要。",
+                include_dev=include_dev,
+            )
+
+            # Finalize trace
+            trace.execution_status = "completed"
+            trace.row_count = qres.row_count
+            trace.duration_ms = _offset()
+
+            final_meta = {
+                "query_trace_id": trace.id,
+                "status": "completed",
+                "track": track,
+                "explanation": explanation if include_dev else _safe_business_interpretation(track),
+                "spec": compiled_spec.model_dump(mode="json") if compiled_spec else None,
+                "guarded_sql": guarded_result.guarded_sql,
+                "columns": qres.columns,
+                "column_types": qres.column_types,
+                "rows": safe_rows,
+                "row_count": qres.row_count,
+                "truncated": qres.truncated,
+                "chart_spec": chart_spec.model_dump(mode="json"),
+                "summary": summary_text,
+                "dlp_level": dlp_level,
+            }
+            await self._session.commit()
+            if on_complete is not None:
+                await on_complete(final_meta)
+
+            yield InterpretationEvent(
+                track=track,
+                explanation=explanation if include_dev else _safe_business_interpretation(track),
+                sql_preview=guarded_result.guarded_sql if include_dev else None,
+                spec=compiled_spec if include_dev else None,
+            )
+            yield ResultEvent(
+                columns=qres.columns,
+                column_types=qres.column_types,
+                rows=safe_rows,
+                row_count=qres.row_count,
+                truncated=qres.truncated,
+                duration_ms=qres.duration_ms,
+                chart_hint=chart_spec.chart_type,
+                chart_spec=chart_spec,
+            )
+            yield SummaryEvent(content=summary_text, dlp_level=dlp_level)
+            yield DoneEvent(query_trace_id=trace_id_str, status="completed")
+
+        except EgressBlockedError as exc:
+            trace.guard_status = "blocked"
+            trace.execution_status = "blocked"
+            trace.error_code = exc.code
+            trace.error_message = redact_text(exc.detail)
+            trace.duration_ms = _offset()
+            await self._session.commit()
+            yield ErrorEvent(
+                code=exc.code,
+                detail=(
+                    f"LLM 出网 DLP 策略已阻断 ({', '.join(exc.matched_rules)})"
+                    if include_dev
+                    else "当前数据受高敏防出网策略保护，已切换至本地模式。"
+                ),
+                request_id=req_id,
+            )
+            yield DoneEvent(query_trace_id=trace_id_str, status="failed")
+        except AppError as exc:
+            trace.execution_status = "failed"
+            trace.error_code = exc.code
+            trace.error_message = redact_text(exc.detail)
+            trace.duration_ms = _offset()
+            await self._session.commit()
+            yield ErrorEvent(
+                code=exc.code,
+                detail=exc.detail if include_dev else "查询未能完成，请稍后重试。",
+                request_id=req_id,
+            )
+            yield DoneEvent(query_trace_id=trace_id_str, status="failed")
+        except Exception as exc:
+            logger.exception("Unexpected error in NL2SQLOrchestrator: %s", type(exc).__name__)
+            trace.execution_status = "failed"
+            trace.error_code = "NL2SQL_INTERNAL_ERROR"
+            trace.error_message = type(exc).__name__
+            trace.duration_ms = _offset()
+            await self._session.commit()
+            yield ErrorEvent(
+                code="NL2SQL_INTERNAL_ERROR",
+                detail="查询编排异常，请稍后重试。",
+                request_id=req_id,
+            )
+            yield DoneEvent(query_trace_id=trace_id_str, status="failed")

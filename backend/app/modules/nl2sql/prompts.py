@@ -1,0 +1,199 @@
+"""DLP-safe prompt builders for LLMGateway (schema-only; zero raw rows or DB stack traces)."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from app.db.models.semantic import BusinessRule, Dataset, Dimension, GoldenSQL, Metric
+
+
+def _schema_columns_summary(dataset: Dataset) -> list[dict[str, str]]:
+    """Return strictly schema-only metadata (compatible with DLP content_kind='schema')."""
+    out: list[dict[str, str]] = []
+    for col in dataset.columns_json or []:
+        if not isinstance(col, dict) or not col.get("name"):
+            continue
+        out.append(
+            {
+                "name": str(col["name"]),
+                "type": str(col.get("type") or col.get("data_type") or "unknown"),
+                "role": str(col.get("role") or ""),
+                "comment": str(col.get("comment") or col.get("description") or ""),
+            }
+        )
+    return out
+
+
+def build_rewrite_messages(
+    *,
+    question: str,
+    history: list[dict[str, str]],
+    domain_name: str,
+) -> list[dict[str, Any]]:
+    """Prompt to resolve pronouns and follow-up references into a standalone BI question."""
+    system = (
+        "你是企业 BI 问数助手的指代改写模块。"
+        "结合最近对话上下文，将当前提问改写为独立、无歧义的中文数据查询问题。"
+        '只输出严格 JSON：{"rewritten_question": "...", "needs_rewrite": true/false}。'
+        "禁止输出 SQL 或编造数据。"
+    )
+    role_labels = {"user": "用户", "assistant": "助手", "system": "系统"}
+    history_lines = [
+        f"- {role_labels.get(str(m.get('role', 'user')).lower(), '用户')}: "
+        f"{str(m.get('content', ''))[:200]}"
+        for m in history[-4:]
+    ]
+    user_payload = (
+        f"主题域：{domain_name}\n"
+        f"最近对话：\n" + "\n".join(history_lines) + "\n"
+        f"当前提问：{question}"
+    )
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user_payload},
+    ]
+
+
+def build_track1_spec_messages(
+    *,
+    question: str,
+    dataset: Dataset,
+    metrics: list[Metric],
+    dimensions: list[Dimension],
+    rules: list[BusinessRule],
+    golden_sqls: list[GoldenSQL],
+) -> list[dict[str, Any]]:
+    """Prompt emitting strict Track 1 SemanticQuerySpec JSON."""
+    system = (
+        "你是企业级 ChatBI 语义规划器（Track 1）。"
+        "只能使用提供的 dataset、metric code、dimension code 生成严格符合 "
+        "SemanticQuerySpec 的 JSON 对象，禁止输出自由 SQL 或额外字段。\n"
+        "JSON 字段：dataset (string), metrics (string[]), dimensions (string[]), "
+        "filters ([{field, op, value}]), "
+        "time_range ({column, start?, end?, relative?, granularity?} | null), "
+        "order_by ([{field, direction}]), limit (1..10000)。"
+    )
+    ctx = {
+        "question": question,
+        "dataset": {
+            "code": dataset.code,
+            "name": dataset.name,
+            "default_time_column": dataset.default_time_column,
+            "columns": _schema_columns_summary(dataset),
+        },
+        "metrics": [
+            {
+                "code": m.code,
+                "name": m.name,
+                "unit": m.unit or "",
+                "status": m.status,
+                "synonyms": list(m.synonyms_json or []),
+            }
+            for m in metrics
+            if m.is_active and not m.no_egress
+        ],
+        "dimensions": [
+            {
+                "code": d.code,
+                "name": d.name,
+                "type": d.data_type,
+                "is_time": d.is_time_dimension,
+                "synonyms": list(d.synonyms_json or []),
+            }
+            for d in dimensions
+            if d.is_active and not d.no_egress and not d.is_sensitive
+        ],
+        "business_rules": [
+            {"title": r.title, "rule_text": r.rule_text, "type": r.rule_type}
+            for r in rules
+            if r.is_active
+        ],
+        "golden_examples": [
+            {"question": g.question, "spec": g.spec_json}
+            for g in golden_sqls[:3]
+            if g.is_verified and g.spec_json
+        ],
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(ctx, ensure_ascii=False)},
+    ]
+
+
+def build_track2_sql_messages(
+    *,
+    question: str,
+    dataset: Dataset,
+    dialect: str,
+    metrics: list[Metric],
+    rules: list[BusinessRule],
+    golden_sqls: list[GoldenSQL],
+) -> list[dict[str, Any]]:
+    """Prompt emitting controlled single read-only SELECT SQL (Track 2)."""
+    table_ref = (
+        f"{dataset.source_schema}.{dataset.source_table}"
+        if dataset.source_schema
+        else dataset.source_table
+    )
+    system = (
+        f"你是企业级受控 SQL 生成器（Track 2），目标方言：{dialect}。"
+        f"只能查询表 {table_ref}，必须生成单条只读 SELECT 语句，禁止 DDL/DML/多语句/SELECT *。"
+        '只输出严格 JSON：{"sql": "SELECT ...", "explanation": "简短说明"}。'
+    )
+    ctx = {
+        "question": question,
+        "table": table_ref,
+        "dialect": dialect,
+        "columns": _schema_columns_summary(dataset),
+        "metrics_ref": [
+            {"code": m.code, "name": m.name, "expression": m.expression_sql}
+            for m in metrics
+            if m.is_active and not m.no_egress
+        ],
+        "business_rules": [
+            {"title": r.title, "rule_text": r.rule_text} for r in rules if r.is_active
+        ],
+        "golden_sql_examples": [
+            {"question": g.question, "sql": g.sql_text} for g in golden_sqls[:3] if g.is_verified
+        ],
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(ctx, ensure_ascii=False)},
+    ]
+
+
+def build_repair_messages(
+    *,
+    question: str,
+    dataset: Dataset,
+    dialect: str,
+    failed_sql: str,
+    safe_error_code: str,
+    safe_error_hint: str,
+) -> list[dict[str, Any]]:
+    """Prompt for controlled SQL self-repair using strictly sanitized error codes/hints."""
+    table_ref = (
+        f"{dataset.source_schema}.{dataset.source_table}"
+        if dataset.source_schema
+        else dataset.source_table
+    )
+    system = (
+        f"你是受控 SQL 修复器，目标方言：{dialect}。"
+        f"仅允许查询表 {table_ref} 的单条只读 SELECT 语句，明确列出所需列名，禁止 SELECT *。"
+        '只输出严格 JSON：{"sql": "SELECT ...", "explanation": "修复说明"}。'
+    )
+    ctx = {
+        "question": question,
+        "table": table_ref,
+        "dialect": dialect,
+        "columns": _schema_columns_summary(dataset),
+        "failed_sql": failed_sql,
+        "error_code": safe_error_code,
+        "error_hint": safe_error_hint,
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(ctx, ensure_ascii=False)},
+    ]

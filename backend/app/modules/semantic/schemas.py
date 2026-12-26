@@ -589,6 +589,7 @@ class UiDimensionEnumItem(BaseModel):
 
 
 class UiSemanticDimension(BaseModel):
+    recordId: str | None = None  # noqa: N815
     code: str
     name: str
     domain: str
@@ -607,10 +608,12 @@ class UiSemanticDimension(BaseModel):
     linkedMetrics: list[str] = Field(default_factory=list)  # noqa: N815
     owner: str = ""
     updatedAt: str = ""  # noqa: N815
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class UiBusinessRule(BaseModel):
     id: str
+    recordId: str | None = None  # noqa: N815
     name: str
     type: RuleType
     domain: str

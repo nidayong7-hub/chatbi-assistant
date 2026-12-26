@@ -11,6 +11,9 @@ import {
 import { Button } from "@/components/ui/button";
 import { TrustBadge } from "@/components/shared/trust-badge";
 import { useApp } from "@/components/providers/app-provider";
+import { parse, stringify } from "yaml";
+import { api, USE_MOCK } from "@/lib/api";
+import { formatSafeErrorForUser } from "@/lib/authz";
 import {
   generateSemanticYaml,
   parseSemanticYaml,
@@ -19,15 +22,56 @@ import {
   type YamlExportScopes,
 } from "@/lib/yaml-utils";
 import { cn, downloadTextFile } from "@/lib/utils";
+import type { SemanticDomainItem } from "@/types/contracts";
+
+function filterYamlByScopes(rawYaml: string, scopes: YamlExportScopes): string {
+  if (!rawYaml.trim()) return rawYaml;
+  if (scopes.metrics && scopes.dimensions && scopes.rules && scopes.goldenSqls) {
+    return rawYaml;
+  }
+  try {
+    const parsed = parse(rawYaml) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== "object") return rawYaml;
+    const next: Record<string, unknown> = {
+      version: parsed.version,
+      domain: parsed.domain,
+    };
+    if (!scopes.rules) {
+      delete next.business_rules;
+    } else if (Array.isArray(parsed.business_rules)) {
+      next.business_rules = parsed.business_rules;
+    }
+    if (Array.isArray(parsed.datasets)) {
+      next.datasets = parsed.datasets.map((ds) => {
+        if (!ds || typeof ds !== "object") return ds;
+        const copy: Record<string, unknown> = { ...(ds as Record<string, unknown>) };
+        if (!scopes.metrics) delete copy.metrics;
+        if (!scopes.dimensions) delete copy.dimensions;
+        if (!scopes.goldenSqls) delete copy.golden_sqls;
+        return copy;
+      });
+    }
+    return stringify(next, { lineWidth: 100 });
+  } catch {
+    return rawYaml;
+  }
+}
 
 export function YamlModal({
   open,
   onOpenChange,
+  domainCode = "sales",
+  domains = [],
+  onImported,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  domainCode?: string;
+  domains?: SemanticDomainItem[];
+  onImported?: () => void;
 }) {
   const {
+    canViewDevTrace,
     metrics,
     setMetrics,
     dimensions,
@@ -41,7 +85,7 @@ export function YamlModal({
   } = useApp();
 
   const [mode, setMode] = React.useState<"export" | "import">("export");
-  const [exportDomain, setExportDomain] = React.useState("all");
+  const [exportDomain, setExportDomain] = React.useState(USE_MOCK ? "all" : domainCode);
   const [scopes, setScopes] = React.useState<YamlExportScopes>({
     metrics: true,
     dimensions: true,
@@ -50,8 +94,33 @@ export function YamlModal({
   });
   const [importText, setImportText] = React.useState("");
   const [preview, setPreview] = React.useState<ParsedYamlPreview | null>(null);
+  const [liveExportYaml, setLiveExportYaml] = React.useState<string>("");
+  const [submitting, setSubmitting] = React.useState(false);
 
-  const yamlOutput = React.useMemo(
+  React.useEffect(() => {
+    if (!open || USE_MOCK) return;
+    setExportDomain(domainCode || domains[0]?.code || "sales");
+  }, [domainCode, domains, open]);
+
+  React.useEffect(() => {
+    if (!open || mode !== "export" || USE_MOCK) return;
+    const targetDomain = exportDomain && exportDomain !== "all" ? exportDomain : domainCode;
+    if (!targetDomain) return;
+    const controller = new AbortController();
+    setLiveExportYaml("");
+    api
+      .exportSemanticYaml(targetDomain, "json", controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) setLiveExportYaml(res.yaml_content);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        toast(formatSafeErrorForUser(err, canViewDevTrace, "导出 YAML 失败"));
+      });
+    return () => controller.abort();
+  }, [canViewDevTrace, domainCode, exportDomain, mode, open, toast]);
+
+  const localYamlOutput = React.useMemo(
     () =>
       generateSemanticYaml({
         domain: exportDomain,
@@ -63,6 +132,15 @@ export function YamlModal({
       }),
     [dimensions, exportDomain, goldenSqls, metrics, rules, scopes]
   );
+  const yamlOutput = React.useMemo(
+    () =>
+      !USE_MOCK
+        ? liveExportYaml
+          ? filterYamlByScopes(liveExportYaml, scopes)
+          : "# 正在加载所选主题域的 YAML 配置..."
+        : localYamlOutput,
+    [liveExportYaml, localYamlOutput, scopes]
+  );
 
   const handleParse = () => {
     if (!importText.trim()) {
@@ -72,8 +150,29 @@ export function YamlModal({
     setPreview(parseSemanticYaml(importText));
   };
 
-  const handleApply = () => {
+  const handleApply = async () => {
     if (!preview || preview.error) return;
+    if (!USE_MOCK) {
+      setSubmitting(true);
+      try {
+        const res = await api.importSemanticYaml({
+          yaml_content: importText,
+          dry_run: false,
+        });
+        toast(
+          `已导入域 ${res.domain_code}（新增 ${Object.values(res.created).reduce((a, b) => a + b, 0)} · 更新 ${Object.values(res.updated).reduce((a, b) => a + b, 0)}）`
+        );
+        onImported?.();
+        setPreview(null);
+        setImportText("");
+        onOpenChange(false);
+      } catch (err) {
+        toast(formatSafeErrorForUser(err, canViewDevTrace, "导入 YAML 失败"));
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
     const today = new Date().toISOString().slice(0, 10);
     if (preview.metrics.length > 0) {
       setMetrics((prev) => {
@@ -273,10 +372,20 @@ export function YamlModal({
                   onChange={(e) => setExportDomain(e.target.value)}
                   className="rounded-md border border-cb-border-strong bg-cb-surface px-2.5 py-1 text-[12.5px] outline-none"
                 >
-                  <option value="all">全部主题域</option>
-                  <option value="销售分析域">销售分析域</option>
-                  <option value="客户增长域">客户增长域</option>
-                  <option value="财务域">财务域</option>
+                  {!USE_MOCK && domains.length > 0 ? (
+                    domains.map((d) => (
+                      <option key={d.id} value={d.code}>
+                        {d.name} ({d.code})
+                      </option>
+                    ))
+                  ) : (
+                    <>
+                      <option value="all">全部主题域</option>
+                      <option value="销售分析域">销售分析域</option>
+                      <option value="客户增长域">客户增长域</option>
+                      <option value="财务域">财务域</option>
+                    </>
+                  )}
                 </select>
               </div>
 
@@ -382,10 +491,12 @@ export function YamlModal({
                 </Button>
                 <Button
                   size="sm"
+                  disabled={!USE_MOCK && !liveExportYaml}
                   onClick={() => {
+                    const fileTag = exportDomain || domainCode;
                     downloadTextFile(
                       yamlOutput,
-                      `chatbi-semantic-${exportDomain}.yaml`,
+                      `chatbi-semantic-${fileTag}.yaml`,
                       "text/yaml;charset=utf-8"
                     );
                     toast("已下载语义层 YAML 文件");
@@ -403,10 +514,10 @@ export function YamlModal({
               </Button>
               <Button
                 size="sm"
-                disabled={!preview || Boolean(preview.error)}
-                onClick={handleApply}
+                disabled={!preview || Boolean(preview.error) || submitting}
+                onClick={() => void handleApply()}
               >
-                确认合并并生效
+                {submitting ? "正在导入..." : "确认合并并生效"}
               </Button>
             </>
           )}

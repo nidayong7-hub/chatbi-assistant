@@ -189,6 +189,24 @@ class InterpretationEvent(BaseModel):
     spec: SemanticQuerySpec | None = None
 
 
+class ChartSpec(BaseModel):
+    """Auto-recommended chart configuration derived locally from result shape."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    chart_type: Literal["kpi", "bar", "line", "pie", "table"] = "table"
+    x_field: str | None = None
+    y_fields: list[str] = Field(default_factory=list)
+    reason: str = ""
+
+
+class StepTraceEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    event: Literal["step_trace"] = "step_trace"
+    step: dict[str, Any]
+
+
 class ResultEvent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -200,6 +218,7 @@ class ResultEvent(BaseModel):
     truncated: bool = False
     duration_ms: int = Field(ge=0)
     chart_hint: str | None = None
+    chart_spec: ChartSpec | None = None
 
 
 class AsyncJobEvent(BaseModel):
@@ -241,6 +260,7 @@ class DoneEvent(BaseModel):
 
 ChatSSEEvent = Annotated[
     StageEvent
+    | StepTraceEvent
     | ClarificationEvent
     | InterpretationEvent
     | ResultEvent

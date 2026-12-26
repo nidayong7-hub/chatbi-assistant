@@ -30,6 +30,9 @@ import type {
   BackendAuditTraceDetail,
   BackendAuditTraceStep,
   BusinessRule,
+  ChatFeedbackPayload,
+  ChatFeedbackResponse,
+  ChatMessageItem,
   ChatSessionItem,
   ChatSSEEvent,
   CreateDatasourcePayload,
@@ -47,9 +50,11 @@ import type {
   RecomputeRequest,
   RecomputeResponse,
   SemanticDimension,
+  SemanticDomainItem,
   SemanticFilter,
   SemanticMetric,
   SemanticQuerySpec,
+  SemanticWorkspaceResponse,
   SpanKind,
   TokenResponse,
   TraceSpan,
@@ -62,6 +67,8 @@ import type {
   Track1MetricKey,
   Track1RangeKey,
   UserProfile,
+  YamlExportJsonResponse,
+  YamlImportSummary,
 } from "@/types/contracts";
 
 export const API_BASE_URL =
@@ -192,11 +199,19 @@ function delay(ms: number) {
 // ============================================================================
 // Track 1 SemanticQuerySpec Builder (strictly aligns with nl2sql/contracts.py)
 // ============================================================================
+function formatYmd(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
 export function buildTrack1SemanticSpec(params: {
   metric: Track1MetricKey;
   range: Track1RangeKey;
   exclude: Track1ExcludeKey;
   dim: Track1DimKey;
+  now?: Date;
 }): SemanticQuerySpec {
   const metricCode = params.metric === "net_rev" ? "net_sales_rev" : "gmv_gross";
   const dimCol = params.dim === "city" ? "city_name" : "product_line";
@@ -210,25 +225,40 @@ export function buildTrack1SemanticSpec(params: {
     filters.push({ field: "order_type", op: "neq", value: "INTERNAL_SAMPLE" });
   }
 
+  const ref = params.now ?? new Date();
+  const prevMonthEnd = new Date(ref.getFullYear(), ref.getMonth(), 0);
+  const prevMonthStart = new Date(
+    prevMonthEnd.getFullYear(),
+    prevMonthEnd.getMonth(),
+    1
+  );
+  const threeMonthsAgoStart = new Date(
+    prevMonthEnd.getFullYear(),
+    prevMonthEnd.getMonth() - 2,
+    1
+  );
+  const q4Year = ref.getMonth() >= 9 ? ref.getFullYear() : ref.getFullYear() - 1;
+  const q4Start = new Date(q4Year, 9, 1);
+
   const timeRange =
     params.range === "last_month"
       ? {
           column: "order_date",
-          start: "2025-11-01",
-          end: "2025-11-30",
+          start: formatYmd(prevMonthStart),
+          end: formatYmd(prevMonthEnd),
           granularity: "month" as const,
         }
       : params.range === "last_3m"
       ? {
           column: "order_date",
-          start: "2025-09-01",
-          end: "2025-11-30",
+          start: formatYmd(threeMonthsAgoStart),
+          end: formatYmd(prevMonthEnd),
           granularity: "month" as const,
         }
       : {
           column: "order_date",
-          start: "2025-10-01",
-          end: "2025-11-30",
+          start: formatYmd(q4Start),
+          end: formatYmd(ref),
           granularity: "week" as const,
         };
 
@@ -769,7 +799,8 @@ export const api = {
   async createChatSession(
     params: {
       title?: string;
-      domain?: DomainKey;
+      domain?: DomainKey | string;
+      domain_id?: string;
       dataset_id?: string;
     },
     signal?: AbortSignal
@@ -786,6 +817,79 @@ export const api = {
       title: params.title ?? "新建演示会话",
       created_at: new Date().toISOString(),
     };
+  },
+
+  async getChatSessions(signal?: AbortSignal): Promise<ChatSessionItem[]> {
+    if (!USE_MOCK) {
+      return apiFetch<ChatSessionItem[]>("/chat/sessions", { signal });
+    }
+    return [
+      {
+        id: "sess-demo-001",
+        title: "华东销售分析会话",
+        created_at: new Date().toISOString(),
+      },
+    ];
+  },
+
+  async getChatMessages(
+    sessionId: string,
+    signal?: AbortSignal
+  ): Promise<ChatMessageItem[]> {
+    if (!USE_MOCK) {
+      return apiFetch<ChatMessageItem[]>(
+        `/chat/sessions/${encodeURIComponent(sessionId)}/messages`,
+        { signal }
+      );
+    }
+    return [];
+  },
+
+  async submitChatFeedback(
+    messageId: string,
+    payload: ChatFeedbackPayload
+  ): Promise<ChatFeedbackResponse> {
+    if (!USE_MOCK) {
+      return apiFetch<ChatFeedbackResponse>(
+        `/chat/messages/${encodeURIComponent(messageId)}/feedback`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }
+      );
+    }
+    return {
+      id: `fb-mock-${Date.now()}`,
+      user_id: DEMO_USER.id,
+      chat_message_id: messageId,
+      query_trace_id: payload.query_trace_id ?? null,
+      rating: payload.rating,
+      reason_code: payload.reason_code ?? null,
+      comment: payload.comment ?? null,
+      promoted_to_golden: false,
+      created_at: new Date().toISOString(),
+    };
+  },
+
+  async exportChatMessage(
+    messageId: string,
+    format: "csv" | "json" = "csv"
+  ): Promise<string> {
+    if (!USE_MOCK) {
+      const headers = new Headers();
+      if (accessTokenMemory) {
+        headers.set("Authorization", `Bearer ${accessTokenMemory}`);
+      }
+      const res = await fetch(
+        `${API_BASE_URL}/chat/messages/${encodeURIComponent(messageId)}/export?format=${format}`,
+        { headers, credentials: "include" }
+      );
+      if (!res.ok) {
+        throw new ApiError(res.status, safeStatusMessage(res.status));
+      }
+      return res.text();
+    }
+    return "";
   },
 
   // --- Chat Track 1 Recompute (/api/v1/chat/recompute) ---
@@ -810,6 +914,9 @@ export const api = {
     domain: DomainKey;
     question: string;
     anchoredTable?: string | null;
+    datasetRef?: string | null;
+    track?: "auto" | "track1_spec" | "track2_sql";
+    clarificationSelected?: boolean;
     simulateError?: boolean;
     includeDevFields?: boolean;
     signal?: AbortSignal;
@@ -859,6 +966,9 @@ export const api = {
             domain: params.domain,
             question: params.question,
             anchored_table: params.anchoredTable ?? undefined,
+            dataset_ref: params.datasetRef ?? undefined,
+            track: params.track ?? "auto",
+            clarification_selected: Boolean(params.clarificationSelected),
           }),
           signal: params.signal,
         }
@@ -883,6 +993,7 @@ export const api = {
       let buffer = "";
       let pendingCR = false;
       let sawValidDone = false;
+      let terminalError = false;
 
       const parseFrame = (chunk: string): ChatSSEEvent | null => {
         if (!chunk.trim()) return null;
@@ -902,6 +1013,7 @@ export const api = {
         try {
           parsed = JSON.parse(rawData) as Record<string, unknown>;
         } catch {
+          terminalError = true;
           return {
             event: "error",
             code: "SSE_PARSE_ERROR",
@@ -910,8 +1022,12 @@ export const api = {
           };
         }
         if (currentEvent === "done") {
-          const st = String(parsed.status ?? "");
-          if (!VALID_DONE_STATUSES.has(st)) {
+          const rawStatus = parsed.status;
+          if (
+            typeof rawStatus !== "string" ||
+            !VALID_DONE_STATUSES.has(rawStatus)
+          ) {
+            terminalError = true;
             return {
               event: "error",
               code: "SSE_INVALID_DONE",
@@ -936,6 +1052,10 @@ export const api = {
           for (const chunk of buffer.split("\n\n")) {
             const evt = parseFrame(chunk);
             if (evt) yield evt;
+            if (terminalError) {
+              await reader.cancel().catch(() => undefined);
+              return;
+            }
           }
           break;
         }
@@ -955,10 +1075,14 @@ export const api = {
         for (const chunk of parts) {
           const evt = parseFrame(chunk);
           if (evt) yield evt;
+          if (terminalError) {
+            await reader.cancel().catch(() => undefined);
+            return;
+          }
         }
       }
 
-      if (!sawValidDone && !params.signal?.aborted) {
+      if (!sawValidDone && !terminalError && !params.signal?.aborted) {
         yield {
           event: "error",
           code: "SSE_INCOMPLETE_STREAM",
@@ -1339,14 +1463,75 @@ export const api = {
   },
 
   // --- Semantic Layer (/api/v1/semantic/*) ---
-  async getSemanticBundle(): Promise<{
+  async getSemanticDomains(
+    signal?: AbortSignal
+  ): Promise<SemanticDomainItem[]> {
+    if (!USE_MOCK) {
+      return apiFetch<SemanticDomainItem[]>("/semantic/domains", { signal });
+    }
+    return [
+      {
+        id: "dom-sales",
+        code: "sales",
+        name: "销售分析域",
+        description: "区域销售与经营分析",
+        egress_dlp_level: "L1",
+        no_egress: false,
+        is_active: true,
+      },
+      {
+        id: "dom-finance",
+        code: "finance",
+        name: "财务域",
+        description: "高敏财务域",
+        egress_dlp_level: "L3",
+        no_egress: true,
+        is_active: true,
+      },
+    ];
+  },
+
+  async getSemanticWorkspace(
+    domainCode: string,
+    signal?: AbortSignal
+  ): Promise<SemanticWorkspaceResponse> {
+    if (!USE_MOCK) {
+      return apiFetch<SemanticWorkspaceResponse>(
+        `/semantic/workspace/${encodeURIComponent(domainCode)}`,
+        { signal }
+      );
+    }
+    return {
+      domain: {
+        id: `dom-${domainCode}`,
+        code: domainCode,
+        name: domainCode === "finance" ? "财务域" : "销售分析域",
+        description: "",
+        egress_dlp_level: domainCode === "finance" ? "L3" : "L1",
+        no_egress: domainCode === "finance",
+        is_active: true,
+      },
+      metrics: INITIAL_METRICS,
+      dimensions: INITIAL_DIMENSIONS,
+      rules: INITIAL_RULES,
+      goldenSqls: INITIAL_GOLDEN_SQLS,
+    };
+  },
+
+  async getSemanticBundle(domainCode = "sales"): Promise<{
     metrics: SemanticMetric[];
     dimensions: SemanticDimension[];
     rules: BusinessRule[];
     goldenSqls: GoldenSqlItem[];
   }> {
     if (!USE_MOCK) {
-      return apiFetch("/semantic/bundle");
+      const ws = await api.getSemanticWorkspace(domainCode);
+      return {
+        metrics: ws.metrics,
+        dimensions: ws.dimensions,
+        rules: ws.rules,
+        goldenSqls: ws.goldenSqls,
+      };
     }
     return {
       metrics: INITIAL_METRICS,
@@ -1354,6 +1539,80 @@ export const api = {
       rules: INITIAL_RULES,
       goldenSqls: INITIAL_GOLDEN_SQLS,
     };
+  },
+
+  async exportSemanticYaml(
+    domainCode: string,
+    format: "json" | "yaml" = "json",
+    signal?: AbortSignal
+  ): Promise<YamlExportJsonResponse> {
+    if (!USE_MOCK) {
+      return apiFetch<YamlExportJsonResponse>(
+        `/semantic/yaml/export?domain_code=${encodeURIComponent(domainCode)}&format=${format}`,
+        { signal }
+      );
+    }
+    return { domain_code: domainCode, yaml_content: "", counts: {} };
+  },
+
+  async importSemanticYaml(payload: {
+    yaml_content: string;
+    default_datasource_id?: string;
+    dry_run?: boolean;
+  }): Promise<YamlImportSummary> {
+    return apiFetch<YamlImportSummary>("/semantic/yaml/import", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateSemanticDimension(
+    dimensionId: string,
+    payload: {
+      name?: string;
+      description?: string;
+      metadata_json?: Record<string, unknown>;
+      is_active?: boolean;
+    }
+  ): Promise<Record<string, unknown>> {
+    return apiFetch<Record<string, unknown>>(
+      `/semantic/dimensions/${encodeURIComponent(dimensionId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  async updateSemanticRule(
+    ruleId: string,
+    payload: {
+      is_active?: boolean;
+      title?: string;
+      rule_text?: string;
+      metadata_json?: Record<string, unknown>;
+    }
+  ): Promise<Record<string, unknown>> {
+    return apiFetch<Record<string, unknown>>(
+      `/semantic/rules/${encodeURIComponent(ruleId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  async verifyGoldenSql(
+    goldenSqlId: string,
+    isVerified = true
+  ): Promise<Record<string, unknown>> {
+    return apiFetch<Record<string, unknown>>(
+      `/semantic/golden-sqls/${encodeURIComponent(goldenSqlId)}/verify`,
+      {
+        method: "POST",
+        body: JSON.stringify({ is_verified: isVerified }),
+      }
+    );
   },
 
   // --- Feedback & Eval (/api/v1/eval/*) ---

@@ -221,6 +221,8 @@ export function ChatWorkbench() {
         simulateError?: boolean;
         overrideDomain?: DomainKey;
         overrideTable?: string | null;
+        datasetRef?: string | null;
+        clarificationSelected?: boolean;
       }
     ) => {
       const q = question.trim();
@@ -267,6 +269,8 @@ export function ChatWorkbench() {
           domain: activeDom,
           question: q,
           anchoredTable: activeTbl,
+          datasetRef: opts?.datasetRef,
+          clarificationSelected: opts?.clarificationSelected,
           simulateError: opts?.simulateError,
           includeDevFields: canViewDevTrace,
           signal: controller.signal,
@@ -894,11 +898,18 @@ export function ChatWorkbench() {
                                 variant="outline"
                                 size="sm"
                                 className="border-cb-primary-border bg-white text-cb-primary hover:bg-blue-50"
-                                onClick={() =>
-                                  runLiveAsk(
-                                    `${msg.question}（确认口径：${opt.label} / ${opt.value}）`
-                                  )
-                                }
+                                onClick={() => {
+                                  const dsMatch = opt.value.match(
+                                    /^使用数据集\s+([^\s：:]+)[：:]/
+                                  );
+                                  void runLiveAsk(
+                                    `${msg.question}（确认口径：${opt.label} / ${opt.value}）`,
+                                    {
+                                      clarificationSelected: true,
+                                      datasetRef: dsMatch ? dsMatch[1] : undefined,
+                                    }
+                                  );
+                                }}
                               >
                                 {opt.label}
                               </Button>

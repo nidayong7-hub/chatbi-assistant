@@ -684,3 +684,16 @@ async def test_hybrid_search_dual_channel_recalls_vector_only_match(
     assert resp.status_code == 200
     hits = resp.json()["hits"]
     assert any(h["code"] == "vec_only_target" and h["match_source"] == "vector" for h in hits)
+
+
+def test_embedding_columns_expose_native_pgvector_cosine_distance() -> None:
+    from app.db.models.semantic import GoldenSQL
+    from sqlalchemy.dialects import postgresql
+
+    pg = postgresql.dialect()
+    vec = [0.0] * 1536
+    for model_cls in (Dataset, Metric, GoldenSQL):
+        expr = model_cls.embedding.cosine_distance(vec)
+        compiled = str(expr.compile(dialect=pg))
+        assert "<=>" in compiled
+        assert "CAST(" not in compiled

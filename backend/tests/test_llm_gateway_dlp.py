@@ -593,3 +593,165 @@ async def test_gateway_auto_loads_db_no_egress_and_audits_all_error_paths(
     assert any(s.status == "blocked" for s in steps)
     assert any(s.error_code == "LLM_INVALID_RESPONSE" for s in steps)
     assert any(s.error_code == "LLM_SCHEMA_VALIDATION_FAILED" for s in steps)
+
+
+def test_dlp_blocks_chinese_non_indicator_json_detail_rows() -> None:
+    dlp = EnterpriseEgressDLP()
+    cn_rows = json.dumps(
+        [
+            {"姓名": "张三", "城市": "上海", "消费金额": 328.5},
+            {"姓名": "李四", "城市": "北京", "消费金额": 512.0},
+        ],
+        ensure_ascii=False,
+    )
+    with pytest.raises(EgressBlockedError) as exc:
+        dlp.sanitize_and_authorize(
+            provider="mock",
+            model_name="m",
+            dlp_level="L1",
+            messages=[{"role": "user", "content": f"客户数据：{cn_rows}"}],
+        )
+    assert "RAW_DETAIL_ROWS_BLOCKED" in exc.value.matched_rules
+
+
+async def test_gateway_full_path_audit_no_trace_id_policy_error_and_single_final_step(
+    db_session: AsyncSession,
+    test_settings: Settings,
+    seeded_users: dict[str, dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.errors import ServiceUnavailableError
+
+    mock_ok = MockTestProvider(default_content='{"metric": "net_rev", "dimension": "region"}')
+    gw = LLMGateway(settings=test_settings, session=db_session, provider=mock_ok)
+
+    # 1. No trace_id passed -> auto-creates QueryTrace and persists BOTH audit & step
+    res_no_trace = await gw.chat_completion(
+        messages=[{"role": "user", "content": "查净营收"}],
+        request_id="req-auto-trace-001",
+    )
+    assert res_no_trace.audit_id is not None
+    assert res_no_trace.trace_step_id is not None
+    assert res_no_trace.query_trace_id is not None
+    auto_audit = (
+        await db_session.execute(
+            select(LLMEgressAudit).where(LLMEgressAudit.request_id == "req-auto-trace-001")
+        )
+    ).scalar_one()
+    auto_steps = (
+        (
+            await db_session.execute(
+                select(QueryTraceStep).where(
+                    QueryTraceStep.query_trace_id == res_no_trace.query_trace_id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert auto_audit.query_trace_id == res_no_trace.query_trace_id
+    assert len(auto_steps) == 1
+    assert auto_steps[0].status == "ok"
+
+    # 2. Structured JSON validation failure -> EXACTLY ONE step with status="error" (no "ok"!)
+    bad_schema_provider = MockTestProvider(default_content='{"metric": "only_metric"}')
+    gw_bad_schema = LLMGateway(
+        settings=test_settings, session=db_session, provider=bad_schema_provider
+    )
+    with pytest.raises(LLMProviderError) as exc_sv:
+        await gw_bad_schema.structured_json(
+            response_model=_PlanOutput,
+            messages=[{"role": "user", "content": "规划查询"}],
+            request_id="req-single-step-sv",
+        )
+    assert exc_sv.value.code == "LLM_SCHEMA_VALIDATION_FAILED"
+    sv_audits = (
+        (
+            await db_session.execute(
+                select(LLMEgressAudit).where(LLMEgressAudit.request_id == "req-single-step-sv")
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(sv_audits) == 1
+    assert sv_audits[0].query_trace_id is not None
+    sv_steps = (
+        (
+            await db_session.execute(
+                select(QueryTraceStep).where(
+                    QueryTraceStep.query_trace_id == sv_audits[0].query_trace_id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(sv_steps) == 1
+    assert sv_steps[0].status == "error"
+    assert sv_steps[0].error_code == "LLM_SCHEMA_VALIDATION_FAILED"
+
+    # 3. Invalid LLMRequest parameters -> dual-table audit with status="error"
+    with pytest.raises(LLMProviderError) as exc_req:
+        await gw.chat_completion(
+            messages=[{"role": "user", "content": "参数异常"}],
+            temperature=9.9,
+            request_id="req-invalid-params",
+        )
+    assert exc_req.value.code == "INVALID_LLM_REQUEST"
+    inv_audit = (
+        await db_session.execute(
+            select(LLMEgressAudit).where(LLMEgressAudit.request_id == "req-invalid-params")
+        )
+    ).scalar_one()
+    inv_steps = (
+        (
+            await db_session.execute(
+                select(QueryTraceStep).where(
+                    QueryTraceStep.query_trace_id == inv_audit.query_trace_id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert inv_audit.allowed is False
+    assert len(inv_steps) == 1
+    assert inv_steps[0].status == "error"
+    assert inv_steps[0].error_code == "INVALID_LLM_REQUEST"
+
+    # 4. DB policy load failure -> fail-closed + dual-table audit with zero raw plaintext
+    async def _boom(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("db connection lost")
+
+    monkeypatch.setattr(gw, "_load_db_policy", _boom)
+    secret_prompt = "secret_value_should_never_persist_12345"
+    with pytest.raises(ServiceUnavailableError) as exc_pol:
+        await gw.chat_completion(
+            messages=[{"role": "user", "content": secret_prompt}],
+            request_id="req-policy-boom",
+        )
+    assert exc_pol.value.code == "DLP_POLICY_LOAD_FAILED"
+    pol_audit = (
+        await db_session.execute(
+            select(LLMEgressAudit).where(LLMEgressAudit.request_id == "req-policy-boom")
+        )
+    ).scalar_one()
+    pol_steps = (
+        (
+            await db_session.execute(
+                select(QueryTraceStep).where(
+                    QueryTraceStep.query_trace_id == pol_audit.query_trace_id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert pol_audit.allowed is False
+    assert "DLP_POLICY_LOAD_FAILED" in pol_audit.matched_rules_json
+    assert secret_prompt not in (pol_audit.block_reason or "")
+    assert len(pol_steps) == 1
+    assert pol_steps[0].status == "error"
+    assert pol_steps[0].error_code == "DLP_POLICY_LOAD_FAILED"
+    assert pol_steps[0].messages_json is None

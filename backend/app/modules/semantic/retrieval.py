@@ -283,7 +283,7 @@ async def _pg_dual_channel_datasets(
             collected[ds.id] = (ds, t_score, 0.0)
 
     # Channel 2: pgvector cosine Top-K (INDEPENDENT of text channel!)
-    if q_vec is not None:
+    if q_vec is not None and len(q_vec) == 1536:
         dist_expr = Dataset.embedding.cosine_distance(q_vec)
         vec_stmt = (
             _base_filter(select(Dataset, dist_expr.label("dist")))

@@ -16,6 +16,42 @@ from app.modules.llm_gateway.contracts import (
 )
 
 # ---------------------------------------------------------------------------
+# Zero-width & full-width normalization (defeats obfuscated PII bypasses)
+# ---------------------------------------------------------------------------
+_ZERO_WIDTH_CHARS: frozenset[str] = frozenset(
+    {"\u200b", "\u200c", "\u200d", "\u200e", "\u200f", "\u2060", "\ufeff", "\u00ad"}
+)
+
+# Map full-width digits and ASCII punctuation (U+FF01..U+FF5E -> U+0021..U+007E, U+3000 -> space)
+_FULLWIDTH_OFFSET = 0xFEE0
+
+
+def _normalize_char(ch: str) -> str:
+    code = ord(ch)
+    if 0xFF01 <= code <= 0xFF5E:
+        return chr(code - _FULLWIDTH_OFFSET)
+    if code == 0x3000:
+        return " "
+    return ch
+
+
+def _normalize_with_span_map(text: str) -> tuple[str, list[tuple[int, int]]]:
+    """Strip zero-width chars and fold full-width ASCII while tracking original indices."""
+    norm_chars: list[str] = []
+    spans: list[tuple[int, int]] = []
+    for idx, ch in enumerate(text):
+        if ch in _ZERO_WIDTH_CHARS:
+            continue
+        norm_chars.append(_normalize_char(ch))
+        spans.append((idx, idx + 1))
+    return "".join(norm_chars), spans
+
+
+def _normalize_plain(text: str) -> str:
+    return "".join(_normalize_char(ch) for ch in text if ch not in _ZERO_WIDTH_CHARS)
+
+
+# ---------------------------------------------------------------------------
 # Hard-block patterns (raw DB error stack traces & internal engine errors)
 # ---------------------------------------------------------------------------
 _DB_ERROR_STACK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -52,26 +88,60 @@ _PEM_KEY_RE = re.compile(
     re.DOTALL,
 )
 _DSN_RE = re.compile(
-    r"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|"
-    r"clickhouse|mssql|oracle|snowflake|starrocks|doris)(?:\+\w+)?://[^\s\"'<>)\]}]+",
+    r"(?:jdbc:)?\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|"
+    r"clickhouse|mssql|sqlserver|oracle|snowflake|starrocks|doris)(?:\+\w+)?://[^\s\"'<>)\]}]+",
     re.IGNORECASE,
 )
 _BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._\-~+/]+=*", re.IGNORECASE)
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_\-]{6,}\.eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\b")
 _API_KEY_RE = re.compile(
-    r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{12,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,})\b"
+    r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{12,}|"
+    r"AKIA[0-9A-Z]{16}|"
+    r"ASIA[0-9A-Z]{16}|"
+    r"ghp_[A-Za-z0-9]{20,}|"
+    r"glpat-[A-Za-z0-9_\-]{12,}|"
+    r"xox[baprs]-[A-Za-z0-9\-]{10,})\b"
 )
 _KV_SECRET_RE = re.compile(
     r"(?i)(?P<prefix>\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|"
     r"refresh[_-]?token|client[_-]?secret|dsn|auth[_-]?token|token|private[_-]?key|"
-    r"db[_-]?password)\b\s*[:=]\s*)"
+    r"db[_-]?password|aws[_-]?secret[_-]?access[_-]?key|aws[_-]?access[_-]?key[_-]?id|"
+    r"aws[_-]?session[_-]?token)\b\s*[:=]\s*)"
     r"(?P<quote>['\"]?)(?P<value>[^\s'\",;}]+)(?P=quote)"
 )
+
+# PII patterns run on zero-width-stripped, full-width-folded text!
 _CN_ID_CARD_RE = re.compile(
-    r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)"
+    r"(?<!\d)[1-9]\d{5}[\-\s]?(?:19|20)\d{2}[\-\s]?(?:0[1-9]|1[0-2])[\-\s]?"
+    r"(?:0[1-9]|[12]\d|3[01])[\-\s]?\d{3}[\dXx](?!\d)"
 )
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
-_CN_PHONE_RE = re.compile(r"(?<!\d)(?:\+?86[\-\s]?)?1[3-9]\d{9}(?!\d)")
-_BANK_CARD_RE = re.compile(r"(?<!\d)(?:4|5|6|3)\d{15,18}(?!\d)")
+_OBFUSCATED_EMAIL_RE = re.compile(
+    r"\b[A-Za-z0-9._%+\-]+"
+    r"(?:\s*(?:@|\[at\]|\(at\))\s*)"
+    r"[A-Za-z0-9.\-]+"
+    r"(?:\s*(?:\.|\[dot\]|\(dot\))\s*)"
+    r"[A-Za-z]{2,}\b",
+    re.IGNORECASE,
+)
+_CN_PHONE_RE = re.compile(r"(?<!\d)(?:\+?86[\-\s.]?)?1[3-9](?:[\-\s.]?\d){9}(?!\d)")
+_BANK_CARD_RE = re.compile(r"(?<!\d)(?:4|5|6|3)(?:[\-\s]?\d){15,18}(?!\d)")
+_IPV6_RE = re.compile(
+    r"(?<![0-9a-fA-F:])(?:"
+    r"(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|"
+    r"(?:[0-9a-fA-F]{1,4}:){1,7}:|"
+    r"(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|"
+    r"(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|"
+    r"(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|"
+    r"(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|"
+    r"(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|"
+    r"[0-9a-fA-F]{1,4}:(?:(?::[0-9a-fA-F]{1,4}){1,6})|"
+    r"::(?:[fF]{4}(?::0{1,4})?:)?(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}"
+    r"(?:25[0-5]|2[0-4]\d|1?\d?\d)|"
+    r"::(?:[0-9a-fA-F]{1,4}:){0,5}[0-9a-fA-F]{1,4}|"
+    r"::1"
+    r")(?![0-9a-fA-F:])"
+)
 _IPV4_RE = re.compile(
     r"(?<!\d)(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}"
     r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?!\d)"
@@ -86,6 +156,7 @@ _CREDENTIAL_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("pem_private_key", _PEM_KEY_RE),
     ("dsn", _DSN_RE),
     ("bearer_token", _BEARER_RE),
+    ("jwt", _JWT_RE),
     ("api_key", _API_KEY_RE),
 )
 
@@ -93,37 +164,73 @@ _PII_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("id_card", _CN_ID_CARD_RE),
     ("bank_card", _BANK_CARD_RE),
     ("email", _EMAIL_RE),
+    ("obfuscated_email", _OBFUSCATED_EMAIL_RE),
     ("phone", _CN_PHONE_RE),
+    ("ipv6", _IPV6_RE),
     ("ipv4", _IPV4_RE),
     ("internal_host", _INTERNAL_HOST_RE),
 )
 
-_ROW_INDICATOR_KEYS: frozenset[str] = frozenset(
+# Record-level PII / unique-identifier keys forbidden even inside L2/L3 summaries
+_RECORD_PII_KEYS: frozenset[str] = frozenset(
     {
         "order_id",
         "user_id",
         "customer_id",
         "member_id",
+        "buyer_id",
+        "account_id",
+        "transaction_id",
+        "txn_id",
         "phone",
         "mobile",
+        "tel",
         "email",
         "id_card",
+        "identity_no",
         "bank_card",
+        "card_no",
+        "salary",
+        "address",
+        "home_address",
+        "customer_phone",
+        "customer_name",
+        "real_name",
+    }
+)
+
+_ROW_INDICATOR_KEYS: frozenset[str] = _RECORD_PII_KEYS | frozenset(
+    {
         "gmv",
         "gmv_amount",
         "net_rev",
         "net_revenue",
         "amount",
         "price",
-        "salary",
-        "address",
+        "refund_amount",
         "pay_date",
+        "order_date",
+        "created_at",
         "order_status",
-        "customer_phone",
     }
 )
 
-_JSON_ARRAY_RE = re.compile(r"\[\s*\{.*?\}\s*(?:,\s*\{.*?\}\s*)+\]", re.DOTALL)
+_SCHEMA_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "column",
+        "type",
+        "data_type",
+        "role",
+        "comment",
+        "description",
+        "nullable",
+    }
+)
+
+_JSON_ARRAY_RE = re.compile(r"\[\s*\{.*?\}\s*(?:,\s*\{.*?\}\s*)*\]", re.DOTALL)
+_JSON_OBJECT_RE = re.compile(r"\{[^{}]{2,2000}\}")
+_CSV_HEADER_TOKEN_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 
 
 def _canonical_sha256(payload: Any) -> str:
@@ -139,27 +246,85 @@ def _normalize_table_set(values: Any) -> set[str]:
     return {str(v).strip().strip('"`').lower() for v in values if str(v).strip()}
 
 
+def _looks_like_schema_object(item: dict[str, Any]) -> bool:
+    keys = {str(k).lower() for k in item}
+    return bool(keys) and keys.issubset(_SCHEMA_KEYS)
+
+
 def _looks_like_schema_list(items: list[dict[str, Any]]) -> bool:
-    """Distinguish column schema descriptors from raw business detail rows."""
-    schema_keys = {
-        "name",
-        "column",
-        "type",
-        "data_type",
-        "role",
-        "comment",
-        "description",
-        "nullable",
-    }
-    for item in items:
-        keys = {str(k).lower() for k in item}
-        if not keys or not keys.issubset(schema_keys):
-            return False
-    return True
+    return bool(items) and all(_looks_like_schema_object(item) for item in items)
 
 
-def _detect_raw_rows_in_text(text: str) -> bool:
-    """Heuristically detect serialized business detail row dumps inside outbound text."""
+def _object_has_record_pii_keys(item: dict[str, Any]) -> bool:
+    return bool({str(k).lower() for k in item} & _RECORD_PII_KEYS)
+
+
+def _object_looks_like_detail_row(item: dict[str, Any]) -> bool:
+    if _looks_like_schema_object(item):
+        return False
+    keys = {str(k).lower() for k in item}
+    if keys & _RECORD_PII_KEYS:
+        return True
+    if len(keys & _ROW_INDICATOR_KEYS) >= 2:
+        return True
+    # Single row with indicator key + non-type/non-metadata scalar value
+    return bool(keys & _ROW_INDICATOR_KEYS) and len(keys) >= 2
+
+
+def _detect_csv_rows(text: str) -> bool:
+    """Detect CSV-formatted business detail rows (header + >=1 row, or >=3 uniform CSV rows)."""
+    raw_lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(raw_lines) < 2:
+        return False
+
+    run: list[list[str]] = []
+    for line in raw_lines:
+        if "," not in line or line.startswith("{") or line.startswith("[") or line.startswith("|"):
+            if _is_csv_row_run(run):
+                return True
+            run = []
+            continue
+        cells = [c.strip().strip('"').strip("'") for c in line.split(",")]
+        if len(cells) >= 2:
+            if run and len(cells) != len(run[-1]):
+                if _is_csv_row_run(run):
+                    return True
+                run = [cells]
+            else:
+                run.append(cells)
+        else:
+            if _is_csv_row_run(run):
+                return True
+            run = []
+    return _is_csv_row_run(run)
+
+
+def _is_csv_row_run(run: list[list[str]]) -> bool:
+    if len(run) < 2:
+        return False
+    header = run[0]
+    col_count = len(header)
+    if col_count < 2:
+        return False
+    header_lower = {c.lower() for c in header}
+    if (
+        all(_CSV_HEADER_TOKEN_RE.match(c) for c in header)
+        and (header_lower & _ROW_INDICATOR_KEYS)
+        and len(run) >= 2
+    ):
+        return True
+    # Three or more rows with >= 3 uniform comma-separated columns and non-empty cells
+    return (
+        col_count >= 3
+        and len(run) >= 3
+        and all(all(cell != "" for cell in row) for row in run)
+        and bool(header_lower & _ROW_INDICATOR_KEYS or any(c.isdigit() for c in run[1]))
+    )
+
+
+def _detect_raw_rows_in_text(text: str, *, allow_aggregated: bool = False) -> bool:
+    """Detect business detail rows in JSON arrays, single JSON objects, JSONL, CSV, or MD."""
+    # 1. JSON arrays of objects (including single-element arrays)
     for match in _JSON_ARRAY_RE.finditer(text):
         snippet = match.group(0)
         try:
@@ -168,30 +333,142 @@ def _detect_raw_rows_in_text(text: str) -> bool:
             continue
         if (
             isinstance(parsed, list)
-            and len(parsed) >= 2
+            and parsed
             and all(isinstance(row, dict) for row in parsed)
+            and not _looks_like_schema_list(parsed)
         ):
-            if _looks_like_schema_list(parsed):
+            if allow_aggregated:
+                # Even in L2/L3 aggregated summaries, record-level PII/unique IDs are forbidden
+                if any(_object_has_record_pii_keys(row) for row in parsed):
+                    return True
                 continue
             all_keys = {str(k).lower() for row in parsed for k in row}
             if all_keys & _ROW_INDICATOR_KEYS or len(parsed) >= 3:
                 return True
 
-    # Markdown table with header + separator + >= 2 data rows
+    # 2. Single-row JSON objects & JSONL
+    json_objs_on_lines: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not (stripped.startswith("{") and stripped.endswith("}")):
+            if len(json_objs_on_lines) >= 2 and not _looks_like_schema_list(json_objs_on_lines):
+                if allow_aggregated:
+                    if any(_object_has_record_pii_keys(obj) for obj in json_objs_on_lines):
+                        return True
+                else:
+                    return True
+            json_objs_on_lines = []
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            json_objs_on_lines = []
+            continue
+        if isinstance(obj, dict):
+            json_objs_on_lines.append(obj)
+            if allow_aggregated and _object_has_record_pii_keys(obj):
+                return True
+            if not allow_aggregated and _object_looks_like_detail_row(obj):
+                return True
+    if len(json_objs_on_lines) >= 2 and not _looks_like_schema_list(json_objs_on_lines):
+        if allow_aggregated:
+            if any(_object_has_record_pii_keys(obj) for obj in json_objs_on_lines):
+                return True
+        else:
+            return True
+
+    # 3. Embedded single JSON object inside prose (e.g. "明细: {\"order_id\":\"O1\",\"amount\":9}")
+    for match in _JSON_OBJECT_RE.finditer(text):
+        snippet = match.group(0)
+        try:
+            obj = json.loads(snippet)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            if allow_aggregated and _object_has_record_pii_keys(obj):
+                return True
+            if not allow_aggregated and _object_looks_like_detail_row(obj):
+                return True
+
+    # 4. CSV rows
+    if _detect_csv_rows(text):
+        if not allow_aggregated:
+            return True
+        # Check header for record-level PII keys even when aggregated
+        for line in text.splitlines():
+            tokens = {t.strip().strip('"').lower() for t in line.split(",")}
+            if tokens & _RECORD_PII_KEYS:
+                return True
+
+    # 5. Markdown table with header + separator + >= 1 data row
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     pipe_run = 0
     has_sep = False
+    header_tokens: set[str] = set()
     for line in lines:
         if line.startswith("|") and line.endswith("|") and line.count("|") >= 3:
+            if pipe_run == 0:
+                header_tokens = {c.strip().lower() for c in line.strip("|").split("|")}
             pipe_run += 1
             if re.fullmatch(r"\|[\s:|\-]+\|", line):
                 has_sep = True
-            if has_sep and pipe_run >= 4:
-                return True
+            if has_sep and pipe_run >= 3:
+                if not allow_aggregated:
+                    return True
+                if header_tokens & _RECORD_PII_KEYS:
+                    return True
         else:
             pipe_run = 0
             has_sep = False
+            header_tokens = set()
     return False
+
+
+def _replace_normalized_pattern(
+    text: str,
+    pattern: re.Pattern[str],
+    placeholder_fn: Any,
+    category: str,
+) -> str:
+    """Match pattern on zero-width-stripped + full-width-folded text, replace spans in orig."""
+    norm, spans = _normalize_with_span_map(text)
+    if not norm:
+        return text
+    matches = list(pattern.finditer(norm))
+    if not matches:
+        return text
+
+    # Build non-overlapping original-text spans to replace right-to-left
+    replacements: list[tuple[int, int, str]] = []
+    last_end = -1
+    for m in matches:
+        n_start, n_end = m.start(), m.end()
+        if n_start < last_end or n_start >= len(spans) or n_end - 1 >= len(spans):
+            continue
+        o_start = spans[n_start][0]
+        o_end = spans[n_end - 1][1]
+        raw_canonical = m.group(0)
+        token = str(placeholder_fn(raw_canonical, category))
+        replacements.append((o_start, o_end, token))
+        last_end = n_end
+
+    if not replacements:
+        return text
+    out = text
+    for o_start, o_end, token in reversed(replacements):
+        out = out[:o_start] + token + out[o_end:]
+    return out
+
+
+def _collect_strings(value: Any, out: list[str]) -> None:
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, list):
+        for item in value:
+            _collect_strings(item, out)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _collect_strings(item, out)
 
 
 @dataclass
@@ -241,11 +518,11 @@ class EnterpriseEgressDLP(EgressDLP):
         )
         referenced_tables = _normalize_table_set(metadata.get("referenced_tables"))
         if no_egress_tables and referenced_tables:
+            no_egress_bare = {nt.split(".")[-1] for nt in no_egress_tables}
             overlap = sorted(
                 t
                 for t in referenced_tables
-                if t in no_egress_tables
-                or t.split(".")[-1] in {nt.split(".")[-1] for nt in no_egress_tables}
+                if t in no_egress_tables or t.split(".")[-1] in no_egress_bare
             )
             if overlap:
                 raise EgressBlockedError(
@@ -255,20 +532,22 @@ class EnterpriseEgressDLP(EgressDLP):
                 )
 
     def _check_raw_rows_metadata(self, metadata: dict[str, Any], dlp_level: DlpLevel) -> bool:
-        """Return True if aggregated summary data is explicitly approved for this call."""
-        is_agg = bool(metadata.get("is_aggregated_summary")) and dlp_level in ("L2", "L3")
-        is_approved_l3 = bool(metadata.get("approved_zdr")) and dlp_level == "L3"
+        """Strictly forbid raw business detail rows across ALL DLP levels (including L3).
+
+        Returns True only when metadata explicitly marks an aggregated summary under L2/L3.
+        """
         has_raw = any(
             bool(metadata.get(k))
             for k in ("contains_raw_rows", "has_detail_rows", "row_data_present", "raw_rows")
         )
-        if has_raw and not is_approved_l3:
+        if has_raw:
             raise EgressBlockedError(
-                "Raw business detail rows are strictly forbidden from leaving the network",
+                "Raw business detail rows are strictly forbidden from leaving the network "
+                "(no L3 exception)",
                 dlp_level=dlp_level,
                 matched_rules=["RAW_DETAIL_ROWS_BLOCKED"],
             )
-        return is_agg or is_approved_l3
+        return bool(metadata.get("is_aggregated_summary")) and dlp_level in ("L2", "L3")
 
     def _redact_string(
         self,
@@ -279,7 +558,7 @@ class EnterpriseEgressDLP(EgressDLP):
         placeholder_counts: dict[str, int],
         matched_rules: set[str],
         dlp_level: DlpLevel,
-        allow_agg_or_l3: bool,
+        allow_aggregated: bool,
         skip_row_detection: bool,
         extra_sensitive_values: list[str],
     ) -> str:
@@ -294,12 +573,11 @@ class EnterpriseEgressDLP(EgressDLP):
                     )
                 matched_rules.add(rule_name)
 
-        # 2. Hard-block embedded business detail row dumps
+        # 2. Hard-block embedded business detail row dumps (NO L3 raw-row exception!)
         if (
             self._block_on_raw_rows
-            and not allow_agg_or_l3
             and not skip_row_detection
-            and _detect_raw_rows_in_text(text)
+            and _detect_raw_rows_in_text(text, allow_aggregated=allow_aggregated)
         ):
             raise EgressBlockedError(
                 "Detected business detail rows in outbound payload (blocked under DLP policy)",
@@ -320,7 +598,7 @@ class EnterpriseEgressDLP(EgressDLP):
 
         out = text
 
-        # 3. Credentials / DSNs / API keys / private keys
+        # 3. Credentials / DSNs / JWTs / API keys / private keys
         for category, pat in _CREDENTIAL_RULES:
             if pat.search(out):
                 if self._block_on_credentials:
@@ -352,13 +630,9 @@ class EnterpriseEgressDLP(EgressDLP):
 
             out = _KV_SECRET_RE.sub(_kv_replace, out)
 
-        # 4. PII / Internal Network Identifiers
+        # 4. PII / Internal Network Identifiers (zero-width + full-width aware!)
         for category, pat in _PII_RULES:
-
-            def _pii_replace(match: re.Match[str], cat: str = category) -> str:
-                return _placeholder_for(match.group(0), cat)
-
-            out = pat.sub(_pii_replace, out)
+            out = _replace_normalized_pattern(out, pat, _placeholder_for, category)
 
         # 5. Caller-provided sensitive entity values (e.g. no_egress dimension literals)
         for sensitive in extra_sensitive_values:
@@ -366,15 +640,20 @@ class EnterpriseEgressDLP(EgressDLP):
                 token = _placeholder_for(sensitive, "sensitive_entity")
                 out = out.replace(sensitive, token)
 
-        # 6. Defense-in-depth post-scan: fail-closed if anything slipped through
+        # 6. Defense-in-depth post-scan on normalized text: fail-closed if anything slipped through
+        norm_out = _normalize_plain(out)
         for residual_name, residual_pat in (
             ("RESIDUAL_PEM", _PEM_KEY_RE),
             ("RESIDUAL_DSN", _DSN_RE),
+            ("RESIDUAL_JWT", _JWT_RE),
+            ("RESIDUAL_API_KEY", _API_KEY_RE),
             ("RESIDUAL_EMAIL", _EMAIL_RE),
+            ("RESIDUAL_OBFUSCATED_EMAIL", _OBFUSCATED_EMAIL_RE),
             ("RESIDUAL_CN_ID", _CN_ID_CARD_RE),
             ("RESIDUAL_PHONE", _CN_PHONE_RE),
+            ("RESIDUAL_IPV6", _IPV6_RE),
         ):
-            if residual_pat.search(out):
+            if residual_pat.search(norm_out):
                 raise EgressBlockedError(
                     "Post-redaction verification detected residual sensitive data",
                     dlp_level=dlp_level,
@@ -392,7 +671,7 @@ class EnterpriseEgressDLP(EgressDLP):
         placeholder_counts: dict[str, int],
         matched_rules: set[str],
         dlp_level: DlpLevel,
-        allow_agg_or_l3: bool,
+        allow_aggregated: bool,
         skip_row_detection: bool,
         extra_sensitive_values: list[str],
     ) -> Any:
@@ -404,7 +683,7 @@ class EnterpriseEgressDLP(EgressDLP):
                 placeholder_counts=placeholder_counts,
                 matched_rules=matched_rules,
                 dlp_level=dlp_level,
-                allow_agg_or_l3=allow_agg_or_l3,
+                allow_aggregated=allow_aggregated,
                 skip_row_detection=skip_row_detection,
                 extra_sensitive_values=extra_sensitive_values,
             )
@@ -417,7 +696,7 @@ class EnterpriseEgressDLP(EgressDLP):
                     placeholder_counts=placeholder_counts,
                     matched_rules=matched_rules,
                     dlp_level=dlp_level,
-                    allow_agg_or_l3=allow_agg_or_l3,
+                    allow_aggregated=allow_aggregated,
                     skip_row_detection=skip_row_detection,
                     extra_sensitive_values=extra_sensitive_values,
                 )
@@ -432,7 +711,7 @@ class EnterpriseEgressDLP(EgressDLP):
                     placeholder_counts=placeholder_counts,
                     matched_rules=matched_rules,
                     dlp_level=dlp_level,
-                    allow_agg_or_l3=allow_agg_or_l3,
+                    allow_aggregated=allow_aggregated,
                     skip_row_detection=skip_row_detection,
                     extra_sensitive_values=extra_sensitive_values,
                 )
@@ -452,8 +731,27 @@ class EnterpriseEgressDLP(EgressDLP):
         """Inspect, block violations, redact PII/credentials to <MASK_n>, and return mask map."""
         meta = metadata or {}
         self._check_no_egress_policy(meta, dlp_level)
-        allow_agg_or_l3 = self._check_raw_rows_metadata(meta, dlp_level)
+        allow_aggregated = self._check_raw_rows_metadata(meta, dlp_level)
         skip_row_detection = meta.get("content_kind") == "schema"
+
+        # Cross-message split detail-row defense: scan concatenated message contents
+        # (excluding framing keys like 'role' so adjacent CSV/JSONL/MD rows stay contiguous).
+        if self._block_on_raw_rows and not skip_row_detection:
+            parts: list[str] = []
+            for msg in messages:
+                if isinstance(msg, dict) and "content" in msg:
+                    _collect_strings(msg["content"], parts)
+                else:
+                    _collect_strings(msg, parts)
+            combined = "\n".join(parts)
+            if _detect_raw_rows_in_text(combined, allow_aggregated=allow_aggregated):
+                raise EgressBlockedError(
+                    "Detected business detail rows across outbound messages "
+                    "(blocked under DLP policy)",
+                    dlp_level=dlp_level,
+                    matched_rules=["RAW_DETAIL_ROWS_BLOCKED"],
+                )
+
         raw_extra = meta.get("sensitive_values") or meta.get("mask_values") or []
         extra_sensitive_values = sorted(
             {str(v) for v in raw_extra if str(v).strip()},
@@ -473,15 +771,15 @@ class EnterpriseEgressDLP(EgressDLP):
             placeholder_counts=placeholder_counts,
             matched_rules=matched_rules,
             dlp_level=dlp_level,
-            allow_agg_or_l3=allow_agg_or_l3,
+            allow_aggregated=allow_aggregated,
             skip_row_detection=skip_row_detection,
             extra_sensitive_values=extra_sensitive_values,
         )
 
         redaction_count = sum(placeholder_counts.values())
         if placeholder_counts:
-            parts = ", ".join(f"{k}={v}" for k, v in sorted(placeholder_counts.items()))
-            summary = f"REDACTED({parts})"
+            parts_summary = ", ".join(f"{k}={v}" for k, v in sorted(placeholder_counts.items()))
+            summary = f"REDACTED({parts_summary})"
         else:
             summary = "PASSED"
 

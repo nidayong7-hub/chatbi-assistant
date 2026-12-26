@@ -1,6 +1,6 @@
 """Add semantic governance fields (status, version, no_egress, YAML keys) and pg_trgm indexes.
 
-Revision ID: 0003_semantic_governance_and_trgm
+Revision ID: 0003_semantic_trgm
 Revises: 0002_trace_steps_and_file_ttl
 Create Date: 2026-12-26 12:15:00
 """
@@ -13,17 +13,16 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0003_semantic_governance_and_trgm"
+revision: str = "0003_semantic_trgm"
 down_revision: str | None = "0002_trace_steps_and_file_ttl"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
+# Only track indexes created by 0003; do NOT touch the 3 trgm indexes owned by 0001
+# (ix_metrics_name_trgm, ix_dimensions_name_trgm, ix_golden_sqls_question_trgm).
 _PG_TRGM_INDEXES: tuple[tuple[str, str, str], ...] = (
     ("ix_datasets_name_trgm", "datasets", "name"),
-    ("ix_metrics_name_trgm", "metrics", "name"),
-    ("ix_dimensions_name_trgm", "dimensions", "name"),
     ("ix_business_rules_title_trgm", "business_rules", "title"),
-    ("ix_golden_sqls_question_trgm", "golden_sqls", "question"),
 )
 
 
@@ -99,6 +98,18 @@ def upgrade() -> None:
         batch_op.create_unique_constraint("dataset_golden_sql_code_unique", ["dataset_id", "code"])
     op.create_index("ix_golden_sqls_code", "golden_sqls", ["code"])
     op.create_index("ix_golden_sqls_status", "golden_sqls", ["status"])
+
+    # Backfill golden_sqls.status from legacy is_verified flag
+    if is_pg:
+        op.execute(
+            "UPDATE golden_sqls SET status = CASE WHEN is_verified IS TRUE "
+            "THEN 'verified' ELSE 'draft' END"
+        )
+    else:
+        op.execute(
+            "UPDATE golden_sqls SET status = CASE WHEN is_verified = 1 "
+            "THEN 'verified' ELSE 'draft' END"
+        )
 
     if is_pg:
         op.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")

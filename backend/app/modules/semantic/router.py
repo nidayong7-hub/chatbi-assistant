@@ -105,10 +105,11 @@ async def update_domain(
 @router.delete("/domains/{domain_id}", response_model=DeleteResponse)
 async def delete_domain(
     domain_id: uuid.UUID,
+    force: bool = Query(default=False),
     ctx: UserSecurityContext = Depends(require_roles("admin")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> DeleteResponse:
-    await service.delete_domain(domain_id, ctx)
+    await service.delete_domain(domain_id, ctx, force=force)
     return DeleteResponse(id=domain_id)
 
 

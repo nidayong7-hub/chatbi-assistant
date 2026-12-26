@@ -1,4 +1,4 @@
-"""Hybrid semantic retrieval (pg_trgm + pgvector on PostgreSQL, portable fallback elsewhere)."""
+"""Hybrid semantic retrieval with independent text + vector dual-channel Top-K fusion."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ _DEFAULT_ENTITY_TYPES: tuple[SearchEntityType, ...] = (
 )
 
 _TOKEN_RE = re.compile(r"[a-z0-9_]+|[\u4e00-\u9fff]+", re.IGNORECASE)
+_MIN_SCORE = 0.15
 
 
 def _normalize(s: str) -> str:
@@ -55,7 +56,6 @@ def trigram_similarity(query: str, text_val: str) -> float:
     inter = len(q_tri & t_tri)
     if inter == 0:
         return 0.0
-    # Weighted slightly toward query coverage so short Chinese queries hit rich descriptions
     coverage = inter / len(q_tri)
     jaccard = inter / len(q_tri | t_tri)
     return 0.65 * coverage + 0.35 * jaccard
@@ -89,7 +89,6 @@ def _keyword_score(query: str, primary: str, extras: list[str]) -> float:
         if hit_count:
             score = max(score, 0.55 * (hit_count / len(q_tokens)))
 
-    # Blend trigram similarity across primary + extras
     tri_best = trigram_similarity(q, p)
     for ex in extras:
         if ex:
@@ -117,6 +116,48 @@ def _combine_scores(text_score: float, vec_score: float, *, has_vec: bool) -> tu
     if vec_score > 0:
         return round(vec_score, 4), "vector"
     return round(text_score, 4), "trgm"
+
+
+def _fuse_dual_channels(
+    candidates: list[tuple[float, float, bool, SemanticSearchHit]],
+    channel_k: int,
+) -> list[SemanticSearchHit]:
+    """Select independent Top-K from text and vector channels, union, then fuse & re-rank.
+
+    Ensures a high-vector / zero-lexical hit is NEVER dropped by text pre-truncation.
+    """
+    if not candidates:
+        return []
+    text_top = sorted(
+        (c for c in candidates if c[0] > 0),
+        key=lambda c: c[0],
+        reverse=True,
+    )[:channel_k]
+    vec_top = sorted(
+        (c for c in candidates if c[2] and c[1] > 0),
+        key=lambda c: c[1],
+        reverse=True,
+    )[:channel_k]
+
+    merged_by_key: dict[tuple[str, uuid.UUID], tuple[float, float, bool, SemanticSearchHit]] = {}
+    for entry in (*text_top, *vec_top):
+        key = (entry[3].entity_type, entry[3].id)
+        merged_by_key[key] = entry
+
+    ranked: list[SemanticSearchHit] = []
+    for text_score, vec_score, has_vec, hit in merged_by_key.values():
+        score, src = _combine_scores(text_score, vec_score, has_vec=has_vec)
+        if (
+            hit.entity_type == "metric"
+            and hit.metadata.get("status") == "certified"
+            and score >= _MIN_SCORE
+        ):
+            score = min(1.0, round(score + 0.02, 4))
+        if score >= _MIN_SCORE:
+            prefix = "pg_" if hit.match_source.startswith("pg_") else ""
+            ranked.append(hit.model_copy(update={"score": score, "match_source": f"{prefix}{src}"}))
+    ranked.sort(key=lambda h: h.score, reverse=True)
+    return ranked
 
 
 async def _detect_pg_capabilities(session: AsyncSession) -> tuple[bool, bool, bool]:
@@ -194,6 +235,94 @@ async def hybrid_search(
     )
 
 
+async def _pg_dual_channel_datasets(
+    session: AsyncSession,
+    req: SemanticSearchRequest,
+    *,
+    allowed_domain_ids: set[uuid.UUID] | None,
+    dom_no_egress: dict[uuid.UUID, bool],
+    has_trgm: bool,
+    has_vector: bool,
+    channel_k: int,
+) -> list[SemanticSearchHit]:
+    q = req.query.strip()
+    use_vec = has_vector and bool(req.query_embedding)
+    q_vec = req.query_embedding if use_vec else None
+
+    def _base_filter(stmt: Any) -> Any:
+        stmt = stmt.where(Dataset.is_active.is_(True))
+        if allowed_domain_ids is not None:
+            stmt = stmt.where(Dataset.domain_id.in_(allowed_domain_ids))
+        if req.domain_id is not None:
+            stmt = stmt.where(Dataset.domain_id == req.domain_id)
+        if req.dataset_id is not None:
+            stmt = stmt.where(Dataset.id == req.dataset_id)
+        return stmt
+
+    collected: dict[uuid.UUID, tuple[Dataset, float, float]] = {}
+
+    # Channel 1: pg_trgm Top-K
+    if has_trgm:
+        sim_expr = func.greatest(
+            func.similarity(Dataset.name, q),
+            func.similarity(Dataset.code, q),
+            func.similarity(Dataset.description, q),
+        )
+        trgm_stmt = (
+            _base_filter(select(Dataset, sim_expr.label("sim")))
+            .order_by(sim_expr.desc())
+            .limit(channel_k)
+        )
+        for row in (await session.execute(trgm_stmt)).all():
+            ds: Dataset = row[0]
+            sim = float(row[1] or 0.0)
+            t_score = max(
+                sim,
+                _keyword_score(q, ds.name, [ds.code, ds.description, ds.source_table]),
+            )
+            collected[ds.id] = (ds, t_score, 0.0)
+
+    # Channel 2: pgvector cosine Top-K (INDEPENDENT of text channel!)
+    if q_vec is not None:
+        dist_expr = Dataset.embedding.cosine_distance(q_vec)
+        vec_stmt = (
+            _base_filter(select(Dataset, dist_expr.label("dist")))
+            .where(Dataset.embedding.is_not(None))
+            .order_by(dist_expr.asc())
+            .limit(channel_k)
+        )
+        for row in (await session.execute(vec_stmt)).all():
+            ds_v: Dataset = row[0]
+            v_score = max(0.0, 1.0 - float(row[1] or 1.0))
+            prev = collected.get(ds_v.id)
+            t_val = (
+                prev[1]
+                if prev is not None
+                else _keyword_score(q, ds_v.name, [ds_v.code, ds_v.description, ds_v.source_table])
+            )
+            collected[ds_v.id] = (ds_v, t_val, v_score)
+
+    candidates: list[tuple[float, float, bool, SemanticSearchHit]] = []
+    for ds_item, t_score, v_score in collected.values():
+        if q_vec is not None and v_score == 0.0 and ds_item.embedding:
+            v_score = cosine_similarity(q_vec, ds_item.embedding)
+        hit = SemanticSearchHit(
+            entity_type="dataset",
+            id=ds_item.id,
+            domain_id=ds_item.domain_id,
+            dataset_id=ds_item.id,
+            code=ds_item.code,
+            name=ds_item.name,
+            score=0.0,
+            match_source="pg_trgm" if has_trgm else "trgm",
+            snippet=ds_item.description or ds_item.source_table,
+            no_egress=bool(ds_item.no_egress or dom_no_egress.get(ds_item.domain_id, False)),
+            metadata={"source_table": ds_item.source_table},
+        )
+        candidates.append((t_score, v_score, bool(q_vec and ds_item.embedding), hit))
+    return _fuse_dual_channels(candidates, channel_k)
+
+
 async def _search_postgres(
     session: AsyncSession,
     req: SemanticSearchRequest,
@@ -203,93 +332,33 @@ async def _search_postgres(
     has_trgm: bool,
     has_vector: bool,
 ) -> list[SemanticSearchHit]:
-    """Use native PostgreSQL pg_trgm similarity() and pgvector cosine distance when available."""
+    """Use independent PostgreSQL pg_trgm + pgvector channels fused globally."""
     hits: list[SemanticSearchHit] = []
-    q = req.query.strip()
-    use_vec = has_vector and bool(req.query_embedding)
-    q_vec = req.query_embedding if use_vec else None
+    channel_k = max(req.top_k * 3, 20)
 
-    # Pre-fetch domain no_egress flags
     dom_rows = (await session.execute(select(Domain))).scalars().all()
     dom_no_egress = {d.id: bool(d.no_egress) for d in dom_rows}
 
     if "dataset" in entity_types:
-        stmt = select(Dataset).where(Dataset.is_active.is_(True))
-        if allowed_domain_ids is not None:
-            stmt = stmt.where(Dataset.domain_id.in_(allowed_domain_ids))
-        if req.domain_id is not None:
-            stmt = stmt.where(Dataset.domain_id == req.domain_id)
-        if req.dataset_id is not None:
-            stmt = stmt.where(Dataset.id == req.dataset_id)
-        if has_trgm:
-            sim_expr = func.greatest(
-                func.similarity(Dataset.name, q),
-                func.similarity(Dataset.code, q),
-                func.similarity(Dataset.description, q),
+        hits.extend(
+            await _pg_dual_channel_datasets(
+                session,
+                req,
+                allowed_domain_ids=allowed_domain_ids,
+                dom_no_egress=dom_no_egress,
+                has_trgm=has_trgm,
+                has_vector=has_vector,
+                channel_k=channel_k,
             )
-            trgm_stmt = select(Dataset, sim_expr.label("sim")).where(Dataset.is_active.is_(True))
-            if allowed_domain_ids is not None:
-                trgm_stmt = trgm_stmt.where(Dataset.domain_id.in_(allowed_domain_ids))
-            if req.domain_id is not None:
-                trgm_stmt = trgm_stmt.where(Dataset.domain_id == req.domain_id)
-            if req.dataset_id is not None:
-                trgm_stmt = trgm_stmt.where(Dataset.id == req.dataset_id)
-            trgm_stmt = trgm_stmt.order_by(sim_expr.desc()).limit(req.top_k * 2)
-            pg_rows = (await session.execute(trgm_stmt)).all()
-            for row in pg_rows:
-                ds: Dataset = row[0]
-                sim = float(row[1] or 0.0)
-                t_score = max(
-                    sim,
-                    _keyword_score(q, ds.name, [ds.code, ds.description, ds.source_table]),
-                )
-                v_score = cosine_similarity(q_vec, ds.embedding) if q_vec else 0.0
-                score, src = _combine_scores(t_score, v_score, has_vec=bool(q_vec and ds.embedding))
-                if score >= 0.15:
-                    hits.append(
-                        SemanticSearchHit(
-                            entity_type="dataset",
-                            id=ds.id,
-                            domain_id=ds.domain_id,
-                            dataset_id=ds.id,
-                            code=ds.code,
-                            name=ds.name,
-                            score=score,
-                            match_source=f"pg_{src}",
-                            snippet=ds.description or ds.source_table,
-                            no_egress=bool(ds.no_egress or dom_no_egress.get(ds.domain_id, False)),
-                            metadata={"source_table": ds.source_table},
-                        )
-                    )
-        else:
-            for ds in (await session.execute(stmt)).scalars().all():
-                t_score = _keyword_score(q, ds.name, [ds.code, ds.description, ds.source_table])
-                v_score = cosine_similarity(q_vec, ds.embedding) if q_vec else 0.0
-                score, src = _combine_scores(t_score, v_score, has_vec=bool(q_vec and ds.embedding))
-                if score >= 0.15:
-                    hits.append(
-                        SemanticSearchHit(
-                            entity_type="dataset",
-                            id=ds.id,
-                            domain_id=ds.domain_id,
-                            dataset_id=ds.id,
-                            code=ds.code,
-                            name=ds.name,
-                            score=score,
-                            match_source=src,
-                            snippet=ds.description or ds.source_table,
-                            no_egress=bool(ds.no_egress or dom_no_egress.get(ds.domain_id, False)),
-                            metadata={"source_table": ds.source_table},
-                        )
-                    )
+        )
 
-    # Also delegate remaining entity types through portable scorer combined with vector cosine
-    # so synonyms_json / variants_json / tags_json are never missed.
+    # Metrics, dimensions, rules, golden_sqls run dual-channel fusion over all authorized rows
+    # (preserving synonyms_json, variants_json, tags_json, and vector-only candidates).
     remaining_types = entity_types - {"dataset"}
     if remaining_types:
         extra_hits = await _search_portable(
             session,
-            req.model_copy(update={"top_k": req.top_k * 2}),
+            req.model_copy(update={"top_k": channel_k}),
             allowed_domain_ids=allowed_domain_ids,
             entity_types=remaining_types,
             source_prefix="pg_" if has_trgm else "",
@@ -308,8 +377,9 @@ async def _search_portable(
     entity_types: set[SearchEntityType],
     source_prefix: str = "",
 ) -> list[SemanticSearchHit]:
-    """Portable trigram + keyword + synonym + cosine vector search for SQLite/tests/fallback."""
-    hits: list[SemanticSearchHit] = []
+    """Portable dual-channel trigram + cosine vector fusion for SQLite/tests/fallback."""
+    candidates: list[tuple[float, float, bool, SemanticSearchHit]] = []
+    channel_k = max(req.top_k * 3, 20)
     q = req.query.strip()
     q_vec = req.query_embedding
 
@@ -327,27 +397,23 @@ async def _search_portable(
                 continue
             if req.dataset_id is not None and ds.id != req.dataset_id:
                 continue
-            extras = [ds.code, ds.description, ds.source_table]
-            t_score = _keyword_score(q, ds.name, extras)
+            t_score = _keyword_score(q, ds.name, [ds.code, ds.description, ds.source_table])
             v_score = cosine_similarity(q_vec, ds.embedding) if q_vec else 0.0
-            score, src = _combine_scores(t_score, v_score, has_vec=bool(q_vec and ds.embedding))
-            if score >= 0.15:
-                dom = domains.get(ds.domain_id)
-                hits.append(
-                    SemanticSearchHit(
-                        entity_type="dataset",
-                        id=ds.id,
-                        domain_id=ds.domain_id,
-                        dataset_id=ds.id,
-                        code=ds.code,
-                        name=ds.name,
-                        score=score,
-                        match_source=f"{source_prefix}{src}",
-                        snippet=ds.description or ds.source_table,
-                        no_egress=bool(ds.no_egress or (dom.no_egress if dom else False)),
-                        metadata={"source_table": ds.source_table},
-                    )
-                )
+            dom = domains.get(ds.domain_id)
+            hit = SemanticSearchHit(
+                entity_type="dataset",
+                id=ds.id,
+                domain_id=ds.domain_id,
+                dataset_id=ds.id,
+                code=ds.code,
+                name=ds.name,
+                score=0.0,
+                match_source=f"{source_prefix}trgm_fallback",
+                snippet=ds.description or ds.source_table,
+                no_egress=bool(ds.no_egress or (dom.no_egress if dom else False)),
+                metadata={"source_table": ds.source_table},
+            )
+            candidates.append((t_score, v_score, bool(q_vec and ds.embedding), hit))
 
     if "metric" in entity_types:
         metrics = (
@@ -367,34 +433,26 @@ async def _search_portable(
                 extras.extend(str(a) for a in m_meta["aliases"])
             t_score = _keyword_score(q, m.name, extras)
             v_score = cosine_similarity(q_vec, m.embedding) if q_vec else 0.0
-            score, src = _combine_scores(t_score, v_score, has_vec=bool(q_vec and m.embedding))
-            # Slightly boost certified metrics on ties
-            if m.status == "certified" and score >= 0.15:
-                score = min(1.0, round(score + 0.02, 4))
-            if score >= 0.15:
-                dom = domains.get(m_ds.domain_id)
-                hits.append(
-                    SemanticSearchHit(
-                        entity_type="metric",
-                        id=m.id,
-                        domain_id=m_ds.domain_id,
-                        dataset_id=m_ds.id,
-                        code=m.code,
-                        name=m.name,
-                        score=score,
-                        match_source=f"{source_prefix}{src}",
-                        snippet=m.description or m.expression_sql,
-                        no_egress=bool(
-                            m.no_egress or m_ds.no_egress or (dom.no_egress if dom else False)
-                        ),
-                        metadata={
-                            "status": m.status,
-                            "version": m.version,
-                            "unit": m.unit,
-                            "expression_sql": m.expression_sql,
-                        },
-                    )
-                )
+            dom = domains.get(m_ds.domain_id)
+            hit = SemanticSearchHit(
+                entity_type="metric",
+                id=m.id,
+                domain_id=m_ds.domain_id,
+                dataset_id=m_ds.id,
+                code=m.code,
+                name=m.name,
+                score=0.0,
+                match_source=f"{source_prefix}trgm_fallback",
+                snippet=m.description or m.expression_sql,
+                no_egress=bool(m.no_egress or m_ds.no_egress or (dom.no_egress if dom else False)),
+                metadata={
+                    "status": m.status,
+                    "version": m.version,
+                    "unit": m.unit,
+                    "expression_sql": m.expression_sql,
+                },
+            )
+            candidates.append((t_score, v_score, bool(q_vec and m.embedding), hit))
 
     if "dimension" in entity_types:
         dims = (
@@ -416,32 +474,29 @@ async def _search_portable(
                 *(dim.enum_values_json or []),
             ]
             t_score = _keyword_score(q, dim.name, extras)
-            score = round(t_score, 4)
-            if score >= 0.15:
-                dom = domains.get(dim_ds.domain_id)
-                hits.append(
-                    SemanticSearchHit(
-                        entity_type="dimension",
-                        id=dim.id,
-                        domain_id=dim_ds.domain_id,
-                        dataset_id=dim_ds.id,
-                        code=dim.code,
-                        name=dim.name,
-                        score=score,
-                        match_source=f"{source_prefix}trgm_fallback",
-                        snippet=dim.description or dim.column_expr,
-                        no_egress=bool(
-                            dim.no_egress
-                            or dim.is_sensitive
-                            or dim_ds.no_egress
-                            or (dom.no_egress if dom else False)
-                        ),
-                        metadata={
-                            "column_expr": dim.column_expr,
-                            "is_time_dimension": dim.is_time_dimension,
-                        },
-                    )
-                )
+            dom = domains.get(dim_ds.domain_id)
+            hit = SemanticSearchHit(
+                entity_type="dimension",
+                id=dim.id,
+                domain_id=dim_ds.domain_id,
+                dataset_id=dim_ds.id,
+                code=dim.code,
+                name=dim.name,
+                score=0.0,
+                match_source=f"{source_prefix}trgm_fallback",
+                snippet=dim.description or dim.column_expr,
+                no_egress=bool(
+                    dim.no_egress
+                    or dim.is_sensitive
+                    or dim_ds.no_egress
+                    or (dom.no_egress if dom else False)
+                ),
+                metadata={
+                    "column_expr": dim.column_expr,
+                    "is_time_dimension": dim.is_time_dimension,
+                },
+            )
+            candidates.append((t_score, 0.0, False, hit))
 
     if "business_rule" in entity_types:
         rules = (
@@ -461,31 +516,28 @@ async def _search_portable(
                 *(rule.triggers_json or []),
             ]
             t_score = _keyword_score(q, rule.title, extras)
-            score = round(t_score, 4)
-            if score >= 0.15:
-                dom = domains.get(rule.domain_id)
-                r_ds = datasets.get(rule.dataset_id) if rule.dataset_id else None
-                hits.append(
-                    SemanticSearchHit(
-                        entity_type="business_rule",
-                        id=rule.id,
-                        domain_id=rule.domain_id,
-                        dataset_id=rule.dataset_id,
-                        code=rule.code,
-                        name=rule.title,
-                        score=score,
-                        match_source=f"{source_prefix}trgm_fallback",
-                        snippet=rule.rule_text,
-                        no_egress=bool(
-                            (r_ds.no_egress if r_ds else False) or (dom.no_egress if dom else False)
-                        ),
-                        metadata={
-                            "rule_type": rule.rule_type,
-                            "priority": rule.priority,
-                            "sql_expr": rule.sql_expr,
-                        },
-                    )
-                )
+            dom = domains.get(rule.domain_id)
+            r_ds = datasets.get(rule.dataset_id) if rule.dataset_id else None
+            hit = SemanticSearchHit(
+                entity_type="business_rule",
+                id=rule.id,
+                domain_id=rule.domain_id,
+                dataset_id=rule.dataset_id,
+                code=rule.code,
+                name=rule.title,
+                score=0.0,
+                match_source=f"{source_prefix}trgm_fallback",
+                snippet=rule.rule_text,
+                no_egress=bool(
+                    (r_ds.no_egress if r_ds else False) or (dom.no_egress if dom else False)
+                ),
+                metadata={
+                    "rule_type": rule.rule_type,
+                    "priority": rule.priority,
+                    "sql_expr": rule.sql_expr,
+                },
+            )
+            candidates.append((t_score, 0.0, False, hit))
 
     if "golden_sql" in entity_types:
         g_stmt = select(GoldenSQL)
@@ -506,30 +558,27 @@ async def _search_portable(
             ]
             t_score = _keyword_score(q, g.question, extras)
             v_score = cosine_similarity(q_vec, g.embedding) if q_vec else 0.0
-            score, src = _combine_scores(t_score, v_score, has_vec=bool(q_vec and g.embedding))
-            if score >= 0.15:
-                dom = domains.get(g_ds.domain_id)
-                g_meta: dict[str, Any] = {
-                    "dialect": g.dialect,
-                    "is_verified": g.is_verified,
-                    "sql_text": g.sql_text,
-                    "metric_codes": list(g.metric_codes_json or []),
-                }
-                hits.append(
-                    SemanticSearchHit(
-                        entity_type="golden_sql",
-                        id=g.id,
-                        domain_id=g_ds.domain_id,
-                        dataset_id=g_ds.id,
-                        code=g.code,
-                        name=g.question,
-                        score=score,
-                        match_source=f"{source_prefix}{src}",
-                        snippet=g.sql_text[:180],
-                        no_egress=bool(g_ds.no_egress or (dom.no_egress if dom else False)),
-                        metadata=g_meta,
-                    )
-                )
+            dom = domains.get(g_ds.domain_id)
+            g_meta: dict[str, Any] = {
+                "dialect": g.dialect,
+                "is_verified": g.is_verified,
+                "sql_text": g.sql_text,
+                "metric_codes": list(g.metric_codes_json or []),
+            }
+            hit = SemanticSearchHit(
+                entity_type="golden_sql",
+                id=g.id,
+                domain_id=g_ds.domain_id,
+                dataset_id=g_ds.id,
+                code=g.code,
+                name=g.question,
+                score=0.0,
+                match_source=f"{source_prefix}trgm_fallback",
+                snippet=g.sql_text[:180],
+                no_egress=bool(g_ds.no_egress or (dom.no_egress if dom else False)),
+                metadata=g_meta,
+            )
+            candidates.append((t_score, v_score, bool(q_vec and g.embedding), hit))
 
-    hits.sort(key=lambda h: h.score, reverse=True)
-    return hits[: req.top_k]
+    fused = _fuse_dual_channels(candidates, channel_k)
+    return fused[: req.top_k]

@@ -608,37 +608,42 @@ class ExplorerService:
                 physical_rls.append(rls_rule)
                 continue
             if parsed_col.quoted or pred.get("column_quoted") is True:
-                exact_matches = [c for c in table.columns if c.name == parsed_col.name]
-                if exact_matches:
-                    for c in exact_matches:
-                        physical_rls.append(
-                            rls_rule.model_copy(
-                                update={
-                                    "predicate_json": {
-                                        **pred,
-                                        "column": _quote_ident(c.name, dialect),
-                                        "column_quoted": True,
-                                    }
+                # Preserve exact quoted identifier identity — never expand to other case variants.
+                exact_match = next((c for c in table.columns if c.name == parsed_col.name), None)
+                if exact_match is not None:
+                    physical_rls.append(
+                        rls_rule.model_copy(
+                            update={
+                                "predicate_json": {
+                                    **pred,
+                                    "column": _quote_ident(exact_match.name, dialect),
+                                    "column_quoted": True,
                                 }
-                            )
+                            }
                         )
+                    )
                 else:
                     physical_rls.append(rls_rule)
             else:
-                ci_matches = [c for c in table.columns if c.name.lower() == parsed_col.name.lower()]
-                if ci_matches:
-                    for c in ci_matches:
+                # Unquoted RLS column: on PostgreSQL match ONLY the folded lowercase target column
+                # (do NOT expand to quoted mixed-case siblings and do NOT force quoting).
+                if dialect == "postgres":
+                    folded = parsed_col.name.lower()
+                    folded_match = next((c for c in table.columns if c.name == folded), None)
+                    if folded_match is not None:
                         physical_rls.append(
                             rls_rule.model_copy(
                                 update={
                                     "predicate_json": {
                                         **pred,
-                                        "column": _quote_ident(c.name, dialect),
-                                        "column_quoted": True,
+                                        "column": folded_match.name,
+                                        "column_quoted": False,
                                     }
                                 }
                             )
                         )
+                    else:
+                        physical_rls.append(rls_rule)
                 else:
                     physical_rls.append(rls_rule)
 

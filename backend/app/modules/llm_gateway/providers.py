@@ -144,17 +144,33 @@ class OpenAICompatibleProvider:
                     ) from exc
 
                 if resp.status_code == 200:
-                    data = resp.json()
-                    choices = data.get("choices") or []
-                    if not choices:
-                        raise LLMProviderError("LLM response contained no choices")
-                    content = str(choices[0].get("message", {}).get("content", ""))
-                    usage = data.get("usage") or {}
+                    try:
+                        data = resp.json()
+                        if not isinstance(data, dict):
+                            raise TypeError("Expected JSON object response")
+                        choices = data.get("choices") or []
+                        if not choices or not isinstance(choices[0], dict):
+                            raise LLMProviderError(
+                                "LLM response contained no choices",
+                                code="LLM_INVALID_RESPONSE",
+                            )
+                        msg = choices[0].get("message") or {}
+                        content = str(msg.get("content", ""))
+                        raw_usage = data.get("usage")
+                        usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
+                        model_out = str(data.get("model") or request.model)
+                    except LLMProviderError:
+                        raise
+                    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                        raise LLMProviderError(
+                            f"LLM response payload could not be parsed ({type(exc).__name__})",
+                            code="LLM_INVALID_RESPONSE",
+                        ) from exc
                     latency_ms = max(0, int((time.perf_counter() - t0) * 1000))
                     parsed = extract_json_payload(content) if request.json_mode else None
                     return LLMResponse(
                         provider=self.name,
-                        model=str(data.get("model") or request.model),
+                        model=model_out,
                         content=content,
                         parsed_json=parsed,
                         prompt_tokens=usage.get("prompt_tokens"),
@@ -252,19 +268,34 @@ class AnthropicProvider:
                     ) from exc
 
                 if resp.status_code == 200:
-                    data = resp.json()
-                    blocks = data.get("content") or []
-                    content = "".join(
-                        str(b.get("text", ""))
-                        for b in blocks
-                        if isinstance(b, dict) and b.get("type") == "text"
-                    )
-                    usage = data.get("usage") or {}
+                    try:
+                        data = resp.json()
+                        if not isinstance(data, dict):
+                            raise TypeError("Expected JSON object response")
+                        blocks = data.get("content") or []
+                        if not isinstance(blocks, list):
+                            raise TypeError("Expected list content blocks")
+                        content = "".join(
+                            str(b.get("text", ""))
+                            for b in blocks
+                            if isinstance(b, dict) and b.get("type") == "text"
+                        )
+                        raw_usage = data.get("usage")
+                        usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
+                        model_out = str(data.get("model") or request.model)
+                    except LLMProviderError:
+                        raise
+                    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                        raise LLMProviderError(
+                            f"Anthropic response payload could not be parsed "
+                            f"({type(exc).__name__})",
+                            code="LLM_INVALID_RESPONSE",
+                        ) from exc
                     latency_ms = max(0, int((time.perf_counter() - t0) * 1000))
                     parsed = extract_json_payload(content) if request.json_mode else None
                     return LLMResponse(
                         provider=self.name,
-                        model=str(data.get("model") or request.model),
+                        model=model_out,
                         content=content,
                         parsed_json=parsed,
                         prompt_tokens=usage.get("input_tokens"),

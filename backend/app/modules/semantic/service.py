@@ -59,13 +59,15 @@ _METRIC_STATUS_LABELS: dict[str, MetricStatusLabel] = {
 }
 
 
-def _domain_key_for(code: str) -> Literal["sales", "finance", "excel"]:
-    lower = code.lower()
+def _domain_key_for(code: str) -> str:
+    lower = code.strip().lower()
+    if lower == "sales":
+        return "sales"
     if "fin" in lower:
         return "finance"
     if "excel" in lower or "file" in lower:
         return "excel"
-    return "sales"
+    return lower
 
 
 def _priority_label(priority: int) -> Literal["P0 强制", "P1 高", "P2 中"]:
@@ -146,9 +148,32 @@ class SemanticService:
         await self._repo.refresh(domain)
         return domain
 
-    async def delete_domain(self, domain_id: uuid.UUID, ctx: UserSecurityContext) -> None:
+    async def delete_domain(
+        self, domain_id: uuid.UUID, ctx: UserSecurityContext, *, force: bool = False
+    ) -> None:
         domain = await self._require_domain(domain_id)
         assert_admin(ctx, "delete semantic domains")
+        datasets = await self._repo.list_datasets(domain_id=domain.id)
+        rules = await self._repo.list_rules(domain_id=domain.id)
+        if (datasets or rules) and not force:
+            raise ConflictError(
+                f"Domain '{domain.code}' still contains {len(datasets)} dataset(s) and "
+                f"{len(rules)} business rule(s). Pass force=true to cascade delete.",
+                code="DOMAIN_NOT_EMPTY",
+            )
+        if force:
+            # Explicit ORM cascade so SQLite (without PRAGMA foreign_keys) behaves like PG.
+            for rule in rules:
+                await self._repo.delete(rule)
+            for ds in datasets:
+                for m in await self._repo.list_metrics(dataset_id=ds.id):
+                    await self._repo.delete(m)
+                for dim in await self._repo.list_dimensions(dataset_id=ds.id):
+                    await self._repo.delete(dim)
+                for gs in await self._repo.list_golden_sqls(dataset_id=ds.id):
+                    await self._repo.delete(gs)
+                await self._repo.delete(ds)
+            await self._repo.flush()
         await self._repo.delete(domain)
         await self._repo.commit()
 
@@ -224,6 +249,19 @@ class SemanticService:
             if await self._repo.get_datasource_by_id(payload.datasource_id) is None:
                 raise NotFoundError("Datasource not found", code="DATASOURCE_NOT_FOUND")
             ds.datasource_id = payload.datasource_id
+        effective_schema = (
+            payload.source_schema if payload.source_schema is not None else ds.source_schema
+        )
+        if (
+            payload.is_active is True
+            and ds.is_active is False
+            and not (effective_schema and effective_schema.strip())
+        ):
+            raise ConflictError(
+                f"Dataset '{ds.code}' cannot be reactivated without an explicit source_schema. "
+                "Bind source_schema before setting is_active=true.",
+                code="DATASET_SCHEMA_REQUIRED_TO_ACTIVATE",
+            )
         for field in (
             "name",
             "description",
@@ -755,10 +793,10 @@ class SemanticService:
         rules = await self._repo.list_rules(domain_id=domain.id)
         goldens = await self._repo.list_golden_sqls(domain_id=domain.id)
 
-        goldens_by_metric: dict[str, list[UiGoldenSqlRef]] = {}
+        goldens_by_metric: dict[tuple[uuid.UUID, str], list[UiGoldenSqlRef]] = {}
         for g in goldens:
             for mc in g.metric_codes_json or []:
-                goldens_by_metric.setdefault(mc, []).append(
+                goldens_by_metric.setdefault((g.dataset_id, mc), []).append(
                     UiGoldenSqlRef(q=g.question, sql=g.sql_text)
                 )
 
@@ -819,7 +857,7 @@ class SemanticService:
                     changeNote=str(meta.get("change_note") or ""),
                     replacedBy=str(meta["replaced_by"]) if meta.get("replaced_by") else None,
                     confusedWith=confused,
-                    goldenSqls=goldens_by_metric.get(m.code, []),
+                    goldenSqls=goldens_by_metric.get((m.dataset_id, m.code), []),
                     sampleSeries=samples,
                 )
             )

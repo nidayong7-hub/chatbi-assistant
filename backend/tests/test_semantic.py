@@ -483,3 +483,204 @@ async def test_sales_demo_seed_and_hybrid_search_with_authz(
     assert any(
         h["code"] == "bonus_pool" and h["no_egress"] is True for h in search_hr.json()["hits"]
     )
+
+
+async def test_dataset_reactivation_requires_explicit_schema(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    seeded_users: dict[str, dict[str, object]],
+) -> None:
+    ds = await _create_datasource(db_session, name="reactivate_ds")
+    admin_tok = await _login(client, "admin", str(seeded_users["admin"]["password"]))
+    admin_h = {"Authorization": f"Bearer {admin_tok}"}
+
+    sales_dom = (
+        await db_session.execute(select(Domain).where(Domain.code == "sales"))
+    ).scalar_one()
+    inactive_ds = Dataset(
+        domain_id=sales_dom.id,
+        datasource_id=ds.id,
+        code="stale_orders",
+        name="Stale Orders",
+        source_schema=None,
+        source_table="orders",
+        is_active=False,
+    )
+    db_session.add(inactive_ds)
+    await db_session.commit()
+    await db_session.refresh(inactive_ds)
+
+    # PATCH reactivate without source_schema -> 409
+    r_patch = await client.patch(
+        f"/api/v1/semantic/datasets/{inactive_ds.id}",
+        json={"is_active": True},
+        headers=admin_h,
+    )
+    assert r_patch.status_code == 409
+    assert r_patch.json()["code"] == "DATASET_SCHEMA_REQUIRED_TO_ACTIVATE"
+
+    # YAML reactivate without source_schema -> 409
+    yaml_no_schema = f"""
+version: "1.0"
+domain: {{code: sales, name: Sales}}
+datasets:
+  - code: stale_orders
+    name: Stale Orders
+    datasource_id: "{ds.id}"
+    source_table: orders
+    is_active: true
+"""
+    r_yaml = await client.post(
+        "/api/v1/semantic/yaml/import",
+        json={"yaml_content": yaml_no_schema},
+        headers=admin_h,
+    )
+    assert r_yaml.status_code == 409
+    assert r_yaml.json()["code"] == "DATASET_SCHEMA_REQUIRED_TO_ACTIVATE"
+
+    # PATCH reactivate WITH explicit source_schema -> 200
+    r_ok = await client.patch(
+        f"/api/v1/semantic/datasets/{inactive_ds.id}",
+        json={"source_schema": "dw_sales", "is_active": True},
+        headers=admin_h,
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["is_active"] is True
+    assert r_ok.json()["source_schema"] == "dw_sales"
+
+
+async def test_domain_delete_protection_and_workspace_dataset_isolation(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    seeded_users: dict[str, dict[str, object]],
+) -> None:
+    from app.db.models.semantic import GoldenSQL
+
+    ds = await _create_datasource(db_session, name="ops_ds")
+    admin_tok = await _login(client, "admin", str(seeded_users["admin"]["password"]))
+    admin_h = {"Authorization": f"Bearer {admin_tok}"}
+
+    ops_dom = Domain(code="ops_custom", name="运营域")
+    db_session.add(ops_dom)
+    await db_session.flush()
+    ds_a = Dataset(
+        domain_id=ops_dom.id,
+        datasource_id=ds.id,
+        code="ds_a",
+        name="Dataset A",
+        source_schema="s1",
+        source_table="tbl_a",
+    )
+    ds_b = Dataset(
+        domain_id=ops_dom.id,
+        datasource_id=ds.id,
+        code="ds_b",
+        name="Dataset B",
+        source_schema="s1",
+        source_table="tbl_b",
+    )
+    db_session.add_all([ds_a, ds_b])
+    await db_session.flush()
+    db_session.add_all(
+        [
+            Metric(dataset_id=ds_a.id, code="gmv", name="A-GMV", expression_sql="SUM(a)"),
+            Metric(dataset_id=ds_b.id, code="gmv", name="B-GMV", expression_sql="SUM(b)"),
+            GoldenSQL(
+                dataset_id=ds_b.id,
+                code="gs_b_only",
+                question="Dataset B GMV?",
+                sql_text="SELECT SUM(b) FROM s1.tbl_b",
+                metric_codes_json=["gmv"],
+                is_verified=True,
+                status="verified",
+            ),
+        ]
+    )
+    await db_session.commit()
+
+    # Workspace preserves custom domain code (no hardcoded "sales") and isolates GoldenSQLs
+    ws = await client.get("/api/v1/semantic/workspace/ops_custom", headers=admin_h)
+    assert ws.status_code == 200
+    metrics = ws.json()["metrics"]
+    m_a = next(m for m in metrics if m["name"] == "A-GMV")
+    m_b = next(m for m in metrics if m["name"] == "B-GMV")
+    assert m_a["domainKey"] == "ops_custom"
+    assert m_b["domainKey"] == "ops_custom"
+    assert m_a["goldenSqls"] == []
+    assert len(m_b["goldenSqls"]) == 1
+
+    # Non-empty domain delete rejected by default (409 DOMAIN_NOT_EMPTY)
+    del_block = await client.delete(f"/api/v1/semantic/domains/{ops_dom.id}", headers=admin_h)
+    assert del_block.status_code == 409
+    assert del_block.json()["code"] == "DOMAIN_NOT_EMPTY"
+
+    # Force delete cascades cleanly with zero orphan datasets/metrics/golden SQLs
+    ds_a_id, ds_b_id = ds_a.id, ds_b.id
+    del_force = await client.delete(
+        f"/api/v1/semantic/domains/{ops_dom.id}?force=true", headers=admin_h
+    )
+    assert del_force.status_code == 200
+    db_session.expire_all()
+    assert await db_session.get(Dataset, ds_a_id) is None
+    assert await db_session.get(Dataset, ds_b_id) is None
+
+
+async def test_hybrid_search_dual_channel_recalls_vector_only_match(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    seeded_users: dict[str, dict[str, object]],
+) -> None:
+    ds = await _create_datasource(db_session, name="vec_ds")
+    admin_tok = await _login(client, "admin", str(seeded_users["admin"]["password"]))
+    admin_h = {"Authorization": f"Bearer {admin_tok}"}
+
+    dom = (await db_session.execute(select(Domain).where(Domain.code == "sales"))).scalar_one()
+    dataset = Dataset(
+        domain_id=dom.id,
+        datasource_id=ds.id,
+        code="vec_dataset",
+        name="Vector Test DS",
+        source_schema="dw",
+        source_table="vec_tbl",
+    )
+    db_session.add(dataset)
+    await db_session.flush()
+
+    # 25 distractor metrics with strong lexical match for "销售额"
+    for i in range(25):
+        db_session.add(
+            Metric(
+                dataset_id=dataset.id,
+                code=f"lex_dist_{i}",
+                name=f"销售额分项指标{i}",
+                expression_sql=f"SUM(c{i})",
+                status="certified",
+                embedding=[0.0, 1.0, 0.0],
+            )
+        )
+    # 1 target metric with ZERO lexical overlap for "销售额" but PERFECT vector match!
+    db_session.add(
+        Metric(
+            dataset_id=dataset.id,
+            code="vec_only_target",
+            name="完全无关语义占位",
+            expression_sql="SUM(target)",
+            status="certified",
+            embedding=[1.0, 0.0, 0.0],
+        )
+    )
+    await db_session.commit()
+
+    resp = await client.post(
+        "/api/v1/semantic/search",
+        json={
+            "query": "销售额",
+            "query_embedding": [1.0, 0.0, 0.0],
+            "entity_types": ["metric"],
+            "top_k": 5,
+        },
+        headers=admin_h,
+    )
+    assert resp.status_code == 200
+    hits = resp.json()["hits"]
+    assert any(h["code"] == "vec_only_target" and h["match_source"] == "vector" for h in hits)

@@ -7,7 +7,7 @@ import uuid
 import yaml
 from pydantic import ValidationError
 
-from app.core.errors import BadRequestError, NotFoundError, ValidationDomainError
+from app.core.errors import BadRequestError, ConflictError, NotFoundError, ValidationDomainError
 from app.db.models.semantic import BusinessRule, Dataset, Dimension, Domain, GoldenSQL, Metric
 from app.modules.semantic.repository import SemanticRepository
 from app.modules.semantic.schemas import (
@@ -246,6 +246,16 @@ async def import_yaml_bundle(
                 await repo.flush()
                 dataset_ids_by_code[ds_item.code] = dataset.id
         else:
+            if (
+                dataset.is_active is False
+                and ds_item.is_active is True
+                and not (ds_item.source_schema and ds_item.source_schema.strip())
+            ):
+                raise ConflictError(
+                    f"Dataset '{ds_item.code}' cannot be reactivated via YAML without an explicit "
+                    "source_schema. Specify source_schema before setting is_active=true.",
+                    code="DATASET_SCHEMA_REQUIRED_TO_ACTIVATE",
+                )
             dataset_ids_by_code[ds_item.code] = dataset.id
             changed = False
             changed |= _set_if_changed(dataset, "datasource_id", datasource_id)

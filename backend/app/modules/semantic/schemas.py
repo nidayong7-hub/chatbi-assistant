@@ -13,7 +13,7 @@ MetricStatus = Literal["draft", "certified", "deprecated"]
 MetricStatusLabel = Literal["已认证", "草稿", "已废弃"]
 RuleType = Literal["default_filter", "metric_policy", "terminology"]
 GoldenSqlSource = Literal["manual", "feedback_promoted"]
-GoldenSqlStatus = Literal["verified", "pending_review"]
+GoldenSqlStatus = Literal["verified", "pending_review", "draft"]
 DimensionUiType = Literal["time", "hierarchy", "enum"]
 SearchEntityType = Literal["dataset", "metric", "dimension", "business_rule", "golden_sql"]
 
@@ -557,7 +557,7 @@ class UiSemanticMetric(BaseModel):
     aliases: list[str] = Field(default_factory=list)
     name: str
     domain: str
-    domainKey: Literal["sales", "finance", "excel"]  # noqa: N815
+    domainKey: str  # noqa: N815
     status: MetricStatusLabel
     version: str
     noEgress: bool  # noqa: N815
@@ -628,7 +628,7 @@ class UiGoldenSqlItem(BaseModel):
     question: str
     variants: list[str] = Field(default_factory=list)
     domain: str
-    domainKey: Literal["sales", "finance", "excel"]  # noqa: N815
+    domainKey: str  # noqa: N815
     metricCodes: list[str] = Field(default_factory=list)  # noqa: N815
     source: Literal["人工录入", "反馈池晋升"]
     status: Literal["已验证", "待复核"]

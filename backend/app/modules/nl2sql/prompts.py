@@ -72,7 +72,15 @@ def build_track1_spec_messages(
         "JSON 字段：dataset (string), metrics (string[]), dimensions (string[]), "
         "filters ([{field, op, value}]), "
         "time_range ({column, start?, end?, relative?, granularity?} | null), "
-        "order_by ([{field, direction}]), limit (1..10000)。"
+        "order_by ([{field, direction}]), limit (1..10000)。\n"
+        "枚举约束："
+        "filters[].op 仅允许 eq/neq/gt/gte/lt/lte/in/not_in/between/like/"
+        "is_null/is_not_null（禁止使用 =、!=、<>、>、< 等 SQL 符号；"
+        "is_null/is_not_null 禁止传 value；in/not_in 传非空数组；between 传2元素数组）；"
+        "time_range.relative 仅允许 today/yesterday/last_week/this_month/last_month/"
+        "this_quarter/last_quarter/this_year/last_7_days/last_30_days/last_3_months；"
+        "time_range.granularity 仅允许 hour/day/week/month/quarter/year；"
+        "order_by[].direction 仅允许 asc/desc。"
     )
     ctx = {
         "question": question,

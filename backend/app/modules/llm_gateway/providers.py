@@ -155,7 +155,8 @@ class OpenAICompatibleProvider:
                                 code="LLM_INVALID_RESPONSE",
                             )
                         msg = choices[0].get("message") or {}
-                        content = str(msg.get("content", ""))
+                        raw_content = msg.get("content")
+                        content = "" if raw_content is None else str(raw_content)
                         raw_usage = data.get("usage")
                         usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
                         model_out = str(data.get("model") or request.model)

@@ -17,7 +17,6 @@ from app.core.config import EgressMode, Settings
 from app.core.errors import ServiceUnavailableError
 from app.core.logging import get_request_id
 from app.db.models.audit import LLMEgressAudit, QueryTrace, QueryTraceStep
-from app.db.models.auth import User
 from app.db.models.semantic import Dataset, Domain
 from app.db.session import get_session_factory
 from app.modules.llm_gateway.contracts import (
@@ -297,26 +296,12 @@ class LLMGateway:
         duration_ms: int | None,
         increment_trace_llm_count: bool,
     ) -> uuid.UUID | None:
-        """Return existing trace id, or auto-create a minimal QueryTrace so dual audits persist."""
+        """Return existing trace id, or create a minimal QueryTrace if user_id is known."""
         if query_trace_id is not None:
             return query_trace_id
 
-        trace_user_id = user_id
-        if trace_user_id is None:
-            trace_user_id = (
-                await session.execute(
-                    select(User.id)
-                    .where(User.is_active.is_(True))
-                    .order_by(User.created_at.asc())
-                    .limit(1)
-                )
-            ).scalar_one_or_none()
-        if trace_user_id is None:
-            trace_user_id = (
-                await session.execute(select(User.id).order_by(User.created_at.asc()).limit(1))
-            ).scalar_one_or_none()
-        if trace_user_id is None:
-            # No user row exists in DB (QueryTrace.user_id is NOT NULL FK); cannot synthesize trace.
+        if user_id is None:
+            # Never misattribute an anonymous/system gateway call to an arbitrary user.
             return None
 
         exec_status = (
@@ -329,7 +314,7 @@ class LLMGateway:
         guard_status = "blocked" if step_status == "blocked" else "pass"
         trace = QueryTrace(
             request_id=request_id,
-            user_id=trace_user_id,
+            user_id=user_id,
             dataset_id=dataset_id,
             question=f"[LLM Gateway] {stage}",
             track="llm_gateway",
@@ -667,6 +652,7 @@ class LLMGateway:
                 code="INVALID_LLM_REQUEST",
             )
             await self._persist_audit(
+                rollback_first=True,
                 request_id=req_id,
                 user_id=user_id,
                 query_trace_id=query_trace_id,
@@ -688,7 +674,7 @@ class LLMGateway:
                 summary=f"LLM 请求构造失败: {req_err.code}",
                 temperature=0.0,
                 max_tokens=0,
-                sanitized_messages=egress.sanitized_messages,
+                sanitized_messages=None,
                 output_payload=None,
                 output_format="json" if want_json else "text",
                 error_code=req_err.code,

@@ -96,13 +96,18 @@ def _keyword_score(query: str, primary: str, extras: list[str]) -> float:
     return max(score, tri_best * 0.9)
 
 
-def cosine_similarity(a: list[float] | None, b: list[float] | None) -> float:
+def _has_vec(value: Any) -> bool:
+    """Explicit non-empty check safe for numpy.ndarray returned by pgvector."""
+    return value is not None and len(value) > 0
+
+
+def cosine_similarity(a: Any, b: Any) -> float:
     """Safe cosine similarity in [0, 1] range (clamping negatives to 0)."""
-    if not a or not b or len(a) != len(b):
+    if not _has_vec(a) or not _has_vec(b) or len(a) != len(b):
         return 0.0
-    dot = sum(x * y for x, y in zip(a, b, strict=True))
-    na = math.sqrt(sum(x * x for x in a))
-    nb = math.sqrt(sum(y * y for y in b))
+    dot = sum(float(x) * float(y) for x, y in zip(a, b, strict=True))
+    na = math.sqrt(sum(float(x) * float(x) for x in a))
+    nb = math.sqrt(sum(float(y) * float(y) for y in b))
     if na == 0.0 or nb == 0.0:
         return 0.0
     return max(0.0, dot / (na * nb))
@@ -246,7 +251,7 @@ async def _pg_dual_channel_datasets(
     channel_k: int,
 ) -> list[SemanticSearchHit]:
     q = req.query.strip()
-    use_vec = has_vector and bool(req.query_embedding)
+    use_vec = has_vector and _has_vec(req.query_embedding)
     q_vec = req.query_embedding if use_vec else None
 
     def _base_filter(stmt: Any) -> Any:
@@ -304,7 +309,7 @@ async def _pg_dual_channel_datasets(
 
     candidates: list[tuple[float, float, bool, SemanticSearchHit]] = []
     for ds_item, t_score, v_score in collected.values():
-        if q_vec is not None and v_score == 0.0 and ds_item.embedding:
+        if q_vec is not None and v_score == 0.0 and _has_vec(ds_item.embedding):
             v_score = cosine_similarity(q_vec, ds_item.embedding)
         hit = SemanticSearchHit(
             entity_type="dataset",
@@ -319,7 +324,7 @@ async def _pg_dual_channel_datasets(
             no_egress=bool(ds_item.no_egress or dom_no_egress.get(ds_item.domain_id, False)),
             metadata={"source_table": ds_item.source_table},
         )
-        candidates.append((t_score, v_score, bool(q_vec and ds_item.embedding), hit))
+        candidates.append((t_score, v_score, _has_vec(q_vec) and _has_vec(ds_item.embedding), hit))
     return _fuse_dual_channels(candidates, channel_k)
 
 
@@ -398,7 +403,7 @@ async def _search_portable(
             if req.dataset_id is not None and ds.id != req.dataset_id:
                 continue
             t_score = _keyword_score(q, ds.name, [ds.code, ds.description, ds.source_table])
-            v_score = cosine_similarity(q_vec, ds.embedding) if q_vec else 0.0
+            v_score = cosine_similarity(q_vec, ds.embedding) if _has_vec(q_vec) else 0.0
             dom = domains.get(ds.domain_id)
             hit = SemanticSearchHit(
                 entity_type="dataset",
@@ -413,7 +418,7 @@ async def _search_portable(
                 no_egress=bool(ds.no_egress or (dom.no_egress if dom else False)),
                 metadata={"source_table": ds.source_table},
             )
-            candidates.append((t_score, v_score, bool(q_vec and ds.embedding), hit))
+            candidates.append((t_score, v_score, _has_vec(q_vec) and _has_vec(ds.embedding), hit))
 
     if "metric" in entity_types:
         metrics = (
@@ -432,7 +437,7 @@ async def _search_portable(
             if isinstance(m_meta.get("aliases"), list):
                 extras.extend(str(a) for a in m_meta["aliases"])
             t_score = _keyword_score(q, m.name, extras)
-            v_score = cosine_similarity(q_vec, m.embedding) if q_vec else 0.0
+            v_score = cosine_similarity(q_vec, m.embedding) if _has_vec(q_vec) else 0.0
             dom = domains.get(m_ds.domain_id)
             hit = SemanticSearchHit(
                 entity_type="metric",
@@ -452,7 +457,7 @@ async def _search_portable(
                     "expression_sql": m.expression_sql,
                 },
             )
-            candidates.append((t_score, v_score, bool(q_vec and m.embedding), hit))
+            candidates.append((t_score, v_score, _has_vec(q_vec) and _has_vec(m.embedding), hit))
 
     if "dimension" in entity_types:
         dims = (
@@ -557,7 +562,7 @@ async def _search_portable(
                 *(g.metric_codes_json or []),
             ]
             t_score = _keyword_score(q, g.question, extras)
-            v_score = cosine_similarity(q_vec, g.embedding) if q_vec else 0.0
+            v_score = cosine_similarity(q_vec, g.embedding) if _has_vec(q_vec) else 0.0
             dom = domains.get(g_ds.domain_id)
             g_meta: dict[str, Any] = {
                 "dialect": g.dialect,
@@ -578,7 +583,7 @@ async def _search_portable(
                 no_egress=bool(g_ds.no_egress or (dom.no_egress if dom else False)),
                 metadata=g_meta,
             )
-            candidates.append((t_score, v_score, bool(q_vec and g.embedding), hit))
+            candidates.append((t_score, v_score, _has_vec(q_vec) and _has_vec(g.embedding), hit))
 
     fused = _fuse_dual_channels(candidates, channel_k)
     return fused[: req.top_k]

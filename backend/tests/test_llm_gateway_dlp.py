@@ -622,12 +622,41 @@ async def test_gateway_full_path_audit_no_trace_id_policy_error_and_single_final
 ) -> None:
     from app.core.errors import ServiceUnavailableError
 
+    user = (await db_session.execute(select(User).where(User.username == "admin"))).scalar_one()
+    admin_user_id = user.id
     mock_ok = MockTestProvider(default_content='{"metric": "net_rev", "dimension": "region"}')
     gw = LLMGateway(settings=test_settings, session=db_session, provider=mock_ok)
 
-    # 1. No trace_id passed -> auto-creates QueryTrace and persists BOTH audit & step
+    # 1a. No trace_id AND no user_id -> ONLY writes llm_egress_audits (never misattributes trace)
+    res_anon = await gw.chat_completion(
+        messages=[{"role": "user", "content": "匿名系统调用"}],
+        request_id="req-anon-no-trace",
+    )
+    assert res_anon.audit_id is not None
+    assert res_anon.trace_step_id is None
+    assert res_anon.query_trace_id is None
+    anon_audit = (
+        await db_session.execute(
+            select(LLMEgressAudit).where(LLMEgressAudit.request_id == "req-anon-no-trace")
+        )
+    ).scalar_one()
+    assert anon_audit.user_id is None
+    assert anon_audit.query_trace_id is None
+    anon_traces = (
+        (
+            await db_session.execute(
+                select(QueryTrace).where(QueryTrace.request_id == "req-anon-no-trace")
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert anon_traces == []
+
+    # 1b. No trace_id WITH explicit user_id -> auto-creates QueryTrace owned by that user
     res_no_trace = await gw.chat_completion(
         messages=[{"role": "user", "content": "查净营收"}],
+        user_id=admin_user_id,
         request_id="req-auto-trace-001",
     )
     assert res_no_trace.audit_id is not None
@@ -638,6 +667,7 @@ async def test_gateway_full_path_audit_no_trace_id_policy_error_and_single_final
             select(LLMEgressAudit).where(LLMEgressAudit.request_id == "req-auto-trace-001")
         )
     ).scalar_one()
+    auto_trace = await db_session.get(QueryTrace, res_no_trace.query_trace_id)
     auto_steps = (
         (
             await db_session.execute(
@@ -649,6 +679,7 @@ async def test_gateway_full_path_audit_no_trace_id_policy_error_and_single_final
         .scalars()
         .all()
     )
+    assert auto_trace is not None and auto_trace.user_id == admin_user_id
     assert auto_audit.query_trace_id == res_no_trace.query_trace_id
     assert len(auto_steps) == 1
     assert auto_steps[0].status == "ok"
@@ -662,6 +693,7 @@ async def test_gateway_full_path_audit_no_trace_id_policy_error_and_single_final
         await gw_bad_schema.structured_json(
             response_model=_PlanOutput,
             messages=[{"role": "user", "content": "规划查询"}],
+            user_id=admin_user_id,
             request_id="req-single-step-sv",
         )
     assert exc_sv.value.code == "LLM_SCHEMA_VALIDATION_FAILED"
@@ -691,14 +723,26 @@ async def test_gateway_full_path_audit_no_trace_id_policy_error_and_single_final
     assert sv_steps[0].status == "error"
     assert sv_steps[0].error_code == "LLM_SCHEMA_VALIDATION_FAILED"
 
-    # 3. Invalid LLMRequest parameters -> dual-table audit with status="error"
+    # 3. Invalid LLMRequest parameters -> rollback_first + zero prompt text in audit/step
+    rollback_calls = 0
+    orig_rollback = db_session.rollback
+
+    async def _tracked_rollback() -> None:
+        nonlocal rollback_calls
+        rollback_calls += 1
+        await orig_rollback()
+
+    monkeypatch.setattr(db_session, "rollback", _tracked_rollback)
+    invalid_prompt = "unredacted_prompt_marker_xyz_789"
     with pytest.raises(LLMProviderError) as exc_req:
         await gw.chat_completion(
-            messages=[{"role": "user", "content": "参数异常"}],
+            messages=[{"role": "user", "content": invalid_prompt}],
+            user_id=admin_user_id,
             temperature=9.9,
             request_id="req-invalid-params",
         )
     assert exc_req.value.code == "INVALID_LLM_REQUEST"
+    assert rollback_calls == 1
     inv_audit = (
         await db_session.execute(
             select(LLMEgressAudit).where(LLMEgressAudit.request_id == "req-invalid-params")
@@ -716,9 +760,12 @@ async def test_gateway_full_path_audit_no_trace_id_policy_error_and_single_final
         .all()
     )
     assert inv_audit.allowed is False
+    assert invalid_prompt not in (inv_audit.block_reason or "")
     assert len(inv_steps) == 1
     assert inv_steps[0].status == "error"
     assert inv_steps[0].error_code == "INVALID_LLM_REQUEST"
+    assert inv_steps[0].messages_json is None
+    assert inv_steps[0].output_payload_json is None
 
     # 4. DB policy load failure -> fail-closed + dual-table audit with zero raw plaintext
     async def _boom(*_args: object, **_kwargs: object) -> object:
@@ -729,6 +776,7 @@ async def test_gateway_full_path_audit_no_trace_id_policy_error_and_single_final
     with pytest.raises(ServiceUnavailableError) as exc_pol:
         await gw.chat_completion(
             messages=[{"role": "user", "content": secret_prompt}],
+            user_id=admin_user_id,
             request_id="req-policy-boom",
         )
     assert exc_pol.value.code == "DLP_POLICY_LOAD_FAILED"

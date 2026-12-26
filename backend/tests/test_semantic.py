@@ -688,6 +688,7 @@ async def test_hybrid_search_dual_channel_recalls_vector_only_match(
 
 def test_embedding_columns_expose_native_pgvector_cosine_distance() -> None:
     from app.db.models.semantic import GoldenSQL
+    from app.modules.semantic.retrieval import _has_vec, cosine_similarity
     from sqlalchemy.dialects import postgresql
 
     pg = postgresql.dialect()
@@ -697,3 +698,25 @@ def test_embedding_columns_expose_native_pgvector_cosine_distance() -> None:
         compiled = str(expr.compile(dialect=pg))
         assert "<=>" in compiled
         assert "CAST(" not in compiled
+
+    class _ArrayLike:
+        """Mimics numpy.ndarray truth-value ambiguity on multi-element arrays."""
+
+        def __init__(self, vals: list[float]) -> None:
+            self._vals = vals
+
+        def __bool__(self) -> bool:
+            raise ValueError("The truth value of an array with more than one element is ambiguous")
+
+        def __len__(self) -> int:
+            return len(self._vals)
+
+        def __iter__(self) -> object:
+            return iter(self._vals)
+
+    arr_a = _ArrayLike([1.0, 0.0, 0.0])
+    arr_b = _ArrayLike([1.0, 0.0, 0.0])
+    assert _has_vec(arr_a) is True
+    assert _has_vec(_ArrayLike([])) is False
+    assert _has_vec(None) is False
+    assert cosine_similarity(arr_a, arr_b) == 1.0

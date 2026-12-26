@@ -82,6 +82,11 @@ const SAFE_STEP_TITLES: Record<TraceStepCategory, string> = {
 };
 
 const SAFE_SSE_ERROR_MESSAGES = new Map<string, string>([
+  ["UNMODELED_QUERY_FORBIDDEN", "当前角色不可查询未认证库表。"],
+  ["UNMODELED_QUERY_DISABLED", "管理员已关闭该数据源的无语义层问数。"],
+  ["UNMODELED_EGRESS_BLOCKED", "防出网策略不允许直接生成裸库 SQL。"],
+  ["DATASOURCE_REQUIRED", "请从数据源管理页选择一个数据源开始问数。"],
+  ["UNMODELED_TABLE_NOT_FOUND", "未找到可查询的未建模表，请核对所选数据源。"],
   ["AST_VALIDATION_TIMEOUT", "查询安全校验超时，请稍后重试。"],
   ["SQL_GUARD_BLOCKED", "当前请求未通过只读安全或权限校验，已被系统拦截。"],
   ["SSE_PARSE_ERROR", "流式响应解析异常，请重试查询。"],

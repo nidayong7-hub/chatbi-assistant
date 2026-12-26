@@ -41,6 +41,7 @@ class QueryTrace(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     question: Mapped[str] = mapped_column(Text, nullable=False)
     # "track1_spec" | "track2_sql" | "file_sandbox" | "explorer_preview"
     track: Mapped[str] = mapped_column(String(32), nullable=False, default="track1_spec")
+    caliber_badge: Mapped[str | None] = mapped_column(String(32), nullable=True)
     spec_json: Mapped[dict[str, Any] | None] = mapped_column(JSONType, nullable=True)
     generated_sql: Mapped[str | None] = mapped_column(Text, nullable=True)
     guarded_sql: Mapped[str | None] = mapped_column(Text, nullable=True)

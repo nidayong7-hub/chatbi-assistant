@@ -40,11 +40,13 @@ import {
   SseStageStepper,
   type StepperStatus,
 } from "@/components/chat/sse-stepper";
+import { QueryCaliber } from "@/components/chat/caliber-badge";
 import { Track1ResultCard } from "@/components/chat/track1-result-card";
 import { Track2ResultCard } from "@/components/chat/track2-result-card";
 import { FeedbackModal } from "@/components/chat/feedback-modal";
 import { cn } from "@/lib/utils";
 import type {
+  CaliberBadge,
   ClarificationOption,
   DomainKey,
   RecomputeResponse,
@@ -79,6 +81,9 @@ interface LiveStreamMessage {
   stageIndex: number;
   status: StepperStatus;
   errorDetail?: string | null;
+  badge?: CaliberBadge | null;
+  datasourceId?: string | null;
+  table?: string | null;
   explanation?: string;
   sqlPreview?: string | null;
   columns?: string[];
@@ -95,10 +100,11 @@ interface LiveStreamMessage {
 
 export function ChatWorkbench() {
   const searchParams = useSearchParams();
-  const { user, canViewDevTrace, openTraceDrawer, openMetricPopover, toast } =
+  const { user, datasources, canViewDevTrace, openTraceDrawer, openMetricPopover, toast } =
     useApp();
 
   const [domain, setDomain] = React.useState<DomainKey>("sales");
+  const [datasourceId, setDatasourceId] = React.useState<string | null>(null);
   const [anchoredTable, setAnchoredTable] = React.useState<string | null>(null);
   const [liveSessionId, setLiveSessionId] = React.useState<string | null>(
     USE_MOCK ? "sess-demo-001" : null
@@ -148,13 +154,13 @@ export function ChatWorkbench() {
   }, []);
 
   const ensureSessionId = React.useCallback(
-    async (reqEpoch: number, signal: AbortSignal): Promise<string | null> => {
+    async (reqEpoch: number, signal: AbortSignal, source?: string | null): Promise<string | null> => {
       if (USE_MOCK) return "sess-demo-001";
       if (liveSessionId) return liveSessionId;
       const created = await api.createChatSession(
         {
-          title: `${DOMAINS[domain].name} 会话`,
-          domain,
+          title: source ? "指定数据源问数" : `${DOMAINS[domain].name} 会话`,
+          domain: source ? undefined : domain,
         },
         signal
       );
@@ -220,6 +226,7 @@ export function ChatWorkbench() {
       opts?: {
         simulateError?: boolean;
         overrideDomain?: DomainKey;
+        datasourceId?: string | null;
         overrideTable?: string | null;
         datasetRef?: string | null;
         clarificationSelected?: boolean;
@@ -229,6 +236,7 @@ export function ChatWorkbench() {
       if (!q) return;
       const msgId = `live-${Date.now()}`;
       const activeDom = opts?.overrideDomain ?? domain;
+      const source = opts?.datasourceId === undefined ? datasourceId : opts.datasourceId;
       const activeTbl =
         opts?.overrideTable !== undefined ? opts.overrideTable : anchoredTable;
       const reqEpoch = getSessionEpoch();
@@ -240,6 +248,8 @@ export function ChatWorkbench() {
         ...prev,
         {
           id: msgId,
+          datasourceId: source,
+          table: activeTbl,
           question: q,
           stageIndex: 0,
           status: "running",
@@ -256,7 +266,7 @@ export function ChatWorkbench() {
       );
 
       try {
-        const sessionId = await ensureSessionId(reqEpoch, controller.signal);
+        const sessionId = await ensureSessionId(reqEpoch, controller.signal, source);
         if (
           !sessionId ||
           reqEpoch !== getSessionEpoch() ||
@@ -268,6 +278,7 @@ export function ChatWorkbench() {
           sessionId,
           domain: activeDom,
           question: q,
+          datasourceId: source,
           anchoredTable: activeTbl,
           datasetRef: opts?.datasetRef,
           clarificationSelected: opts?.clarificationSelected,
@@ -325,6 +336,7 @@ export function ChatWorkbench() {
               if (evt.event === "interpretation") {
                 return {
                   ...m,
+                  badge: evt.caliber_badge,
                   explanation: canViewDevTrace
                     ? evt.explanation
                     : safeBusinessInterpretation(evt.track),
@@ -334,6 +346,7 @@ export function ChatWorkbench() {
               if (evt.event === "result") {
                 return {
                   ...m,
+                  badge: evt.caliber_badge ?? m.badge,
                   columns: evt.columns,
                   rows: evt.rows,
                   truncated: evt.truncated,
@@ -421,26 +434,29 @@ export function ChatWorkbench() {
         }
       }
     },
-    [anchoredTable, canViewDevTrace, domain, ensureSessionId]
+    [anchoredTable, canViewDevTrace, datasourceId, domain, ensureSessionId]
   );
 
   // Sync URL query params (?domain=&table=&q=) from Explorer / Semantic Layer links
   React.useEffect(() => {
     const domParam = searchParams.get("domain") as DomainKey | null;
+    const source = searchParams.get("datasource_id");
     const tblParam = searchParams.get("table");
     const qParam = searchParams.get("q");
-    const sig = `${domParam ?? ""}|${tblParam ?? ""}|${qParam ?? ""}`;
-    if (sig === "||" || initializedQueryRef.current === sig) return;
+    const sig = `${source ?? ""}|${domParam ?? ""}|${tblParam ?? ""}|${qParam ?? ""}`;
+    if (sig === "|||" || initializedQueryRef.current === sig) return;
     initializedQueryRef.current = sig;
 
     const nextDom = domParam && DOMAINS[domParam] ? domParam : undefined;
     if (nextDom) setDomain(nextDom);
+    setDatasourceId(source);
+    setAnchoredTable(tblParam);
     if (tblParam) {
-      setAnchoredTable(tblParam);
       toast(`已挂载锚定表：${tblParam}`);
     }
     if (qParam) {
       runLiveAsk(qParam, {
+        datasourceId: source,
         overrideDomain: nextDom,
         overrideTable: tblParam ?? null,
       });
@@ -457,6 +473,7 @@ export function ChatWorkbench() {
       setIsStreaming(false);
       setLiveMessages([]);
       setAnchoredTable(null);
+      setDatasourceId(null);
       setLiveSessionId(USE_MOCK ? "sess-demo-001" : null);
       setFeedbackState("none");
     }
@@ -469,6 +486,7 @@ export function ChatWorkbench() {
     setIsStreaming(false);
     setLiveMessages([]);
     setAnchoredTable(null);
+    setDatasourceId(null);
     setDomain("sales");
     setFeedbackState("none");
     if (!USE_MOCK) setLiveSessionId(null);
@@ -496,12 +514,14 @@ export function ChatWorkbench() {
           </div>
           {(Object.keys(DOMAINS) as DomainKey[]).map((key) => {
             const d = DOMAINS[key];
-            const active = domain === key;
+            const active = !datasourceId && domain === key;
             return (
               <button
                 key={key}
                 type="button"
                 onClick={() => {
+                  setDatasourceId(null);
+                  setAnchoredTable(null);
                   setDomain(key);
                   toast(`已切换至「${d.name}」`);
                 }}
@@ -599,17 +619,31 @@ export function ChatWorkbench() {
         {/* Top Context Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cb-border bg-cb-surface px-5 py-2 text-[12.5px]">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-bold text-cb-text">{currentDomain.name}</span>
-            <TrustBadge variant={currentDomain.coverageVariant}>
-              {currentDomain.coverageBadge}
-            </TrustBadge>
-            <TrustBadge variant={currentDomain.rlsVariant}>
-              <Shield className="h-3 w-3" />
-              {currentDomain.rlsBadge}
-            </TrustBadge>
-            <TrustBadge variant={currentDomain.summaryPolicyVariant}>
-              {currentDomain.summaryPolicyBadge}
-            </TrustBadge>
+            {!datasourceId && (
+              <>
+                <span className="font-bold text-cb-text">{currentDomain.name}</span>
+                <TrustBadge variant={currentDomain.coverageVariant}>
+                  {currentDomain.coverageBadge}
+                </TrustBadge>
+                <TrustBadge variant={currentDomain.rlsVariant}>
+                  <Shield className="h-3 w-3" />
+                  {currentDomain.rlsBadge}
+                </TrustBadge>
+                <TrustBadge variant={currentDomain.summaryPolicyVariant}>
+                  {currentDomain.summaryPolicyBadge}
+                </TrustBadge>
+              </>
+            )}
+            {datasourceId && (
+              <button
+                type="button"
+                onClick={() => { setDatasourceId(null); setAnchoredTable(null); }}
+                className="inline-flex items-center gap-1 text-xs text-cb-primary"
+                title="移除指定数据源及锚定表"
+              >
+                数据源 · {datasources.find((ds) => ds.id === datasourceId)?.name ?? datasourceId.slice(0, 8)} <X className="h-3 w-3" />
+              </button>
+            )}
             {anchoredTable && (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-cb-primary-border bg-cb-primary-soft px-2.5 py-[2px] font-mono text-[11.5px] font-semibold text-cb-primary">
                 <Table2 className="h-3 w-3" />
@@ -819,6 +853,7 @@ export function ChatWorkbench() {
                           ? "✓ SSE 流式完成"
                           : "正在执行 6 步流式管线..."}
                       </TrustBadge>
+                      {!msg.hasError && msg.badge && <QueryCaliber badge={msg.badge} />}
                       {msg.explanation && (
                         <TrustBadge variant="slate">{msg.explanation}</TrustBadge>
                       )}
@@ -845,7 +880,7 @@ export function ChatWorkbench() {
                       status={msg.status}
                       errorDetail={msg.errorDetail}
                       onRetry={() =>
-                        runLiveAsk(msg.question, { simulateError: false })
+                        runLiveAsk(msg.question, { datasourceId: msg.datasourceId, overrideTable: msg.table })
                       }
                     />
 
@@ -899,6 +934,16 @@ export function ChatWorkbench() {
                                 size="sm"
                                 className="border-cb-primary-border bg-white text-cb-primary hover:bg-blue-50"
                                 onClick={() => {
+                                  if (opt.anchored_table) {
+                                    setAnchoredTable(opt.anchored_table);
+                                    setDatasourceId(opt.datasource_id ?? null);
+                                    void runLiveAsk(msg.question, {
+                                      clarificationSelected: true,
+                                      datasourceId: opt.datasource_id,
+                                      overrideTable: opt.anchored_table,
+                                    });
+                                    return;
+                                  }
                                   const dsMatch = opt.value.match(
                                     /^使用数据集\s+([^\s：:]+)[：:]/
                                   );
@@ -906,6 +951,8 @@ export function ChatWorkbench() {
                                     `${msg.question}（确认口径：${opt.label} / ${opt.value}）`,
                                     {
                                       clarificationSelected: true,
+                                      datasourceId: msg.datasourceId,
+                                      overrideTable: msg.table,
                                       datasetRef: dsMatch ? dsMatch[1] : undefined,
                                     }
                                   );
@@ -952,7 +999,7 @@ export function ChatWorkbench() {
                     {!msg.hasError && msg.status !== "error" && msg.truncated && (
                       <div className="flex items-center gap-2 rounded-lg border border-cb-amber-border bg-cb-amber-bg px-3 py-1.5 text-[12px] text-amber-900">
                         <AlertTriangle className="h-3.5 w-3.5 text-cb-amber" />
-                        探索性口径已启用 LIMIT 1000 保护，请勿直接求和。
+                        结果已按查询上限截断，请勿直接求和。
                       </div>
                     )}
                     {!msg.hasError &&

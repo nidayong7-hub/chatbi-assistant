@@ -7,7 +7,7 @@ import re
 from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, RootModel, field_validator, model_validator
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$")
 
@@ -27,6 +27,7 @@ FilterOp = Literal[
 ]
 TimeGranularity = Literal["hour", "day", "week", "month", "quarter", "year"]
 SortDirection = Literal["asc", "desc"]
+CaliberBadge = Literal["certified", "metric_backed_exploratory", "unmodeled_sql"]
 QueryTrack = Literal["track1_spec", "track2_sql", "file_sandbox"]
 
 
@@ -153,6 +154,22 @@ class SemanticQuerySpec(BaseModel):
         return self
 
 
+class Track2Required(BaseModel):
+    needs_track2: Literal[True]
+    fallback_reason: str | None = Field(default=None, max_length=256)
+
+
+class Track1Plan(RootModel[Track2Required | SemanticQuerySpec]):
+    """The planning protocol allows refusal without weakening the executable spec."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_negative_flag(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value.get("needs_track2") is False:
+            return {k: v for k, v in value.items() if k not in {"needs_track2", "fallback_reason"}}
+        return value
+
+
 # --- SSE Streaming Event Contracts ---
 
 
@@ -167,6 +184,8 @@ class StageEvent(BaseModel):
 class ClarificationOption(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    anchored_table: str | None = None
+    datasource_id: str | None = None
     label: str = Field(min_length=1, max_length=120)
     value: str = Field(min_length=1, max_length=200)
 
@@ -183,6 +202,7 @@ class InterpretationEvent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     event: Literal["interpretation"] = "interpretation"
+    caliber_badge: CaliberBadge | None = None
     track: QueryTrack
     explanation: str = Field(min_length=1, max_length=2000)
     sql_preview: str | None = None
@@ -211,6 +231,7 @@ class ResultEvent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     event: Literal["result"] = "result"
+    caliber_badge: CaliberBadge | None = None
     columns: list[str]
     column_types: list[str] = Field(default_factory=list)
     rows: list[list[Any]] = Field(default_factory=list)

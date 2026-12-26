@@ -79,6 +79,7 @@ class AuditTraceHeaderSchema(BaseModel):
     user_name: str
     question: str
     track: str
+    caliber_badge: str | None = None
     spec_json: dict[str, Any] | None = None
     generated_sql: str | None = None
     guarded_sql: str | None = None

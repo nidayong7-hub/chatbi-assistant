@@ -118,8 +118,14 @@ class DataSourceConnector(Protocol):
         """Verify connectivity, credentials, and optionally read-only privileges."""
         ...
 
-    async def list_tables(self, schema: str | None = None) -> list[TableMeta]:
-        """Discover accessible tables/views and their column metadata."""
+    async def list_tables(
+        self,
+        schema: str | None = None,
+        *,
+        include_columns: bool = True,
+        table_name: str | None = None,
+    ) -> list[TableMeta]:
+        """Discover tables. Skip columns for catalog reads or load columns for one table."""
         ...
 
     async def explain_query(

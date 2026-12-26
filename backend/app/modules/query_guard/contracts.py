@@ -46,7 +46,8 @@ class CLSRule(BaseModel):
 class DatasetGuardConfig(BaseModel):
     """Per-dataset allowlist and governance rules enforced on every SQL query."""
 
-    dataset_id: uuid.UUID
+    dataset_id: uuid.UUID | None
+    single_table_only: bool = False
     datasource_id: uuid.UUID
     dialect: str
     allowed_tables: list[str] = Field(default_factory=list)

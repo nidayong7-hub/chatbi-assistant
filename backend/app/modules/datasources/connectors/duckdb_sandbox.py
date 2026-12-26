@@ -153,8 +153,19 @@ class DuckDBConnector(InProcessAsyncJobMixin, DataSourceConnector):
         finally:
             conn.close()
 
-    async def list_tables(self, schema: str | None = None) -> list[TableMeta]:
-        return await asyncio.to_thread(self._list_tables_sync, schema)
+    async def list_tables(
+        self,
+        schema: str | None = None,
+        *,
+        include_columns: bool = True,
+        table_name: str | None = None,
+    ) -> list[TableMeta]:
+        tables = await asyncio.to_thread(self._list_tables_sync, schema)
+        return [
+            t if include_columns else t.model_copy(update={"columns": []})
+            for t in tables
+            if table_name is None or t.table_name == table_name
+        ]
 
     def _explain_sync(self, sql: str, params: dict[str, Any] | None) -> ExplainEstimate:
         conn = self._open_locked_ro()

@@ -208,7 +208,13 @@ class ClickHouseConnector(InProcessAsyncJobMixin, DataSourceConnector):
                 error_message=self._sanitize_error(exc),
             )
 
-    async def list_tables(self, schema: str | None = None) -> list[TableMeta]:
+    async def list_tables(
+        self,
+        schema: str | None = None,
+        *,
+        include_columns: bool = True,
+        table_name: str | None = None,
+    ) -> list[TableMeta]:
         target_db = (schema or self.database).strip()
         if not _SAFE_DB_IDENT_RE.match(target_db):
             raise ValueError(f"Invalid ClickHouse database identifier: {target_db!r}")
@@ -221,14 +227,23 @@ class ClickHouseConnector(InProcessAsyncJobMixin, DataSourceConnector):
             """,  # noqa: S608
             timeout_seconds=15,
         )
-        c_resp = await self._post_sql(
-            f"""
+        c_resp = (
+            {}
+            if not include_columns
+            else await self._post_sql(
+                f"""
             SELECT database, table, name, type, is_in_primary_key, comment
             FROM system.columns
             WHERE database = '{target_db}'
+              AND ({{all_tables:UInt8}} = 1 OR table = {{target_table:String}})
             ORDER BY table, position
             """,  # noqa: S608
-            timeout_seconds=15,
+                query_params={
+                    "all_tables": int(table_name is None),
+                    "target_table": table_name or "",
+                },
+                timeout_seconds=15,
+            )
         )
         cols_by_key: dict[tuple[str, str], list[ColumnMeta]] = {}
         for r in c_resp.get("data", []):

@@ -54,6 +54,7 @@ export type TimeGranularity =
   | "year";
 
 export type SortDirection = "asc" | "desc";
+export type CaliberBadge = "certified" | "metric_backed_exploratory" | "unmodeled_sql";
 export type QueryTrack = "track1_spec" | "track2_sql" | "file_sandbox";
 export type DlpLevel = "L1" | "L2" | "L3";
 
@@ -87,6 +88,8 @@ export interface SemanticQuerySpec {
 }
 
 export interface ClarificationOption {
+  datasource_id?: string | null;
+  anchored_table?: string | null;
   label: string;
   value: string;
 }
@@ -98,12 +101,23 @@ export interface ChartSpec {
   reason?: string;
 }
 
+export interface ChatAskRequest {
+  question: string;
+  domain?: string;
+  datasource_id?: string;
+  anchored_table?: string;
+  dataset_ref?: string;
+  track?: "auto" | "track1_spec" | "track2_sql";
+  clarification_selected?: boolean;
+}
+
 export type ChatSSEEvent =
   | { event: "stage"; stage: string; message: string }
   | { event: "step_trace"; step: TraceStep }
   | { event: "clarification"; question: string; options: ClarificationOption[] }
   | {
       event: "interpretation";
+      caliber_badge?: CaliberBadge | null;
       track: QueryTrack;
       explanation: string;
       sql_preview?: string | null;
@@ -111,6 +125,7 @@ export type ChatSSEEvent =
     }
   | {
       event: "result";
+      caliber_badge?: CaliberBadge | null;
       columns: string[];
       column_types: string[];
       rows: unknown[][];
@@ -483,6 +498,7 @@ export interface BackendAuditTraceDetail {
     user_name?: string;
     question: string;
     track: string;
+    caliber_badge?: CaliberBadge | null;
     spec_json?: Record<string, unknown> | null;
     generated_sql?: string | null;
     guarded_sql?: string | null;
@@ -582,6 +598,7 @@ export interface YamlExportJsonResponse {
 }
 
 export interface CreateDatasourcePayload {
+  allow_unmodeled_query?: boolean;
   name: string;
   engine: string;
   host: string;
@@ -733,6 +750,7 @@ export interface GoldenSqlItem {
 export type DatasourceCategory = "oltp" | "olap" | "file" | "phase2";
 
 export interface DatasourceItem {
+  allow_unmodeled_query?: boolean;
   id: string;
   name: string;
   engine: string;

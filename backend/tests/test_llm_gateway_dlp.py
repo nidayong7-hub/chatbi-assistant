@@ -854,6 +854,7 @@ async def test_openai_compatible_null_content_and_track1_prompt_enums() -> None:
         "eq/neq/gt/gte/lt/lte/in/not_in/between/like/is_null/is_not_null",
         "last_month",
         "asc/desc",
+        "needs_track2",
+        "fallback_reason",
     ):
         assert token in sys_content
-

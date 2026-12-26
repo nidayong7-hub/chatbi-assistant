@@ -26,6 +26,7 @@ import {
   type SortingState,
 } from "@tanstack/react-table";
 import type { EChartsOption } from "echarts";
+import { QueryCaliber } from "@/components/chat/caliber-badge";
 import { TrustBadge } from "@/components/shared/trust-badge";
 import { Button } from "@/components/ui/button";
 import { EChartsBox } from "@/components/shared/echarts-box";
@@ -406,7 +407,7 @@ export function Track1ResultCard({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cb-border bg-[#FAFBFD] px-4 py-2.5">
         <div className="flex flex-wrap items-center gap-1.5">
-          <TrustBadge variant="emerald">✓ 已认证口径 · Track 1</TrustBadge>
+          <QueryCaliber badge="certified" />
           <TrustBadge variant="indigo">
             <Shield className="h-3 w-3" />
             RLS 已生效：华东大区

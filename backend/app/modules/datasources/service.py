@@ -153,6 +153,7 @@ def to_datasource_item(ds: DataSource) -> DatasourceItemResponse:
         defaultTable=str(meta["default_table"]) if meta.get("default_table") else None,
         is_read_only=ds.is_read_only,
         is_active=ds.is_active,
+        allow_unmodeled_query=ds.allow_unmodeled_query,
         default_timeout_seconds=ds.default_timeout_seconds,
         max_rows=ds.max_rows,
         last_tested_at=ds.last_tested_at,
@@ -428,6 +429,7 @@ class DatasourceService:
             encryption_key_version=key_version,
             is_read_only=True,
             is_active=True,
+            allow_unmodeled_query=payload.allow_unmodeled_query,
             default_timeout_seconds=payload.default_timeout_seconds,
             max_rows=payload.max_rows,
             last_tested_at=utc_now(),
@@ -504,6 +506,8 @@ class DatasourceService:
             conn_changed = True
         if payload.description is not None:
             ds.description = payload.description.strip()
+        if payload.allow_unmodeled_query is not None:
+            ds.allow_unmodeled_query = payload.allow_unmodeled_query
         if payload.is_active is not None:
             ds.is_active = payload.is_active
         if payload.default_timeout_seconds is not None:

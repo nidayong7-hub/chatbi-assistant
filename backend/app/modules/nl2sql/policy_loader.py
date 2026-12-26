@@ -8,6 +8,7 @@ from datetime import datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlglot import exp
 
 from app.core.errors import ForbiddenError, NotFoundError
 from app.db.base import utc_now
@@ -40,6 +41,7 @@ class ResolvedDatasetBundle:
     golden_sqls: list[GoldenSQL] = field(default_factory=list)
     rls_rules: list[RLSPredicateRule] = field(default_factory=list)
     cls_rules: list[CLSRule] = field(default_factory=list)
+    unmodeled: bool = False
     no_egress: bool = False
     egress_dlp_level: str = "L1"
 
@@ -54,10 +56,6 @@ class ResolvedDatasetBundle:
             if self.dataset.source_schema and self.dataset.source_schema.strip()
             else self.dataset.source_table
         )
-        allowed_tables = [table_ref]
-        if self.dataset.source_schema and self.dataset.source_schema.strip():
-            # Also permit bare name only if the schema is explicitly set on DuckDB main/postgres
-            pass
         cols = allowed_columns
         if cols is None:
             raw_cols = [
@@ -66,6 +64,14 @@ class ResolvedDatasetBundle:
                 if isinstance(c, dict) and c.get("name")
             ]
             cols = raw_cols
+        if self.unmodeled:
+            # Introspection returns physical spelling, including quoted mixed-case names.
+            table_ref = ".".join(
+                exp.to_identifier(part, quoted=True).sql(dialect=self.dialect)
+                for part in (self.dataset.source_schema, self.dataset.source_table)
+                if part
+            )
+            cols = [exp.to_identifier(c, quoted=True).sql(dialect=self.dialect) for c in cols]
         effective_max = min(
             max_rows or self.datasource.max_rows or 1000,
             self.datasource.max_rows or 10000,
@@ -73,9 +79,10 @@ class ResolvedDatasetBundle:
         )
         return DatasetGuardConfig(
             dataset_id=self.dataset.id,
+            single_table_only=True,
             datasource_id=self.datasource.id,
             dialect=self.dialect,
-            allowed_tables=allowed_tables,
+            allowed_tables=[table_ref],
             allowed_columns=cols,
             default_time_column=self.dataset.default_time_column,
             allow_track2_sql=bool(self.dataset.allow_track2_sql),
@@ -197,12 +204,15 @@ async def resolve_dataset_bundle(
     user_ctx: UserSecurityContext,
     dataset_id: uuid.UUID | None = None,
     dataset_ref: str | None = None,
+    datasource_id: uuid.UUID | None = None,
     domain_id: uuid.UUID | None = None,
     domain_code: str | None = None,
     require_datasource_ready: bool = True,
 ) -> ResolvedDatasetBundle:
     """Resolve an authorized Dataset and load its complete semantic & security bundle."""
     stmt = select(Dataset).where(Dataset.is_active.is_(True))
+    if datasource_id is not None:
+        stmt = stmt.where(Dataset.datasource_id == datasource_id)
     if dataset_id is not None:
         stmt = stmt.where(Dataset.id == dataset_id)
     elif domain_id is not None:
@@ -221,7 +231,7 @@ async def resolve_dataset_bundle(
 
     if dataset_ref:
         matched = [ds for ds in candidates if _dataset_matches_ref(ds, dataset_ref)]
-        if not matched and domain_code:
+        if not matched and domain_code and datasource_id is None:
             # Retry across all active datasets when caller passed a table ref from another domain
             all_active = list(
                 (await session.execute(select(Dataset).where(Dataset.is_active.is_(True))))
@@ -360,7 +370,11 @@ async def resolve_dataset_bundle(
     level_order = {"L1": 1, "L2": 2, "L3": 3}
     dom_lv = domain.egress_dlp_level if domain.egress_dlp_level in level_order else "L1"
     ds_lv = dataset.egress_dlp_level if dataset.egress_dlp_level in level_order else "L1"
-    eff_lv = min([dom_lv, ds_lv], key=lambda lv: level_order[lv])
+    source_lv = (datasource.connection_meta_json or {}).get("egress_dlp_level")
+    levels = [dom_lv, ds_lv]
+    if source_lv in level_order:
+        levels.append(source_lv)
+    eff_lv = min(levels, key=lambda lv: level_order[lv])
 
     return ResolvedDatasetBundle(
         domain=domain,
@@ -373,6 +387,10 @@ async def resolve_dataset_bundle(
         golden_sqls=goldens,
         rls_rules=rls_rules,
         cls_rules=cls_rules,
-        no_egress=bool(domain.no_egress or dataset.no_egress),
+        no_egress=bool(
+            domain.no_egress
+            or dataset.no_egress
+            or (datasource.connection_meta_json or {}).get("no_egress")
+        ),
         egress_dlp_level=eff_lv,
     )

@@ -196,7 +196,13 @@ class PostgresConnector(InProcessAsyncJobMixin, DataSourceConnector):
             if conn is not None:
                 await conn.close()
 
-    async def list_tables(self, schema: str | None = None) -> list[TableMeta]:
+    async def list_tables(
+        self,
+        schema: str | None = None,
+        *,
+        include_columns: bool = True,
+        table_name: str | None = None,
+    ) -> list[TableMeta]:
         target_schema = schema or self.default_schema
         conn = await self._open(timeout_seconds=15)
         try:
@@ -228,10 +234,16 @@ class PostgresConnector(InProcessAsyncJobMixin, DataSourceConnector):
                     """
                 )
 
-            col_rows = await conn.fetch(
-                """
+            col_rows = (
+                []
+                if not include_columns
+                else await conn.fetch(
+                    """
                 SELECT c.table_schema, c.table_name, c.column_name, c.data_type,
-                       c.is_nullable,
+                       c.is_nullable, col_description(
+                           to_regclass(format('%I.%I', c.table_schema, c.table_name)),
+                           c.ordinal_position
+                       ) AS column_comment,
                        EXISTS (
                            SELECT 1
                            FROM information_schema.table_constraints tc
@@ -245,8 +257,13 @@ class PostgresConnector(InProcessAsyncJobMixin, DataSourceConnector):
                        ) AS is_pk
                 FROM information_schema.columns c
                 WHERE c.table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+                  AND ($1::text IS NULL OR c.table_schema = $1)
+                  AND ($2::text IS NULL OR c.table_name = $2)
                 ORDER BY c.table_schema, c.table_name, c.ordinal_position
-                """
+                """,
+                    target_schema,
+                    table_name,
+                )
             )
             cols_by_key: dict[tuple[str, str], list[ColumnMeta]] = {}
             for r in col_rows:
@@ -257,6 +274,7 @@ class PostgresConnector(InProcessAsyncJobMixin, DataSourceConnector):
                         data_type=str(r["data_type"]),
                         nullable=str(r["is_nullable"]).upper() == "YES",
                         is_primary_key=bool(r["is_pk"]),
+                        comment=r.get("column_comment"),
                     )
                 )
 

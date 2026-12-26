@@ -66,6 +66,7 @@ class ChatAskRequest(BaseModel):
     domain: str | None = Field(default=None, max_length=64)
     domain_id: uuid.UUID | None = None
     question: str = Field(min_length=1, max_length=2000)
+    datasource_id: uuid.UUID | None = None
     anchored_table: str | None = Field(default=None, max_length=255)
     dataset_ref: str | None = Field(default=None, max_length=255)
     dataset_id: uuid.UUID | None = None

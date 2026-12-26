@@ -30,6 +30,7 @@ import type {
   BackendAuditTraceDetail,
   BackendAuditTraceStep,
   BusinessRule,
+  ChatAskRequest,
   ChatFeedbackPayload,
   ChatFeedbackResponse,
   ChatMessageItem,
@@ -913,6 +914,7 @@ export const api = {
     sessionId: string;
     domain: DomainKey;
     question: string;
+    datasourceId?: string | null;
     anchoredTable?: string | null;
     datasetRef?: string | null;
     track?: "auto" | "track1_spec" | "track2_sql";
@@ -929,6 +931,7 @@ export const api = {
         return {
           event: "interpretation",
           track: evt.track,
+          caliber_badge: evt.caliber_badge,
           explanation: safeBusinessInterpretation(evt.track),
           // Strictly drop sql_preview and spec for non-privileged roles
         };
@@ -963,13 +966,14 @@ export const api = {
           },
           credentials: "include",
           body: JSON.stringify({
-            domain: params.domain,
+            domain: params.datasourceId ? undefined : params.domain,
             question: params.question,
+            datasource_id: params.datasourceId ?? undefined,
             anchored_table: params.anchoredTable ?? undefined,
             dataset_ref: params.datasetRef ?? undefined,
             track: params.track ?? "auto",
             clarification_selected: Boolean(params.clarificationSelected),
-          }),
+          } satisfies ChatAskRequest),
           signal: params.signal,
         }
       );
@@ -1095,8 +1099,8 @@ export const api = {
 
     // Mock 6-step SSE stream with realistic timings + step_trace
     const stages = [
-      { stage: "rewrite", message: "意图识别与多轮指代改写", kind: "LLM" as SpanKind, dur: 110 },
       { stage: "retrieve", message: "权限裁剪与语义检索", kind: "RETRIEVER" as SpanKind, dur: 150 },
+      { stage: "rewrite", message: "意图识别与多轮指代改写", kind: "LLM" as SpanKind, dur: 110 },
       { stage: "plan", message: "智能体规划 / 生成查询", kind: "LLM" as SpanKind, dur: 480 },
       { stage: "guardrail", message: "sqlglot AST 安全校验与 RLS 改写", kind: "GUARDRAIL" as SpanKind, dur: 55 },
       { stage: "execute", message: "只读数据源执行查询", kind: "DB" as SpanKind, dur: 180 },
@@ -1164,6 +1168,7 @@ export const api = {
 
     yield projectEvent({
       event: "interpretation",
+      caliber_badge: isExcel ? null : "certified",
       track: isExcel ? "file_sandbox" : "track1_spec",
       explanation: isFinance
         ? "高敏财务域：强制绑定法人主体 RLS 与 no_egress 防出网策略。"
@@ -1181,6 +1186,7 @@ export const api = {
 
     yield {
       event: "result",
+      caliber_badge: isExcel ? null : "certified",
       columns: isFinance
         ? ["法人主体", "确认收入(万元)", "预算达成率(%)"]
         : isExcel
@@ -1398,6 +1404,20 @@ export const api = {
     };
   },
 
+  async setUnmodeledQuery(
+    datasource: DatasourceItem,
+    allowed: boolean,
+    signal?: AbortSignal
+  ): Promise<DatasourceItem> {
+    const patch = { allow_unmodeled_query: allowed };
+    if (USE_MOCK) return { ...datasource, ...patch };
+    return apiFetch<DatasourceItem>(`/datasources/${encodeURIComponent(datasource.id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+      signal,
+    });
+  },
+
   async createDatasource(
     payload: CreateDatasourcePayload,
     signal?: AbortSignal
@@ -1420,6 +1440,7 @@ export const api = {
         : "SR";
     return {
       id: `ds-${Date.now()}`,
+      allow_unmodeled_query: payload.allow_unmodeled_query ?? true,
       name: payload.name,
       engine: payload.engine,
       cat:

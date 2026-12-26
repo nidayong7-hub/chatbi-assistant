@@ -185,7 +185,13 @@ class MySQLConnector(InProcessAsyncJobMixin, DataSourceConnector):
             if conn is not None:
                 conn.close()
 
-    async def list_tables(self, schema: str | None = None) -> list[TableMeta]:
+    async def list_tables(
+        self,
+        schema: str | None = None,
+        *,
+        include_columns: bool = True,
+        table_name: str | None = None,
+    ) -> list[TableMeta]:
         target_schema = schema or self.database
         conn = await self._open(timeout_seconds=15)
         try:
@@ -201,17 +207,19 @@ class MySQLConnector(InProcessAsyncJobMixin, DataSourceConnector):
                 )
                 table_rows = await cur.fetchall()
 
-                await cur.execute(
-                    """
-                    SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE,
-                           IS_NULLABLE, COLUMN_KEY, COLUMN_COMMENT
-                    FROM information_schema.COLUMNS
-                    WHERE TABLE_SCHEMA = %s
-                    ORDER BY TABLE_NAME, ORDINAL_POSITION
-                    """,
-                    (target_schema,),
-                )
-                col_rows = await cur.fetchall()
+                col_rows = []
+                if include_columns:
+                    await cur.execute(
+                        """
+                        SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE,
+                               IS_NULLABLE, COLUMN_KEY, COLUMN_COMMENT
+                        FROM information_schema.COLUMNS
+                        WHERE TABLE_SCHEMA = %s AND (%s IS NULL OR TABLE_NAME = %s)
+                        ORDER BY TABLE_NAME, ORDINAL_POSITION
+                        """,
+                        (target_schema, table_name, table_name),
+                    )
+                    col_rows = await cur.fetchall()
 
             cols_by_key: dict[tuple[str, str], list[ColumnMeta]] = {}
             for r in col_rows:

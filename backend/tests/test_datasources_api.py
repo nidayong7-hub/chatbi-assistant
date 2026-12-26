@@ -118,6 +118,13 @@ async def test_datasources_crud_and_aes_gcm_encryption(
     assert created["name"] == "核心交易分析库"
     assert created["engine"] == "PostgreSQL"
     assert created["abbr"] == "PG"
+    assert created["allow_unmodeled_query"] is True
+    url = f"/api/v1/datasources/{created['id']}"
+    change = {"allow_unmodeled_query": False}
+    assert (await client.patch(url, headers=viewer_headers, json=change)).status_code == 403
+    patched = await client.patch(url, headers=admin_headers, json=change)
+    assert patched.json()["allow_unmodeled_query"] is False
+    assert (await client.get(url, headers=admin_headers)).json()["allow_unmodeled_query"] is False
     assert created["last_test_status"] == "ok_readonly"
     assert "SuperSecretPgPassword!999" not in create_resp.text
     assert "credentials_encrypted" not in created

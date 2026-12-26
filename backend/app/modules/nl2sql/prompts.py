@@ -3,9 +3,40 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from app.db.models.semantic import BusinessRule, Dataset, Dimension, GoldenSQL, Metric
+
+
+def _dimension_context(dimensions: list[Dimension], restricted: set[str]) -> list[dict[str, Any]]:
+    result = []
+    for d in dimensions:
+        identifiers = set(re.findall(r"\w+", (d.column_expr or "").casefold())) | {
+            d.code.casefold()
+        }
+        if not d.is_active or d.no_egress or d.is_sensitive or restricted & identifiers:
+            continue
+        entry: dict[str, Any] = {
+            "code": d.code,
+            "name": d.name,
+            "type": d.data_type,
+            "is_time": d.is_time_dimension,
+            "synonyms": [s for s in (d.synonyms_json or []) if "=" not in s],
+        }
+        raw = d.enum_values_json or []
+        if 0 < len(raw) <= 50:
+            values = list(
+                dict.fromkeys(
+                    v.strip()
+                    for v in raw
+                    if isinstance(v, str) and v.strip() and len(v) <= 128 and v.isprintable()
+                )
+            )
+            if values:
+                entry["enum_values"] = values
+        result.append(entry)
+    return result
 
 
 def _schema_columns_summary(dataset: Dataset) -> list[dict[str, str]]:
@@ -63,6 +94,7 @@ def build_track1_spec_messages(
     dimensions: list[Dimension],
     rules: list[BusinessRule],
     golden_sqls: list[GoldenSQL],
+    restricted_columns: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Prompt emitting strict Track 1 SemanticQuerySpec JSON."""
     system = (
@@ -73,6 +105,8 @@ def build_track1_spec_messages(
         "filters ([{field, op, value}]), "
         "time_range ({column, start?, end?, relative?, granularity?} | null), "
         "order_by ([{field, direction}]), limit (1..10000)。\n"
+        '若规范无法准确表达问题，仅输出 {"needs_track2":true,"fallback_reason":"简述能力限制"}。'
+        "不得省略条件。优先使用 enum_values 中的存储值，__LOCAL_ 前缀占位值须原样保留。"
         "枚举约束："
         "filters[].op 仅允许 eq/neq/gt/gte/lt/lte/in/not_in/between/like/"
         "is_null/is_not_null（禁止使用 =、!=、<>、>、< 等 SQL 符号；"
@@ -101,17 +135,7 @@ def build_track1_spec_messages(
             for m in metrics
             if m.is_active and not m.no_egress
         ],
-        "dimensions": [
-            {
-                "code": d.code,
-                "name": d.name,
-                "type": d.data_type,
-                "is_time": d.is_time_dimension,
-                "synonyms": list(d.synonyms_json or []),
-            }
-            for d in dimensions
-            if d.is_active and not d.no_egress and not d.is_sensitive
-        ],
+        "dimensions": _dimension_context(dimensions, restricted_columns or set()),
         "business_rules": [
             {"title": r.title, "rule_text": r.rule_text, "type": r.rule_type}
             for r in rules
@@ -134,9 +158,11 @@ def build_track2_sql_messages(
     question: str,
     dataset: Dataset,
     dialect: str,
+    dimensions: list[Dimension] | None = None,
     metrics: list[Metric],
     rules: list[BusinessRule],
     golden_sqls: list[GoldenSQL],
+    restricted_columns: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Prompt emitting controlled single read-only SELECT SQL (Track 2)."""
     table_ref = (
@@ -146,6 +172,7 @@ def build_track2_sql_messages(
     )
     system = (
         f"你是企业级受控 SQL 生成器（Track 2），目标方言：{dialect}。"
+        "优先采用 enum_values 中的存储值，禁止 JOIN。"
         f"只能查询表 {table_ref}，必须生成单条只读 SELECT 语句，禁止 DDL/DML/多语句/SELECT *。"
         '只输出严格 JSON：{"sql": "SELECT ...", "explanation": "简短说明"}。'
     )
@@ -154,6 +181,7 @@ def build_track2_sql_messages(
         "table": table_ref,
         "dialect": dialect,
         "columns": _schema_columns_summary(dataset),
+        "dimensions": _dimension_context(dimensions or [], restricted_columns or set()),
         "metrics_ref": [
             {"code": m.code, "name": m.name, "expression": m.expression_sql}
             for m in metrics

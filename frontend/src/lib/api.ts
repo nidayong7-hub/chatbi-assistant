@@ -30,6 +30,9 @@ import type {
   BackendAuditTraceDetail,
   BackendAuditTraceStep,
   BusinessRule,
+  ChatFeedbackPayload,
+  ChatFeedbackResponse,
+  ChatMessageItem,
   ChatSessionItem,
   ChatSSEEvent,
   CreateDatasourcePayload,
@@ -47,9 +50,11 @@ import type {
   RecomputeRequest,
   RecomputeResponse,
   SemanticDimension,
+  SemanticDomainItem,
   SemanticFilter,
   SemanticMetric,
   SemanticQuerySpec,
+  SemanticWorkspaceResponse,
   SpanKind,
   TokenResponse,
   TraceSpan,
@@ -62,6 +67,8 @@ import type {
   Track1MetricKey,
   Track1RangeKey,
   UserProfile,
+  YamlExportJsonResponse,
+  YamlImportSummary,
 } from "@/types/contracts";
 
 export const API_BASE_URL =
@@ -769,7 +776,8 @@ export const api = {
   async createChatSession(
     params: {
       title?: string;
-      domain?: DomainKey;
+      domain?: DomainKey | string;
+      domain_id?: string;
       dataset_id?: string;
     },
     signal?: AbortSignal
@@ -786,6 +794,79 @@ export const api = {
       title: params.title ?? "新建演示会话",
       created_at: new Date().toISOString(),
     };
+  },
+
+  async getChatSessions(signal?: AbortSignal): Promise<ChatSessionItem[]> {
+    if (!USE_MOCK) {
+      return apiFetch<ChatSessionItem[]>("/chat/sessions", { signal });
+    }
+    return [
+      {
+        id: "sess-demo-001",
+        title: "华东销售分析会话",
+        created_at: new Date().toISOString(),
+      },
+    ];
+  },
+
+  async getChatMessages(
+    sessionId: string,
+    signal?: AbortSignal
+  ): Promise<ChatMessageItem[]> {
+    if (!USE_MOCK) {
+      return apiFetch<ChatMessageItem[]>(
+        `/chat/sessions/${encodeURIComponent(sessionId)}/messages`,
+        { signal }
+      );
+    }
+    return [];
+  },
+
+  async submitChatFeedback(
+    messageId: string,
+    payload: ChatFeedbackPayload
+  ): Promise<ChatFeedbackResponse> {
+    if (!USE_MOCK) {
+      return apiFetch<ChatFeedbackResponse>(
+        `/chat/messages/${encodeURIComponent(messageId)}/feedback`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }
+      );
+    }
+    return {
+      id: `fb-mock-${Date.now()}`,
+      user_id: DEMO_USER.id,
+      chat_message_id: messageId,
+      query_trace_id: payload.query_trace_id ?? null,
+      rating: payload.rating,
+      reason_code: payload.reason_code ?? null,
+      comment: payload.comment ?? null,
+      promoted_to_golden: false,
+      created_at: new Date().toISOString(),
+    };
+  },
+
+  async exportChatMessage(
+    messageId: string,
+    format: "csv" | "json" = "csv"
+  ): Promise<string> {
+    if (!USE_MOCK) {
+      const headers = new Headers();
+      if (accessTokenMemory) {
+        headers.set("Authorization", `Bearer ${accessTokenMemory}`);
+      }
+      const res = await fetch(
+        `${API_BASE_URL}/chat/messages/${encodeURIComponent(messageId)}/export?format=${format}`,
+        { headers, credentials: "include" }
+      );
+      if (!res.ok) {
+        throw new ApiError(res.status, safeStatusMessage(res.status));
+      }
+      return res.text();
+    }
+    return "";
   },
 
   // --- Chat Track 1 Recompute (/api/v1/chat/recompute) ---
@@ -1339,14 +1420,75 @@ export const api = {
   },
 
   // --- Semantic Layer (/api/v1/semantic/*) ---
-  async getSemanticBundle(): Promise<{
+  async getSemanticDomains(
+    signal?: AbortSignal
+  ): Promise<SemanticDomainItem[]> {
+    if (!USE_MOCK) {
+      return apiFetch<SemanticDomainItem[]>("/semantic/domains", { signal });
+    }
+    return [
+      {
+        id: "dom-sales",
+        code: "sales",
+        name: "销售分析域",
+        description: "区域销售与经营分析",
+        egress_dlp_level: "L1",
+        no_egress: false,
+        is_active: true,
+      },
+      {
+        id: "dom-finance",
+        code: "finance",
+        name: "财务域",
+        description: "高敏财务域",
+        egress_dlp_level: "L3",
+        no_egress: true,
+        is_active: true,
+      },
+    ];
+  },
+
+  async getSemanticWorkspace(
+    domainCode: string,
+    signal?: AbortSignal
+  ): Promise<SemanticWorkspaceResponse> {
+    if (!USE_MOCK) {
+      return apiFetch<SemanticWorkspaceResponse>(
+        `/semantic/workspace/${encodeURIComponent(domainCode)}`,
+        { signal }
+      );
+    }
+    return {
+      domain: {
+        id: `dom-${domainCode}`,
+        code: domainCode,
+        name: domainCode === "finance" ? "财务域" : "销售分析域",
+        description: "",
+        egress_dlp_level: domainCode === "finance" ? "L3" : "L1",
+        no_egress: domainCode === "finance",
+        is_active: true,
+      },
+      metrics: INITIAL_METRICS,
+      dimensions: INITIAL_DIMENSIONS,
+      rules: INITIAL_RULES,
+      goldenSqls: INITIAL_GOLDEN_SQLS,
+    };
+  },
+
+  async getSemanticBundle(domainCode = "sales"): Promise<{
     metrics: SemanticMetric[];
     dimensions: SemanticDimension[];
     rules: BusinessRule[];
     goldenSqls: GoldenSqlItem[];
   }> {
     if (!USE_MOCK) {
-      return apiFetch("/semantic/bundle");
+      const ws = await api.getSemanticWorkspace(domainCode);
+      return {
+        metrics: ws.metrics,
+        dimensions: ws.dimensions,
+        rules: ws.rules,
+        goldenSqls: ws.goldenSqls,
+      };
     }
     return {
       metrics: INITIAL_METRICS,
@@ -1354,6 +1496,57 @@ export const api = {
       rules: INITIAL_RULES,
       goldenSqls: INITIAL_GOLDEN_SQLS,
     };
+  },
+
+  async exportSemanticYaml(
+    domainCode: string,
+    format: "json" | "yaml" = "json",
+    signal?: AbortSignal
+  ): Promise<YamlExportJsonResponse> {
+    if (!USE_MOCK) {
+      return apiFetch<YamlExportJsonResponse>(
+        `/semantic/yaml/export?domain_code=${encodeURIComponent(domainCode)}&format=${format}`,
+        { signal }
+      );
+    }
+    return { domain_code: domainCode, yaml_content: "", counts: {} };
+  },
+
+  async importSemanticYaml(payload: {
+    yaml_content: string;
+    default_datasource_id?: string;
+    dry_run?: boolean;
+  }): Promise<YamlImportSummary> {
+    return apiFetch<YamlImportSummary>("/semantic/yaml/import", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateSemanticRule(
+    ruleId: string,
+    payload: { is_active?: boolean; title?: string; rule_text?: string }
+  ): Promise<Record<string, unknown>> {
+    return apiFetch<Record<string, unknown>>(
+      `/semantic/rules/${encodeURIComponent(ruleId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  async verifyGoldenSql(
+    goldenSqlId: string,
+    isVerified = true
+  ): Promise<Record<string, unknown>> {
+    return apiFetch<Record<string, unknown>>(
+      `/semantic/golden-sqls/${encodeURIComponent(goldenSqlId)}/verify`,
+      {
+        method: "POST",
+        body: JSON.stringify({ is_verified: isVerified }),
+      }
+    );
   },
 
   // --- Feedback & Eval (/api/v1/eval/*) ---

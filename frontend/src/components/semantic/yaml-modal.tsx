@@ -11,6 +11,8 @@ import {
 import { Button } from "@/components/ui/button";
 import { TrustBadge } from "@/components/shared/trust-badge";
 import { useApp } from "@/components/providers/app-provider";
+import { api, USE_MOCK } from "@/lib/api";
+import { formatSafeErrorForUser } from "@/lib/authz";
 import {
   generateSemanticYaml,
   parseSemanticYaml,
@@ -23,11 +25,16 @@ import { cn, downloadTextFile } from "@/lib/utils";
 export function YamlModal({
   open,
   onOpenChange,
+  domainCode = "sales",
+  onImported,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  domainCode?: string;
+  onImported?: () => void;
 }) {
   const {
+    canViewDevTrace,
     metrics,
     setMetrics,
     dimensions,
@@ -50,8 +57,22 @@ export function YamlModal({
   });
   const [importText, setImportText] = React.useState("");
   const [preview, setPreview] = React.useState<ParsedYamlPreview | null>(null);
+  const [liveExportYaml, setLiveExportYaml] = React.useState<string>("");
+  const [submitting, setSubmitting] = React.useState(false);
 
-  const yamlOutput = React.useMemo(
+  React.useEffect(() => {
+    if (!open || mode !== "export" || USE_MOCK) return;
+    const controller = new AbortController();
+    api
+      .exportSemanticYaml(domainCode, "json", controller.signal)
+      .then((res) => setLiveExportYaml(res.yaml_content))
+      .catch((err) => {
+        toast(formatSafeErrorForUser(err, canViewDevTrace, "导出 YAML 失败"));
+      });
+    return () => controller.abort();
+  }, [canViewDevTrace, domainCode, mode, open, toast]);
+
+  const localYamlOutput = React.useMemo(
     () =>
       generateSemanticYaml({
         domain: exportDomain,
@@ -63,6 +84,7 @@ export function YamlModal({
       }),
     [dimensions, exportDomain, goldenSqls, metrics, rules, scopes]
   );
+  const yamlOutput = !USE_MOCK && liveExportYaml ? liveExportYaml : localYamlOutput;
 
   const handleParse = () => {
     if (!importText.trim()) {
@@ -72,8 +94,29 @@ export function YamlModal({
     setPreview(parseSemanticYaml(importText));
   };
 
-  const handleApply = () => {
+  const handleApply = async () => {
     if (!preview || preview.error) return;
+    if (!USE_MOCK) {
+      setSubmitting(true);
+      try {
+        const res = await api.importSemanticYaml({
+          yaml_content: importText,
+          dry_run: false,
+        });
+        toast(
+          `已导入域 ${res.domain_code}（新增 ${Object.values(res.created).reduce((a, b) => a + b, 0)} · 更新 ${Object.values(res.updated).reduce((a, b) => a + b, 0)}）`
+        );
+        onImported?.();
+        setPreview(null);
+        setImportText("");
+        onOpenChange(false);
+      } catch (err) {
+        toast(formatSafeErrorForUser(err, canViewDevTrace, "导入 YAML 失败"));
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
     const today = new Date().toISOString().slice(0, 10);
     if (preview.metrics.length > 0) {
       setMetrics((prev) => {
@@ -403,10 +446,10 @@ export function YamlModal({
               </Button>
               <Button
                 size="sm"
-                disabled={!preview || Boolean(preview.error)}
-                onClick={handleApply}
+                disabled={!preview || Boolean(preview.error) || submitting}
+                onClick={() => void handleApply()}
               >
-                确认合并并生效
+                {submitting ? "正在导入..." : "确认合并并生效"}
               </Button>
             </>
           )}

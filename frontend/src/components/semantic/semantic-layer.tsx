@@ -27,8 +27,10 @@ import {
   SemanticCreateModal,
   type CreateModalMode,
 } from "@/components/semantic/create-modals";
+import { api, getSessionEpoch, isAbortError, USE_MOCK } from "@/lib/api";
+import { formatSafeErrorForUser } from "@/lib/authz";
 import { cn } from "@/lib/utils";
-import type { SemanticDimension } from "@/types/contracts";
+import type { SemanticDimension, SemanticDomainItem } from "@/types/contracts";
 
 type SemanticTab = "metrics" | "dimensions" | "business_rules" | "golden_sqls";
 
@@ -36,12 +38,15 @@ export function SemanticLayer() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const {
+    canViewDevTrace,
     metrics,
+    setMetrics,
     dimensions,
     setDimensions,
     rules,
     setRules,
     goldenSqls,
+    setGoldenSqls,
     openMetricDrawer,
     toast,
   } = useApp();
@@ -52,6 +57,69 @@ export function SemanticLayer() {
   const [detailDim, setDetailDim] = React.useState<SemanticDimension | null>(
     null
   );
+  const [domains, setDomains] = React.useState<SemanticDomainItem[]>([]);
+  const [activeDomainCode, setActiveDomainCode] = React.useState<string>("sales");
+  const [loadingWorkspace, setLoadingWorkspace] = React.useState<boolean>(false);
+  const [workspaceError, setWorkspaceError] = React.useState<string | null>(null);
+
+  const loadSemanticWorkspace = React.useCallback(
+    async (domainCode?: string, signal?: AbortSignal) => {
+      if (USE_MOCK) return;
+      const reqEpoch = getSessionEpoch();
+      setLoadingWorkspace(true);
+      setWorkspaceError(null);
+      try {
+        const domainList = await api.getSemanticDomains(signal);
+        if (reqEpoch !== getSessionEpoch() || signal?.aborted) return;
+        setDomains(domainList);
+        const targetCode =
+          domainCode && domainList.some((d) => d.code === domainCode)
+            ? domainCode
+            : domainList.some((d) => d.code === activeDomainCode)
+            ? activeDomainCode
+            : domainList[0]?.code;
+        if (!targetCode) {
+          setMetrics([]);
+          setDimensions([]);
+          setRules([]);
+          setGoldenSqls([]);
+          return;
+        }
+        setActiveDomainCode(targetCode);
+        const ws = await api.getSemanticWorkspace(targetCode, signal);
+        if (reqEpoch !== getSessionEpoch() || signal?.aborted) return;
+        setMetrics(ws.metrics);
+        setDimensions(ws.dimensions);
+        setRules(ws.rules);
+        setGoldenSqls(ws.goldenSqls);
+      } catch (err) {
+        if (reqEpoch !== getSessionEpoch() || isAbortError(err)) return;
+        setWorkspaceError(
+          formatSafeErrorForUser(err, canViewDevTrace, "加载语义层工作台失败")
+        );
+      } finally {
+        if (reqEpoch === getSessionEpoch() && !signal?.aborted) {
+          setLoadingWorkspace(false);
+        }
+      }
+    },
+    [
+      activeDomainCode,
+      canViewDevTrace,
+      setDimensions,
+      setGoldenSqls,
+      setMetrics,
+      setRules,
+    ]
+  );
+
+  React.useEffect(() => {
+    if (USE_MOCK) return;
+    const controller = new AbortController();
+    void loadSemanticWorkspace(undefined, controller.signal);
+    return () => controller.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Filters
   const [mKw, setMKw] = React.useState("");
@@ -191,12 +259,37 @@ export function SemanticLayer() {
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            {!USE_MOCK && domains.length > 0 && (
+              <select
+                value={activeDomainCode}
+                onChange={(e) => {
+                  const code = e.target.value;
+                  setActiveDomainCode(code);
+                  void loadSemanticWorkspace(code);
+                }}
+                className="rounded-[7px] border border-cb-border-strong bg-cb-surface px-2.5 py-1 text-[12.5px] outline-none"
+              >
+                {domains.map((d) => (
+                  <option key={d.id} value={d.code}>
+                    {d.name} ({d.code})
+                  </option>
+                ))}
+              </select>
+            )}
             <Button
               variant="outline"
               size="sm"
-              onClick={() => toast("已刷新语义层向量索引与 pg_trgm 本地词表（0.9s）")}
+              disabled={loadingWorkspace}
+              onClick={() => {
+                if (USE_MOCK) {
+                  toast("已刷新语义层向量索引与 pg_trgm 本地词表（0.9s）");
+                } else {
+                  void loadSemanticWorkspace(activeDomainCode);
+                  toast("已同步最新语义层工作台数据");
+                }
+              }}
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className={cn("h-3.5 w-3.5", loadingWorkspace && "animate-spin")} />
               刷新语义索引
             </Button>
             <Button
@@ -216,6 +309,11 @@ export function SemanticLayer() {
         </div>
 
         {/* 4-Tab Bar */}
+        {workspaceError && (
+          <div className="mb-3 rounded-[9px] border border-cb-rose-border bg-cb-rose-bg px-3.5 py-2 text-[12.5px] text-rose-900">
+            {workspaceError}
+          </div>
+        )}
         <div
           role="tablist"
           className="mb-4 flex flex-wrap items-center gap-1 border-b-[1.5px] border-cb-border"
@@ -927,7 +1025,14 @@ export function SemanticLayer() {
         )}
       </div>
 
-      <YamlModal open={yamlOpen} onOpenChange={setYamlOpen} />
+      <YamlModal
+        open={yamlOpen}
+        onOpenChange={setYamlOpen}
+        domainCode={activeDomainCode}
+        onImported={() => {
+          if (!USE_MOCK) void loadSemanticWorkspace(activeDomainCode);
+        }}
+      />
       <DimensionDetailSheet
         dimension={detailDim}
         onClose={() => setDetailDim(null)}

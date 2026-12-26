@@ -19,6 +19,7 @@ from app.core.logging import configure_logging, set_request_id
 from app.db.session import check_db_ready, dispose_db, init_db
 from app.modules.audit.router import router as audit_router
 from app.modules.auth.router import router as auth_router
+from app.modules.chat.router import router as chat_router
 from app.modules.datasources.router import router as datasources_router
 from app.modules.explorer.router import router as explorer_router
 from app.modules.files.router import router as files_router
@@ -202,6 +203,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(files_router, prefix=cfg.api_v1_prefix)
     app.include_router(audit_router, prefix=cfg.api_v1_prefix)
     app.include_router(semantic_router, prefix=cfg.api_v1_prefix)
+    app.include_router(chat_router, prefix=cfg.api_v1_prefix)
     return app
 
 

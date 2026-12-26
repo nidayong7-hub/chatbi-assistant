@@ -91,6 +91,13 @@ export interface ClarificationOption {
   value: string;
 }
 
+export interface ChartSpec {
+  chart_type: "kpi" | "bar" | "line" | "pie" | "table";
+  x_field?: string | null;
+  y_fields?: string[];
+  reason?: string;
+}
+
 export type ChatSSEEvent =
   | { event: "stage"; stage: string; message: string }
   | { event: "step_trace"; step: TraceStep }
@@ -111,6 +118,7 @@ export type ChatSSEEvent =
       truncated: boolean;
       duration_ms: number;
       chart_hint?: string | null;
+      chart_spec?: ChartSpec | null;
     }
   | {
       event: "async_job";
@@ -198,6 +206,15 @@ export interface RecomputeResponse {
   sql: string;
   durationMs: number;
   traceId: string;
+  query_trace_id?: string;
+  llm_call_count?: number;
+  is_recompute?: boolean;
+  columns?: string[];
+  column_types?: string[];
+  raw_rows?: unknown[][];
+  row_count?: number;
+  truncated?: boolean;
+  chart_spec?: ChartSpec | null;
 }
 
 export interface Track2Row {
@@ -488,9 +505,79 @@ export interface BackendAuditTraceDetail {
 export interface ChatSessionItem {
   id: string;
   title?: string;
+  user_id?: string;
   domain_id?: string | null;
   dataset_id?: string | null;
+  uploaded_file_id?: string | null;
+  status?: string;
   created_at?: string;
+  updated_at?: string;
+}
+
+export interface ChatMessageItem {
+  id: string;
+  session_id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  metadata_json: Record<string, unknown>;
+  query_trace_id?: string | null;
+  created_at?: string;
+}
+
+export interface ChatFeedbackPayload {
+  rating: 1 | -1;
+  reason_code?: string;
+  comment?: string;
+  corrected_sql?: string;
+  query_trace_id?: string;
+}
+
+export interface ChatFeedbackResponse {
+  id: string;
+  user_id: string;
+  chat_message_id: string;
+  query_trace_id?: string | null;
+  rating: number;
+  reason_code?: string | null;
+  comment?: string | null;
+  promoted_to_golden: boolean;
+  created_at?: string;
+}
+
+export interface SemanticDomainItem {
+  id: string;
+  code: string;
+  name: string;
+  description: string;
+  egress_dlp_level: DlpLevel;
+  no_egress: boolean;
+  is_active: boolean;
+  owner_id?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface SemanticWorkspaceResponse {
+  domain: SemanticDomainItem;
+  metrics: SemanticMetric[];
+  dimensions: SemanticDimension[];
+  rules: BusinessRule[];
+  goldenSqls: GoldenSqlItem[];
+}
+
+export interface YamlImportSummary {
+  domain_code: string;
+  domain_id?: string | null;
+  dry_run: boolean;
+  created: Record<string, number>;
+  updated: Record<string, number>;
+  unchanged: Record<string, number>;
+}
+
+export interface YamlExportJsonResponse {
+  domain_code: string;
+  yaml_content: string;
+  counts: Record<string, number>;
 }
 
 export interface CreateDatasourcePayload {

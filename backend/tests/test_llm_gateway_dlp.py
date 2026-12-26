@@ -803,3 +803,57 @@ async def test_gateway_full_path_audit_no_trace_id_policy_error_and_single_final
     assert pol_steps[0].status == "error"
     assert pol_steps[0].error_code == "DLP_POLICY_LOAD_FAILED"
     assert pol_steps[0].messages_json is None
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_null_content_and_track1_prompt_enums() -> None:
+    """Handle null message content cleanly and expose exact enums for DeepSeek JSON mode."""
+    from types import SimpleNamespace
+
+    from app.modules.nl2sql.prompts import build_track1_spec_messages
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://api.deepseek.com/v1/chat/completions"
+        return httpx.Response(
+            200,
+            json={
+                "model": "deepseek-chat",
+                "choices": [{"message": {"role": "assistant", "content": None}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 0},
+            },
+        )
+
+    provider = OpenAICompatibleProvider(
+        api_base_url="https://api.deepseek.com/v1",
+        api_key="sk-test-dummy",
+        transport=httpx.MockTransport(_handler),
+    )
+    resp = await provider.complete(
+        LLMRequest(model="deepseek-chat", messages=[{"role": "user", "content": "hi"}])
+    )
+    assert resp.content == ""
+    assert resp.model == "deepseek-chat"
+
+    fake_ds = SimpleNamespace(
+        code="dws_sales_orders",
+        name="销售订单宽表",
+        default_time_column="pay_date",
+        columns_json=[{"name": "pay_date", "type": "date", "role": "time", "comment": "支付日期"}],
+    )
+    msgs = build_track1_spec_messages(
+        question="统计上月各区域净营收",
+        dataset=fake_ds,  # type: ignore[arg-type]
+        metrics=[],
+        dimensions=[],
+        rules=[],
+        golden_sqls=[],
+    )
+    sys_content = msgs[0]["content"]
+    assert "JSON" in sys_content
+    for token in (
+        "eq/neq/gt/gte/lt/lte/in/not_in/between/like/is_null/is_not_null",
+        "last_month",
+        "asc/desc",
+    ):
+        assert token in sys_content
+

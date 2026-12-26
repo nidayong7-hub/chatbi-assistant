@@ -68,6 +68,7 @@ class ChatAskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     anchored_table: str | None = Field(default=None, max_length=255)
     dataset_ref: str | None = Field(default=None, max_length=255)
+    dataset_id: uuid.UUID | None = None
     track: Literal["auto", "track1_spec", "track2_sql"] = "auto"
     clarification_selected: bool = False
 

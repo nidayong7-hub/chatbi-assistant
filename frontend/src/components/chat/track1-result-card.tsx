@@ -468,9 +468,9 @@ export function Track1ResultCard({
                 }
                 className="cursor-pointer bg-transparent font-semibold outline-none"
               >
-                <option value="last_month">上月 (2025-11)</option>
-                <option value="last_3m">近 3 个月 (09~11月)</option>
-                <option value="q4_ytd">Q4 累计 (10~11月)</option>
+                <option value="last_month">上月</option>
+                <option value="last_3m">近 3 个月</option>
+                <option value="q4_ytd">Q4 累计（至今日）</option>
               </select>
             </label>
 

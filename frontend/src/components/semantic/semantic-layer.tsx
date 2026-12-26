@@ -59,6 +59,8 @@ export function SemanticLayer() {
   );
   const [domains, setDomains] = React.useState<SemanticDomainItem[]>([]);
   const [activeDomainCode, setActiveDomainCode] = React.useState<string>("sales");
+  const activeDomainCodeRef = React.useRef<string>("sales");
+  activeDomainCodeRef.current = activeDomainCode;
   const [loadingWorkspace, setLoadingWorkspace] = React.useState<boolean>(false);
   const [workspaceError, setWorkspaceError] = React.useState<string | null>(null);
   const [pendingDimCodes, setPendingDimCodes] = React.useState<Set<string>>(
@@ -755,7 +757,7 @@ export function SemanticLayer() {
                           <div className="flex items-center gap-2">
                             <Switch
                               checked={d.pgTrgmLocal}
-                              disabled={pendingDimCodes.has(d.code)}
+                              disabled={pendingDimCodes.has(d.recordId ?? d.code)}
                               onCheckedChange={async (checked) => {
                                 if (USE_MOCK) {
                                   setDimensions((prev) =>
@@ -774,18 +776,29 @@ export function SemanticLayer() {
                                   toast("缺少维度记录 ID，无法持久化更新");
                                   return;
                                 }
-                                setPendingDimCodes((prev) => new Set(prev).add(d.code));
+                                const targetDomain = activeDomainCodeRef.current;
+                                const targetRecordId = d.recordId;
+                                const targetSeq = loadSeqRef.current;
+                                setPendingDimCodes((prev) =>
+                                  new Set(prev).add(targetRecordId)
+                                );
                                 try {
                                   const nextMeta = {
                                     ...(d.metadata ?? {}),
                                     pg_trgm_local: checked,
                                   };
-                                  await api.updateSemanticDimension(d.recordId, {
+                                  await api.updateSemanticDimension(targetRecordId, {
                                     metadata_json: nextMeta,
                                   });
+                                  if (
+                                    activeDomainCodeRef.current !== targetDomain ||
+                                    loadSeqRef.current !== targetSeq
+                                  ) {
+                                    return;
+                                  }
                                   setDimensions((prev) =>
                                     prev.map((x) =>
-                                      x.code === d.code
+                                      x.recordId === targetRecordId
                                         ? {
                                             ...x,
                                             pgTrgmLocal: checked,
@@ -798,6 +811,12 @@ export function SemanticLayer() {
                                     `${d.name}：已${checked ? "开启" : "关闭"} pg_trgm 本地匹配`
                                   );
                                 } catch (err) {
+                                  if (
+                                    activeDomainCodeRef.current !== targetDomain ||
+                                    loadSeqRef.current !== targetSeq
+                                  ) {
+                                    return;
+                                  }
                                   toast(
                                     formatSafeErrorForUser(
                                       err,
@@ -808,7 +827,7 @@ export function SemanticLayer() {
                                 } finally {
                                   setPendingDimCodes((prev) => {
                                     const next = new Set(prev);
-                                    next.delete(d.code);
+                                    next.delete(targetRecordId);
                                     return next;
                                   });
                                 }
@@ -947,7 +966,7 @@ export function SemanticLayer() {
                       <Switch
                         tone="indigo"
                         checked={r.enabled}
-                        disabled={pendingRuleIds.has(r.id)}
+                        disabled={pendingRuleIds.has(r.recordId ?? r.id)}
                         onCheckedChange={async (checked) => {
                           if (USE_MOCK) {
                             setRules((prev) =>
@@ -958,19 +977,35 @@ export function SemanticLayer() {
                             toast(`规则 ${r.id} 已${checked ? "启用" : "停用"}`);
                             return;
                           }
+                          const targetDomain = activeDomainCodeRef.current;
                           const targetId = r.recordId ?? r.id;
-                          setPendingRuleIds((prev) => new Set(prev).add(r.id));
+                          const targetSeq = loadSeqRef.current;
+                          setPendingRuleIds((prev) => new Set(prev).add(targetId));
                           try {
                             await api.updateSemanticRule(targetId, {
                               is_active: checked,
                             });
+                            if (
+                              activeDomainCodeRef.current !== targetDomain ||
+                              loadSeqRef.current !== targetSeq
+                            ) {
+                              return;
+                            }
                             setRules((prev) =>
                               prev.map((x) =>
-                                x.id === r.id ? { ...x, enabled: checked } : x
+                                (x.recordId ?? x.id) === targetId
+                                  ? { ...x, enabled: checked }
+                                  : x
                               )
                             );
                             toast(`规则 ${r.id} 已${checked ? "启用" : "停用"}`);
                           } catch (err) {
+                            if (
+                              activeDomainCodeRef.current !== targetDomain ||
+                              loadSeqRef.current !== targetSeq
+                            ) {
+                              return;
+                            }
                             toast(
                               formatSafeErrorForUser(
                                 err,
@@ -981,7 +1016,7 @@ export function SemanticLayer() {
                           } finally {
                             setPendingRuleIds((prev) => {
                               const next = new Set(prev);
-                              next.delete(r.id);
+                              next.delete(targetId);
                               return next;
                             });
                           }

@@ -1421,3 +1421,152 @@ async def test_recent_history_rewrite_and_competing_datasets_and_qa_low(
     dlp_trace = await db_session.get(QueryTrace, dlp_tid)
     assert dlp_trace is not None
     assert dlp_trace.guard_status == "blocked"
+
+
+def test_sqlite_quarter_grouping_executes_q1_to_q4() -> None:
+    ds = Dataset(
+        id=uuid.uuid4(),
+        domain_id=uuid.uuid4(),
+        datasource_id=uuid.uuid4(),
+        code="orders",
+        name="Orders",
+        source_schema=None,
+        source_table="orders",
+        default_time_column="pay_date",
+        columns_json=[{"name": "pay_date"}, {"name": "gmv_amount"}],
+    )
+    metrics = [
+        Metric(
+            dataset_id=ds.id,
+            code="gmv",
+            name="GMV",
+            expression_sql="SUM(gmv_amount)",
+            is_active=True,
+        )
+    ]
+    dims = [
+        Dimension(
+            dataset_id=ds.id,
+            code="pay_date",
+            name="支付日期",
+            column_expr="pay_date",
+            is_time_dimension=True,
+            is_active=True,
+        )
+    ]
+    spec = SemanticQuerySpec.model_validate(
+        {
+            "dataset": "orders",
+            "metrics": ["gmv"],
+            "dimensions": ["pay_date"],
+            "time_range": {
+                "column": "pay_date",
+                "start": "2026-01-01",
+                "end": "2026-12-31",
+                "granularity": "quarter",
+            },
+            "order_by": [{"field": "pay_date", "direction": "asc"}],
+            "limit": 10,
+        }
+    )
+    compiled = compile_semantic_spec(
+        spec, dataset=ds, metrics=metrics, dimensions=dims, dialect="sqlite"
+    )
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE orders (pay_date TEXT, gmv_amount REAL)")
+    conn.executemany(
+        "INSERT INTO orders VALUES (?, ?)",
+        [
+            ("2026-01-15", 100.0),
+            ("2026-03-20", 50.0),
+            ("2026-05-02", 200.0),
+            ("2026-08-20", 300.0),
+            ("2026-12-01", 400.0),
+        ],
+    )
+    rows = conn.execute(compiled.sql).fetchall()
+    assert rows == [
+        ("2026-Q1", 150.0),
+        ("2026-Q2", 200.0),
+        ("2026-Q3", 300.0),
+        ("2026-Q4", 400.0),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_local_fallback_time_boundaries_and_session_default_dataset(
+    test_app: FastAPI,
+    client: AsyncClient,
+    db_session: AsyncSession,
+    test_settings: Settings,
+    seeded_users: dict[str, dict[str, object]],
+) -> None:
+    seeded = await _seed_sales_semantic(
+        db_session,
+        test_settings,
+        sales_domain_id=seeded_users["viewer"]["domain_id"],  # type: ignore[arg-type]
+    )
+    domain = seeded["domain"]
+    datasource = seeded["datasource"]
+    ds1 = seeded["dataset"]
+
+    sqlite_conn = _build_sales_sqlite()
+    connector = _InMemorySQLiteConnector(sqlite_conn)
+    test_app.dependency_overrides[get_connector_resolver] = lambda: lambda _ds: connector
+    test_app.dependency_overrides[get_llm_gateway] = lambda: None
+    test_app.dependency_overrides[get_nl2sql_orchestrator] = lambda: NL2SQLOrchestrator(
+        session=db_session,
+        connector_resolver=lambda _ds: connector,
+        llm_gateway=None,
+        llm_configured=False,
+    )
+
+    admin_token = await _login(client, "admin", "AdminPass!2026")
+    headers = {"Authorization": f"Bearer {admin_token}"}
+
+    # 1. "近17天" must NOT match "7天"; "上周一" must NOT match "上周"
+    for q in ("查询近17天GMV", "查询上周一GMV"):
+        r = await client.post(
+            "/api/v1/chat/ask",
+            headers=headers,
+            json={"domain": "sales", "question": q},
+        )
+        evts = _parse_sse(r.text)
+        assert evts[-1]["data"]["status"] == "clarification_required", q
+        assert any(e["event"] == "clarification" for e in evts), q
+        assert len(connector.executed_sqls) == 0, q
+
+    # 2. Competing dataset exists, yet session bound to ds1.id uses session default cleanly
+    ds2 = Dataset(
+        domain_id=domain.id,
+        datasource_id=datasource.id,
+        code="dws_sales_orders_dup",
+        name="销售订单宽表",
+        description="按日汇总的订单金额与城市维度",
+        source_schema=None,
+        source_table="dws_sales_orders",
+        is_active=True,
+    )
+    db_session.add(ds2)
+    await db_session.commit()
+
+    sess_resp = await client.post(
+        "/api/v1/chat/sessions",
+        headers=headers,
+        json={"title": "绑定数据集会话", "domain": "sales", "dataset_id": str(ds1.id)},
+    )
+    assert sess_resp.status_code == 201
+    sid = sess_resp.json()["id"]
+
+    ask_resp = await client.post(
+        f"/api/v1/chat/sessions/{sid}/ask",
+        headers=headers,
+        json={"domain": "sales", "question": "查询各城市GMV"},
+    )
+    ask_evts = _parse_sse(ask_resp.text)
+    assert ask_evts[-1]["data"]["status"] == "completed"
+    tid = uuid.UUID(ask_evts[-1]["data"]["query_trace_id"])
+    tr = await db_session.get(QueryTrace, tid)
+    assert tr is not None
+    assert tr.dataset_id == ds1.id

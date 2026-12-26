@@ -155,16 +155,17 @@ def _date_trunc_expr(col_expr: exp.Expression, granularity: str, dialect: str) -
                 ),
                 to=exp.DataType.build("INTEGER"),
             )
-            quarter_num = exp.Add(
-                this=exp.Paren(
-                    this=exp.Div(
+            quarter_num = exp.Cast(
+                this=exp.Add(
+                    this=exp.IntDiv(
                         this=exp.Paren(
                             this=exp.Sub(this=month_int, expression=exp.Literal.number(1))
                         ),
                         expression=exp.Literal.number(3),
-                    )
+                    ),
+                    expression=exp.Literal.number(1),
                 ),
-                expression=exp.Literal.number(1),
+                to=exp.DataType.build("TEXT"),
             )
             return exp.DPipe(
                 this=exp.DPipe(this=year_part, expression=exp.Literal.string("-Q")),

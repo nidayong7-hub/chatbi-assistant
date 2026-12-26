@@ -219,6 +219,15 @@ async def _stream_ask_response(
             domain_id=payload.domain_id or chat_sess.domain_id,
             anchored_table=payload.anchored_table,
             dataset_ref=payload.dataset_ref,
+            dataset_id=(
+                payload.dataset_id
+                if payload.dataset_id is not None
+                else (
+                    None
+                    if (payload.anchored_table or payload.dataset_ref)
+                    else chat_sess.dataset_id
+                )
+            ),
             track_hint=track_hint,
             history=history,
             clarification_selected=payload.clarification_selected,

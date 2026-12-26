@@ -115,8 +115,21 @@ _LOCAL_DETAIL_INTENT_RE = re.compile(
     r"(明细|逐笔|详情|原始记录|异常门店|异常订单|订单列表)",
     re.IGNORECASE,
 )
+_LOCAL_RELATIVE_TIME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(今天|今日|\btoday\b)", re.IGNORECASE), "today"),
+    (re.compile(r"(昨天|昨日|\byesterday\b)", re.IGNORECASE), "yesterday"),
+    (re.compile(r"(本月|当月|\bthis month\b)", re.IGNORECASE), "this_month"),
+    (re.compile(r"(上月|上个月|\blast month\b)", re.IGNORECASE), "last_month"),
+    (re.compile(r"(上周(?![一二三四五六日天末])|\blast week\b)", re.IGNORECASE), "last_week"),
+    (re.compile(r"(本季(?:度)?|\bthis quarter\b)", re.IGNORECASE), "this_quarter"),
+    (re.compile(r"(上季(?:度)?|\blast quarter\b)", re.IGNORECASE), "last_quarter"),
+    (re.compile(r"(今年|本年|\bytd\b)", re.IGNORECASE), "this_year"),
+    (re.compile(r"(近30天|最近30天|(?<!\d)30天)", re.IGNORECASE), "last_30_days"),
+    (re.compile(r"(近7天|最近7天|(?<!\d)7天)", re.IGNORECASE), "last_7_days"),
+    (re.compile(r"(近3个月|最近3个月|(?<!\d)3个月)", re.IGNORECASE), "last_3_months"),
+)
 _LOCAL_UNPARSED_TIME_RE = re.compile(
-    r"(\d{4}\s*[-/年]\s*\d{1,2}|\d{1,2}\s*月|本周|上周[一二三四五六日天]|"
+    r"(\d{4}\s*[-/年]\s*\d{1,2}|\d{1,2}\s*月|本周|上周[一二三四五六日天末]|"
     r"q[1-4]|第[一二三四]季度|近\s*\d+\s*[天周月年]|去年|前年)",
     re.IGNORECASE,
 )
@@ -393,32 +406,29 @@ def _build_local_spec_fallback(
 
     time_range: TimeRangeSpec | None = None
     matched_time_expr = False
-    relative_map: tuple[tuple[tuple[str, ...], str], ...] = (
-        (("今天", "今日", "today"), "today"),
-        (("昨天", "昨日", "yesterday"), "yesterday"),
-        (("本月", "当月", "this month"), "this_month"),
-        (("上月", "上个月", "last month"), "last_month"),
-        (("上周", "last week"), "last_week"),
-        (("本季", "本季度", "this quarter"), "this_quarter"),
-        (("上季", "上季度", "last quarter"), "last_quarter"),
-        (("今年", "本年", "ytd"), "this_year"),
-        (("近30天", "最近30天", "30天"), "last_30_days"),
-        (("近7天", "最近7天", "7天"), "last_7_days"),
-        (("近3个月", "最近3个月"), "last_3_months"),
-    )
-    if bundle.dataset.default_time_column:
-        for phrases, rel_key in relative_map:
-            if any(p in q_lower for p in phrases):
-                time_range = TimeRangeSpec(
-                    column=bundle.dataset.default_time_column,
-                    relative=rel_key,
-                )
-                matched_time_expr = True
-                break
-    elif any(any(p in q_lower for p in phrases) for phrases, _ in relative_map):
-        unsupported.append("时间范围条件（数据集未配置默认时间字段）")
+    has_unparsed_time = bool(_LOCAL_UNPARSED_TIME_RE.search(question))
+    matched_rel_key: str | None = None
+    for pat, rel_key in _LOCAL_RELATIVE_TIME_PATTERNS:
+        if pat.search(question):
+            matched_rel_key = rel_key
+            break
 
-    if not matched_time_expr and _LOCAL_UNPARSED_TIME_RE.search(question):
+    # If the question matches a more specific unparsed pattern (e.g. "近17天", "上周一"),
+    # do NOT downgrade it to a coarse relative range like "last_7_days" or "last_week".
+    if matched_rel_key is not None and not (
+        matched_rel_key in ("last_7_days", "last_30_days", "last_3_months", "last_week")
+        and has_unparsed_time
+    ):
+        if bundle.dataset.default_time_column:
+            time_range = TimeRangeSpec(
+                column=bundle.dataset.default_time_column,
+                relative=matched_rel_key,
+            )
+            matched_time_expr = True
+        else:
+            unsupported.append("时间范围条件（数据集未配置默认时间字段）")
+
+    if not matched_time_expr and has_unparsed_time:
         unsupported.append("复杂或绝对时间范围")
 
     # Deduplicate while preserving order
@@ -582,6 +592,7 @@ class NL2SQLOrchestrator:
         domain_obj: Domain | None,
         anchored_table: str | None,
         dataset_ref: str | None,
+        default_dataset_id: uuid.UUID | None = None,
     ) -> ResolvedDatasetBundle | None:
         # Priority 1: explicit anchored_table or dataset_ref
         if anchored_table or dataset_ref:
@@ -596,6 +607,18 @@ class NL2SQLOrchestrator:
             except AppError:
                 if anchored_table:
                     raise
+
+        # Priority 1.5: session-persisted default dataset_id
+        if default_dataset_id is not None:
+            try:
+                return await resolve_dataset_bundle(
+                    self._session,
+                    user_ctx=user_ctx,
+                    dataset_id=default_dataset_id,
+                    require_datasource_ready=False,
+                )
+            except AppError:
+                pass
 
         # Priority 2: best dataset_id referenced by retrieval hits
         seen_ids: set[uuid.UUID] = set()
@@ -657,6 +680,7 @@ class NL2SQLOrchestrator:
         domain_id: uuid.UUID | None = None,
         anchored_table: str | None = None,
         dataset_ref: str | None = None,
+        dataset_id: uuid.UUID | None = None,
         track_hint: str | None = None,
         history: list[dict[str, str]] | None = None,
         clarification_selected: bool = False,
@@ -813,7 +837,12 @@ class NL2SQLOrchestrator:
 
             # Detect competing top datasets BEFORE resolving a single bundle
             competing_datasets = False
-            if not anchored_table and not dataset_ref and not clarification_selected:
+            if (
+                not anchored_table
+                and not dataset_ref
+                and dataset_id is None
+                and not clarification_selected
+            ):
                 ds_only_hits: list[SemanticSearchHit] = []
                 seen_ds: set[uuid.UUID] = set()
                 for h in hits:
@@ -835,6 +864,7 @@ class NL2SQLOrchestrator:
                     domain_obj=domain_obj,
                     anchored_table=anchored_table,
                     dataset_ref=dataset_ref,
+                    default_dataset_id=dataset_id,
                 )
             )
             s2_dur = max(1, _offset() - s2_start)

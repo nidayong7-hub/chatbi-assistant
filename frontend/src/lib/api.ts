@@ -1022,8 +1022,11 @@ export const api = {
           };
         }
         if (currentEvent === "done") {
-          const st = String(parsed.status ?? "");
-          if (!VALID_DONE_STATUSES.has(st)) {
+          const rawStatus = parsed.status;
+          if (
+            typeof rawStatus !== "string" ||
+            !VALID_DONE_STATUSES.has(rawStatus)
+          ) {
             terminalError = true;
             return {
               event: "error",

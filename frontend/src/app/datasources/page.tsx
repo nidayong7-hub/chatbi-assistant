@@ -34,6 +34,7 @@ import { formatSafeErrorForUser } from "@/lib/authz";
 import { cn } from "@/lib/utils";
 import type {
   DatasourceCategory,
+  DatasourceItem,
   DatasourceTestResult,
 } from "@/types/contracts";
 
@@ -69,6 +70,8 @@ export default function DatasourcesPage() {
   const [dsDb, setDsDb] = React.useState(USE_MOCK ? "dw_supply_chain" : "");
   const [dsUser, setDsUser] = React.useState(USE_MOCK ? "bi_ro_reader" : "");
   const [dsPassword, setDsPassword] = React.useState("");
+  const [allowUnmodeled, setAllowUnmodeled] = React.useState(true);
+  const [updatingId, setUpdatingId] = React.useState<string | null>(null);
   const [testing, setTesting] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [formError, setFormError] = React.useState<string | null>(null);
@@ -109,6 +112,7 @@ export default function DatasourcesPage() {
     setVerifiedFingerprint(null);
     setFormError(null);
     setTesting(false);
+    setUpdatingId(null);
     setSaving(false);
     setDrawerOpen(false);
     if (USE_MOCK) {
@@ -177,6 +181,7 @@ export default function DatasourcesPage() {
     database: dsDb.trim(),
     username: dsUser.trim(),
     password: dsPassword,
+    allow_unmodeled_query: allowUnmodeled,
   });
 
   const handleTest = async () => {
@@ -266,6 +271,24 @@ export default function DatasourcesPage() {
     }
   };
 
+  const updateAccess = async (ds: DatasourceItem, allowed: boolean) => {
+    const epoch = getSessionEpoch();
+    const signal = actionAbortRef.current?.signal;
+    setUpdatingId(ds.id);
+    try {
+      const saved = await api.setUnmodeledQuery(ds, allowed, signal);
+      if (epoch !== getSessionEpoch() || signal?.aborted) return;
+      setDatasources((items) => items.map((item) => item.id === ds.id ? saved : item));
+      toast(`已更新「${ds.name}」的问数权限`);
+    } catch (error) {
+      if (epoch === getSessionEpoch() && !signal?.aborted && !isAbortError(error)) {
+        toast(formatSafeErrorForUser(error, canViewDevTrace, "更新问数权限失败"));
+      }
+    } finally {
+      if (epoch === getSessionEpoch() && !signal?.aborted) setUpdatingId(null);
+    }
+  };
+
   const handleProbeExisting = async (id: string, name: string) => {
     const reqEpoch = getSessionEpoch();
     const signal = actionAbortRef.current?.signal;
@@ -328,6 +351,7 @@ export default function DatasourcesPage() {
               onClick={() => {
                 setFormError(null);
                 invalidateVerification();
+                setAllowUnmodeled(true);
                 setDrawerOpen(true);
               }}
             >
@@ -466,6 +490,24 @@ export default function DatasourcesPage() {
                   </div>
 
                   <div className="text-[12.5px] text-cb-text-2">{ds.note}</div>
+                  {!isPhase2 && ds.cat !== "file" && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <label className="inline-flex items-center gap-2 text-cb-text-2">
+                        <input
+                          type="checkbox"
+                          checked={ds.allow_unmodeled_query ?? true}
+                          disabled={updatingId !== null || (!USE_MOCK && !user?.roles.includes("admin"))}
+                          onChange={(event) => void updateAccess(ds, event.target.checked)}
+                        />
+                        允许无语义层单表冷启动问数
+                      </label>
+                      {!USE_MOCK && user?.roles.some((role) => ["admin", "analyst"].includes(role)) && (
+                        <Link className="text-cb-primary hover:underline" href={`/?datasource_id=${encodeURIComponent(ds.id)}`}>
+                          去问数 →
+                        </Link>
+                      )}
+                    </div>
+                  )}
 
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5 text-[11.5px] text-cb-text-3">
                     <span className="tabular">
@@ -642,6 +684,15 @@ export default function DatasourcesPage() {
                   className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 outline-none focus:border-cb-primary"
                 />
               </div>
+
+              <label className="flex items-center gap-2 text-[12.5px] text-cb-text-2">
+                <input
+                  type="checkbox"
+                  checked={allowUnmodeled}
+                  onChange={(event) => setAllowUnmodeled(event.target.checked)}
+                />
+                允许无语义层单表冷启动问数
+              </label>
 
               {formError && (
                 <div className="flex items-start gap-2 rounded-lg border border-cb-rose-border bg-cb-rose-bg px-3 py-2 text-[12px] text-rose-900">

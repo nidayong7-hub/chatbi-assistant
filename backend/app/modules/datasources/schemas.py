@@ -23,6 +23,7 @@ class CreateDatasourceRequest(BaseModel):
     password: str = Field(default="", max_length=512, repr=False)
     description: str = Field(default="", max_length=500)
     schema_name: str | None = Field(default=None, alias="schema", max_length=128)
+    allow_unmodeled_query: bool = True
     ssl: bool = False
     ssl_mode: str | None = Field(default=None, max_length=32)
     ssl_ca: str | None = Field(default=None, max_length=512)
@@ -46,6 +47,7 @@ class UpdateDatasourceRequest(BaseModel):
     ssl: bool | None = None
     ssl_mode: str | None = Field(default=None, max_length=32)
     ssl_ca: str | None = Field(default=None, max_length=512)
+    allow_unmodeled_query: bool | None = None
     is_active: bool | None = None
     default_timeout_seconds: int | None = Field(default=None, ge=1, le=300)
     max_rows: int | None = Field(default=None, ge=1, le=100000)
@@ -70,6 +72,7 @@ class DatasourceItemResponse(BaseModel):
     defaultTable: str | None = None  # noqa: N815
     # Non-sensitive backend metadata fields
     is_read_only: bool = True
+    allow_unmodeled_query: bool = True
     is_active: bool = True
     default_timeout_seconds: int = 30
     max_rows: int = 10000

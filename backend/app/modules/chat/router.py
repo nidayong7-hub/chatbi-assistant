@@ -180,7 +180,11 @@ async def _stream_ask_response(
 
     # Load latest conversation history for coreference rewrite (chronological order)
     prior_msgs = await repo.list_recent_messages(chat_sess.id, limit=6)
-    history = [{"role": m.role, "content": m.content} for m in prior_msgs]
+    history = [
+        {"role": m.role, "content": m.content}
+        for m in prior_msgs
+        if m.role == "user" or not m.metadata_json
+    ]
 
     # Persist user message immediately
     await repo.create_message(
@@ -217,6 +221,7 @@ async def _stream_ask_response(
             session_id=chat_sess.id,
             domain_code=payload.domain,
             domain_id=payload.domain_id or chat_sess.domain_id,
+            datasource_id=payload.datasource_id,
             anchored_table=payload.anchored_table,
             dataset_ref=payload.dataset_ref,
             dataset_id=(
@@ -224,7 +229,7 @@ async def _stream_ask_response(
                 if payload.dataset_id is not None
                 else (
                     None
-                    if (payload.anchored_table or payload.dataset_ref)
+                    if (payload.anchored_table or payload.dataset_ref or payload.datasource_id)
                     else chat_sess.dataset_id
                 )
             ),

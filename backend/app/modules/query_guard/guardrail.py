@@ -567,6 +567,16 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
             # 3. Table / schema allowlist validation (CTE-aware, no shadowing)
             allowlist = TableAllowlist(dataset_cfg.allowed_tables, target_dialect)
             bindings = allowlist.check(root, qualify=True)
+            if dataset_cfg.single_table_only:
+                physical = [binding for binding in bindings if binding.cte_index is None]
+                if len(physical) != 1 or root.find(exp.Join) is not None:
+                    raise QueryGuardError(
+                        "Exactly one base table is required", reason_code="SINGLE_TABLE_REQUIRED"
+                    )
+                if any(not isinstance(s.parent, exp.Count) for s in root.find_all(exp.Star)):
+                    raise QueryGuardError(
+                        "Explicit projections required", reason_code="CLS_WILDCARD_BLOCKED"
+                    )
             check_allowed_columns(root, dataset_cfg.allowed_columns, target_dialect)
 
             # 4. CLS column governance (deny / wildcard block / masking rewrite)

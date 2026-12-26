@@ -30,6 +30,9 @@ class DataSource(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     encryption_key_version: Mapped[str] = mapped_column(String(16), nullable=False, default="v1")
     is_read_only: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    allow_unmodeled_query: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
     # Sync vs async query execution defaults
     default_timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
     max_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=10000)

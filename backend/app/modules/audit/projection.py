@@ -152,6 +152,7 @@ def project_trace_detail(
             user_id=str(trace.user_id),
             user_name=user_name,
             question=redact_text(trace.question),
+            caliber_badge=trace.caliber_badge,
             track=trace.track,
             spec_json=safe_spec if isinstance(safe_spec, dict) else None,
             generated_sql=redact_text(trace.generated_sql) if trace.generated_sql else None,
@@ -222,6 +223,7 @@ def project_trace_detail(
             user_id=str(trace.user_id),
             user_name=user_name,
             question=redact_text(trace.question),
+            caliber_badge=trace.caliber_badge,
             track=(
                 "免 LLM 快速重算"
                 if trace.is_recompute

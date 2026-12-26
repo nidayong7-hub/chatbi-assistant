@@ -19,6 +19,7 @@ from app.modules.chat.router import get_connector_resolver, get_llm_gateway, get
 from app.modules.datasources.connectors.base import (
     AsyncJobHandle,
     AsyncJobStatus,
+    ColumnMeta,
     ConnectionTestResult,
     ExplainEstimate,
     QueryResult,
@@ -28,8 +29,11 @@ from app.modules.llm_gateway.gateway import LLMGateway
 from app.modules.llm_gateway.providers import LLMRequest, LLMResponse, MockTestProvider
 from app.modules.nl2sql.compiler import SpecCompileError, compile_semantic_spec
 from app.modules.nl2sql.contracts import SemanticQuerySpec
-from app.modules.nl2sql.orchestrator import NL2SQLOrchestrator
+from app.modules.nl2sql.orchestrator import MAX_LLM_CALLS_PER_ASK, NL2SQLOrchestrator
+from app.modules.nl2sql.prompts import build_track1_spec_messages, build_track2_sql_messages
 from app.modules.nl2sql.summarizer import generate_local_summary, recommend_chart_spec
+from app.modules.nl2sql.value_linker import link_filter_values
+from app.modules.query_guard import UserSecurityContext
 from fastapi import FastAPI
 from httpx import AsyncClient
 from sqlalchemy import select
@@ -1570,3 +1574,486 @@ async def test_local_fallback_time_boundaries_and_session_default_dataset(
     tr = await db_session.get(QueryTrace, tid)
     assert tr is not None
     assert tr.dataset_id == ds1.id
+
+
+def _wave1_pipeline(
+    session: AsyncSession,
+    settings: Settings,
+    connector: _InMemorySQLiteConnector,
+    outputs: list[dict[str, Any]],
+) -> tuple[NL2SQLOrchestrator, MockTestProvider]:
+    def respond(request: LLMRequest) -> LLMResponse:
+        reply = outputs.pop(0)
+        return LLMResponse(
+            provider="mock",
+            model=request.model,
+            content=json.dumps(reply),
+            parsed_json=reply,
+            latency_ms=1,
+        )
+
+    provider = MockTestProvider(handler=respond)
+    gateway = LLMGateway(settings=settings, session=session, provider=provider, auto_commit=False)
+    return NL2SQLOrchestrator(
+        session=session,
+        connector_resolver=lambda _: connector,
+        llm_gateway=gateway,
+        llm_configured=True,
+    ), provider
+
+
+def _wave1_user(users: dict[str, dict[str, object]], role: str) -> UserSecurityContext:
+    return UserSecurityContext.model_validate(
+        dict(
+            user_id=users["admin"]["id"],
+            username=role,
+            email=f"{role}@test.com",
+            roles=[role],
+            attributes_json={"region": ["east"]},
+            allowed_domain_ids=[users["viewer"]["domain_id"]],
+        )
+    )
+
+
+async def _wave1_ask(
+    orch: NL2SQLOrchestrator, ctx: UserSecurityContext, **kwargs: Any
+) -> list[dict[str, Any]]:
+    return [event.model_dump() async for event in orch.stream_ask(user_ctx=ctx, **kwargs)]
+
+
+@pytest.mark.parametrize("compile_failure", [True, False])
+async def test_capability_route_budget_and_span(
+    db_session: AsyncSession,
+    test_settings: Settings,
+    seeded_users: dict[str, dict[str, object]],
+    compile_failure: bool,
+) -> None:
+    await _seed_sales_semantic(
+        db_session, test_settings, sales_domain_id=seeded_users["viewer"]["domain_id"]
+    )
+    question = "查询 GMV 排名"
+    refusal = (
+        {"dataset": "dws_sales_orders", "metrics": ["unmodeled_metric"]}
+        if compile_failure
+        else {"needs_track2": True, "fallback_reason": "窗口函数"}
+    )
+    bad_sql = {"sql": "SELECT * FROM dws_sales_orders"}
+    good_sql = {"sql": "SELECT city FROM dws_sales_orders"}
+    connector = _InMemorySQLiteConnector(_build_sales_sqlite())
+    orch, provider = _wave1_pipeline(
+        db_session,
+        test_settings,
+        connector,
+        [
+            {"rewritten_question": question},
+            refusal,
+            bad_sql,
+            bad_sql if compile_failure else good_sql,
+            good_sql,
+        ],
+    )
+    events = await _wave1_ask(
+        orch,
+        _wave1_user(seeded_users, "viewer"),
+        question=question,
+        history=[{"role": "user", "content": "按城市"}],
+    )
+    assert len(provider.recorded_requests) == MAX_LLM_CALLS_PER_ASK == 4
+    assert all(req.max_retries == 0 for req in provider.recorded_requests)
+    assert "Track 1" in str(provider.recorded_requests[1].messages)
+    trace_id = uuid.UUID(events[-1]["query_trace_id"])
+    trace = await db_session.get(QueryTrace, trace_id)
+    assert trace and trace.llm_call_count == 4 and trace.track == "track2_sql"
+    assert trace.caliber_badge == "metric_backed_exploratory"
+    span = await db_session.scalar(
+        select(QueryTraceStep).where(
+            QueryTraceStep.query_trace_id == trace_id, QueryTraceStep.stage == "route_fallback"
+        )
+    )
+    assert span and span.span_kind == "CHAIN"
+    assert span.attributes_json == {
+        "from_track": "track1_spec",
+        "to_track": "track2_sql",
+        "llm_calls_used": 2,
+        "llm_budget_max": 4,
+        "fallback_reason": "SPEC_UNKNOWN_METRIC" if compile_failure else "窗口函数",
+    }
+    assert any(e.get("step", {}).get("id") == str(span.id) for e in events)
+    assert "fallback_reason" not in str(events) and "SELECT" not in str(events)
+    if compile_failure:
+        assert not connector.executed_sqls and events[-1]["status"] == "failed"
+    else:
+        assert events[-1]["status"] == "completed"
+        assert "region" in connector.executed_sqls[0]
+        assert [e["caliber_badge"] for e in events if "caliber_badge" in e] == [
+            trace.caliber_badge
+        ] * 2
+
+
+@pytest.mark.parametrize("deny", ["no_egress", "track1_spec", "disabled"])
+async def test_fallback_respects_policy_and_hint(
+    db_session: AsyncSession,
+    test_settings: Settings,
+    seeded_users: dict[str, dict[str, object]],
+    deny: str,
+) -> None:
+    seed = await _seed_sales_semantic(
+        db_session, test_settings, sales_domain_id=seeded_users["viewer"]["domain_id"]
+    )
+    seed["dataset"].no_egress = deny == "no_egress"
+    seed["dataset"].allow_track2_sql = deny != "disabled"
+    await db_session.commit()
+    connector = _InMemorySQLiteConnector(_build_sales_sqlite())
+    orch, provider = _wave1_pipeline(db_session, test_settings, connector, [{"needs_track2": True}])
+    events = await _wave1_ask(
+        orch,
+        _wave1_user(seeded_users, "admin"),
+        question="GMV 明细",
+        track_hint="track1_spec" if deny == "track1_spec" else None,
+        history=[{"role": "user", "content": "上次"}] if deny == "no_egress" else [],
+    )
+    assert len(provider.recorded_requests) == (0 if deny == "no_egress" else 1)
+    assert not connector.executed_sqls
+    assert events[-1]["status"] in ("failed", "clarification_required")
+
+
+class _CatalogConnector(_InMemorySQLiteConnector):
+    def __init__(self) -> None:
+        super().__init__(_build_sales_sqlite())
+        self.reads: list[tuple[bool, str | None]] = []
+
+    async def list_tables(
+        self,
+        schema: str | None = None,
+        *,
+        include_columns: bool = True,
+        table_name: str | None = None,
+    ) -> list[TableMeta]:
+        self.reads.append((include_columns, table_name))
+        if not include_columns:
+            return [
+                TableMeta(table_name=name, comment="订单")
+                for name in ["dws_sales_orders", *(f"other_{i}" for i in range(6))]
+            ]
+        assert table_name == "dws_sales_orders"
+        return [
+            TableMeta(
+                table_name=table_name,
+                columns=[ColumnMeta(name="city", data_type="TEXT", comment="下单城市")],
+            )
+        ]
+
+
+@pytest.mark.parametrize("role", ["admin", "analyst"])
+async def test_cold_start_two_stage_clarification_and_guard(
+    db_session: AsyncSession,
+    test_settings: Settings,
+    seeded_users: dict[str, dict[str, object]],
+    role: str,
+) -> None:
+    source = DataSource(
+        name="raw",
+        engine_type="sqlite",
+        credentials_encrypted="unused",
+        last_test_status="ok_readonly",
+        max_rows=2,
+    )
+    db_session.add(source)
+    await db_session.commit()
+    connector = _CatalogConnector()
+    orch, provider = _wave1_pipeline(
+        db_session, test_settings, connector, [{"sql": "SELECT city FROM dws_sales_orders"}]
+    )
+    ctx = _wave1_user(seeded_users, role)
+    events = await _wave1_ask(
+        orch, ctx, question="订单", datasource_id=source.id if role == "admin" else None
+    )
+    assert events[-1]["status"] == "clarification_required"
+    options = events[-2]["options"]
+    assert len(options) == 5 and not provider.recorded_requests
+    assert connector.reads == [(False, None)]
+    choice = options[0]
+    assert (
+        choice["datasource_id"] == str(source.id) and choice["anchored_table"] == "dws_sales_orders"
+    )
+    result = await _wave1_ask(
+        orch,
+        ctx,
+        question="订单",
+        datasource_id=source.id,
+        anchored_table=choice["anchored_table"],
+        clarification_selected=True,
+    )
+    assert result[-1]["status"] == "completed", result
+    assert connector.reads == [(False, None), (False, None), (True, "dws_sales_orders")]
+    assert len(provider.recorded_requests) == 1
+    prompt = str(provider.recorded_requests[0].messages)
+    assert "下单城市" in prompt and "other_" not in prompt and "上海" not in prompt
+    assert "LIMIT 2" in connector.executed_sqls[0]
+    assert [e["caliber_badge"] for e in result if "caliber_badge" in e] == ["unmodeled_sql"] * 2
+    trace = await db_session.get(QueryTrace, uuid.UUID(result[-1]["query_trace_id"]))
+    assert trace and not trace.dataset_id and trace.datasource_id == source.id
+    assert trace.caliber_badge == "unmodeled_sql" and trace.guard_status == "pass"
+    span = await db_session.scalar(
+        select(QueryTraceStep).where(
+            QueryTraceStep.query_trace_id == trace.id, QueryTraceStep.stage == "route_fallback"
+        )
+    )
+    assert span and span.attributes_json["llm_calls_used"] == 0
+
+
+@pytest.mark.parametrize(
+    ("role", "enabled", "no_egress", "expected"),
+    [
+        ("viewer", True, False, "UNMODELED_QUERY_FORBIDDEN"),
+        ("analyst", False, False, "UNMODELED_QUERY_DISABLED"),
+        ("admin", True, True, "UNMODELED_EGRESS_BLOCKED"),
+    ],
+)
+async def test_cold_start_block_before_schema(
+    db_session: AsyncSession,
+    test_settings: Settings,
+    seeded_users: dict[str, dict[str, object]],
+    role: str,
+    enabled: bool,
+    no_egress: bool,
+    expected: str,
+) -> None:
+    source = DataSource(
+        name="raw",
+        engine_type="sqlite",
+        credentials_encrypted="unused",
+        allow_unmodeled_query=enabled,
+        last_test_status="ok_readonly",
+        connection_meta_json={"no_egress": no_egress},
+    )
+    db_session.add(source)
+    await db_session.commit()
+    connector = _CatalogConnector()
+    orch, provider = _wave1_pipeline(db_session, test_settings, connector, [])
+    events = await _wave1_ask(
+        orch,
+        _wave1_user(seeded_users, role),
+        question="看明细",
+        datasource_id=source.id,
+        history=[{"role": "user", "content": "context"}],
+    )
+    assert events[-2]["code"] == expected
+    trace = await db_session.get(QueryTrace, uuid.UUID(events[-1]["query_trace_id"]))
+    assert trace and trace.guard_status == "blocked"
+    assert not connector.reads and not connector.executed_sqls and not provider.recorded_requests
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM dws_sales_orders",
+        "DELETE FROM dws_sales_orders",
+        "SELECT city FROM other_1",
+        "SELECT city FROM dws_sales_orders; SELECT 1",
+        "SELECT pg_sleep(3) FROM dws_sales_orders",
+        "SELECT a.city FROM dws_sales_orders a JOIN dws_sales_orders b ON a.city=b.city",
+    ],
+)
+async def test_cold_start_always_guarded(
+    db_session: AsyncSession,
+    test_settings: Settings,
+    seeded_users: dict[str, dict[str, object]],
+    sql: str,
+) -> None:
+    source = DataSource(
+        name="raw",
+        engine_type="sqlite",
+        credentials_encrypted="unused",
+        last_test_status="ok_readonly",
+    )
+    db_session.add(source)
+    await db_session.commit()
+    connector = _CatalogConnector()
+    orch, provider = _wave1_pipeline(db_session, test_settings, connector, [{"sql": sql}] * 3)
+    events = await _wave1_ask(
+        orch,
+        _wave1_user(seeded_users, "admin"),
+        question="按城市统计",
+        datasource_id=source.id,
+        anchored_table="dws_sales_orders",
+    )
+    trace = await db_session.get(QueryTrace, uuid.UUID(events[-1]["query_trace_id"]))
+    assert trace and trace.guard_status == "blocked"
+    assert not connector.executed_sqls and 1 <= len(provider.recorded_requests) <= 3
+
+
+def test_both_prompts_only_include_clean_small_authorized_enums() -> None:
+    def dim(code: str, values: list[str], **kw: Any) -> Dimension:
+        return Dimension(
+            code=code,
+            column_expr=code,
+            name=code,
+            enum_values_json=values,
+            is_active=kw.pop("is_active", True),
+            **kw,
+        )
+
+    dimensions = [
+        dim("region", ["  华东  "] + [str(i) for i in range(49)]),
+        dim("large", ["LARGE_PRIVATE"] * 51),
+        dim("sensitive", ["PII_PRIVATE"], is_sensitive=True),
+        dim("egress", ["BLOCK_PRIVATE"], no_egress=True),
+        dim("cls", ["CLS_PRIVATE"]),
+        dim("inactive", ["INACTIVE_PRIVATE"], is_active=False),
+        dim("dirty", ["", "a\nb", "ok", "ok"]),
+    ]
+    args: dict[str, Any] = dict(
+        question="test",
+        dataset=Dataset(code="orders", source_table="orders"),
+        dimensions=dimensions,
+        metrics=[],
+        rules=[],
+        golden_sqls=[],
+        restricted_columns={"cls"},
+    )
+    for msgs in [
+        build_track1_spec_messages(**args),
+        build_track2_sql_messages(dialect="sqlite", **args),
+    ]:
+        assert "PRIVATE" not in str(msgs)
+        data = json.loads(msgs[1]["content"])["dimensions"]
+        assert len(data[0]["enum_values"]) == 50 and data[0]["enum_values"][0] == "华东"
+        assert data[-1]["enum_values"] == ["ok"]
+
+
+@pytest.mark.parametrize("sensitive", [False, True])
+async def test_local_link_before_compile_and_private_trace(
+    db_session: AsyncSession,
+    test_settings: Settings,
+    seeded_users: dict[str, dict[str, object]],
+    sensitive: bool,
+) -> None:
+    await _seed_sales_semantic(
+        db_session, test_settings, sales_domain_id=seeded_users["viewer"]["domain_id"]
+    )
+    dim = await db_session.scalar(select(Dimension).where(Dimension.code == "region"))
+    assert dim
+    dim.enum_values_json = ["east", "south"]
+    dim.synonyms_json = ["华东区=east"]
+    dim.is_sensitive = sensitive
+    await db_session.commit()
+    connector = _InMemorySQLiteConnector(_build_sales_sqlite())
+    orch, provider = _wave1_pipeline(
+        db_session,
+        test_settings,
+        connector,
+        [
+            {
+                "dataset": "dws_sales_orders",
+                "metrics": ["gmv"],
+                "filters": [
+                    {
+                        "field": "region",
+                        "op": "eq",
+                        "value": "__LOCAL_0__" if sensitive else "华东区",
+                    }
+                ],
+            }
+        ],
+    )
+    events = await _wave1_ask(orch, _wave1_user(seeded_users, "admin"), question="华东区 GMV")
+    assert events[-1]["status"] == "completed", events
+    assert "east" in connector.executed_sqls[0]
+    trace = await db_session.get(QueryTrace, uuid.UUID(events[-1]["query_trace_id"]))
+    assert trace and trace.caliber_badge == "certified"
+    steps = list(
+        await db_session.scalars(
+            select(QueryTraceStep).where(QueryTraceStep.query_trace_id == trace.id)
+        )
+    )
+    span = next(s for s in steps if s.stage == "value_linking")
+    assert span.attributes_json == {"filters": 1, "aligned": 1}
+    if sensitive:
+        assert "east" not in str(provider.recorded_requests) and "华东区" not in str(
+            provider.recorded_requests
+        )
+        assert not trace.spec_json and "east" not in str(trace.guarded_sql)
+        assert all("east" not in str(s.after_sql) for s in steps)
+
+
+async def test_high_cardinality_local_trigrams_and_list_values(db_session: AsyncSession) -> None:
+    dim = Dimension(
+        code="region",
+        column_expr="region",
+        is_active=True,
+        enum_values_json=["华东", "east_china", *(f"code_{i}" for i in range(50))],
+    )
+    spec = SemanticQuerySpec.model_validate(
+        {
+            "dataset": "sales",
+            "metrics": ["gmv"],
+            "filters": [
+                {"field": "region", "op": "in", "value": ["华东区", "east_chin", "unmatched"]}
+            ],
+        }
+    )
+    linked, changed, private = await link_filter_values(db_session, spec, [dim], {})
+    assert private and changed == 2
+    assert linked.filters[0].value == ["华东", "east_china", "unmatched"]
+    assert spec.filters[0].value[0] == "华东区"
+
+
+async def test_source_scope_cannot_reclassify_inactive_registration(
+    db_session: AsyncSession, test_settings: Settings, seeded_users: dict[str, dict[str, object]]
+) -> None:
+    seed = await _seed_sales_semantic(
+        db_session, test_settings, sales_domain_id=seeded_users["viewer"]["domain_id"]
+    )
+    seed["dataset"].is_active = False
+    await db_session.commit()
+    connector = _CatalogConnector()
+    orch, provider = _wave1_pipeline(db_session, test_settings, connector, [])
+    events = await _wave1_ask(
+        orch,
+        _wave1_user(seeded_users, "admin"),
+        question="订单",
+        datasource_id=seed["datasource"].id,
+        anchored_table="dws_sales_orders",
+    )
+    assert events[-2]["code"] == "UNMODELED_TABLE_NOT_FOUND"
+    assert connector.reads == [(False, None)] and not provider.recorded_requests
+
+
+async def test_explicit_raw_source_scopes_semantic_retrieval_over_sse(
+    test_app: FastAPI,
+    client: AsyncClient,
+    db_session: AsyncSession,
+    test_settings: Settings,
+    seeded_users: dict[str, dict[str, object]],
+) -> None:
+    await _seed_sales_semantic(
+        db_session, test_settings, sales_domain_id=seeded_users["viewer"]["domain_id"]
+    )
+    source = DataSource(
+        name="raw",
+        engine_type="sqlite",
+        credentials_encrypted="unused",
+        last_test_status="ok_readonly",
+    )
+    db_session.add(source)
+    await db_session.commit()
+    connector = _CatalogConnector()
+    orch, provider = _wave1_pipeline(
+        db_session, test_settings, connector, [{"sql": "SELECT city FROM dws_sales_orders"}]
+    )
+    test_app.dependency_overrides[get_nl2sql_orchestrator] = lambda: orch
+    token = await _login(client, "admin", "AdminPass!2026")
+    resp = await client.post(
+        "/api/v1/chat/ask",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"datasource_id": str(source.id), "question": "dws_sales_orders 各城市 GMV"},
+    )
+    events = _parse_sse(resp.text)
+    assert events[-1]["data"]["status"] == "completed", events
+    assert (
+        next(e["data"] for e in events if e["event"] == "result")["caliber_badge"]
+        == "unmodeled_sql"
+    )
+    assert len(provider.recorded_requests) == 1
+    assert "gmv_amount" not in str(provider.recorded_requests)

@@ -13,8 +13,8 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 export const SSE_STAGE_LABELS = [
-  { key: "rewrite", label: "改写" },
   { key: "retrieve", label: "检索语义" },
+  { key: "rewrite", label: "改写" },
   { key: "plan", label: "生成规划" },
   { key: "guardrail", label: "AST 安全校验" },
   { key: "execute", label: "执行查询" },

@@ -330,7 +330,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const getMetricByCode = React.useCallback(
     (codeOrAlias: string) => {
       const found = metrics.find(
-        (m) => m.code === codeOrAlias || m.aliases.includes(codeOrAlias)
+        (m) => m.recordId === codeOrAlias || m.code === codeOrAlias || m.aliases.includes(codeOrAlias)
       );
       return found ?? null;
     },

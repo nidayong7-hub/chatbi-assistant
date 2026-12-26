@@ -50,6 +50,9 @@ import type {
   LoginRequest,
   RecomputeRequest,
   RecomputeResponse,
+  MetricDataset,
+  MetricTrialResult,
+  PythonMetricConfig,
   SemanticDimension,
   SemanticDomainItem,
   SemanticFilter,
@@ -306,7 +309,7 @@ export function computeTrack1Result(req: RecomputeRequest): RecomputeResponse {
     ((totalVal / Math.max(totalTarget, 0.1)) * 100).toFixed(1)
   );
   const avgYoy = Number(
-    (rows.reduce((s, r) => s + r.yoy, 0) / rows.length).toFixed(1)
+    (rows.reduce((s, r) => s + (r.yoy ?? 0), 0) / rows.length).toFixed(1)
   );
 
   const trendWeights = [0.16, 0.19, 0.22, 0.25, 0.18];
@@ -360,6 +363,7 @@ LIMIT 1000;`;
 // ============================================================================
 function normalizeSpanKind(raw?: string | null): SpanKind {
   const upper = (raw ?? "").toUpperCase();
+  if (upper === "PYTHON_COMPUTE") return "PYTHON_COMPUTE";
   if (upper === "LLM" || upper.includes("GEN") || upper.includes("MODEL")) {
     return "LLM";
   }
@@ -403,6 +407,7 @@ function spanKindColor(kind: SpanKind, status: TraceStepStatus): string {
       return "#0284C7";
     case "GUARDRAIL":
       return "#4338CA";
+    case "PYTHON_COMPUTE":
     case "DB":
       return "#059669";
     default:
@@ -420,6 +425,7 @@ function spanKindCategory(kind: SpanKind, status: TraceStepStatus): TraceStepCat
       return "retrieval";
     case "GUARDRAIL":
       return "ast";
+    case "PYTHON_COMPUTE":
     case "DB":
       return "db";
     default:
@@ -894,13 +900,16 @@ export const api = {
   },
 
   // --- Chat Track 1 Recompute (/api/v1/chat/recompute) ---
+  recomputeSpec(spec: SemanticQuerySpec) {
+    return apiFetch<RecomputeResponse>("/chat/recompute", {
+      method: "POST", body: JSON.stringify(spec), signal: getSessionSignal(),
+    });
+  },
+
   async recomputeTrack1(req: RecomputeRequest): Promise<RecomputeResponse> {
     if (!USE_MOCK) {
       // Send strictly contract-compliant SemanticQuerySpec (extra="forbid")
-      return apiFetch<RecomputeResponse>("/chat/recompute", {
-        method: "POST",
-        body: JSON.stringify(req.spec),
-      });
+      return api.recomputeSpec(req.spec);
     }
     const start = performance.now();
     await delay(38);
@@ -1484,6 +1493,38 @@ export const api = {
   },
 
   // --- Semantic Layer (/api/v1/semantic/*) ---
+  getMetricDatasets(domainId: string, signal: AbortSignal) {
+    return apiFetch<MetricDataset[]>(
+      `/semantic/datasets?active_only=true&domain_id=${encodeURIComponent(domainId)}`,
+      { signal }
+    );
+  },
+
+  trialMetric(body: {
+    dataset_id: string;
+    code: string;
+    python_config: PythonMetricConfig;
+    mode: "mock" | "real";
+    group_cols: string[];
+    rows: unknown[];
+  }) {
+    return apiFetch<MetricTrialResult>("/semantic/metrics/trial", {
+      method: "POST", body: JSON.stringify(body), signal: getSessionSignal(),
+    });
+  },
+
+  saveMetric(id: string | undefined, body: Record<string, unknown>) {
+    return apiFetch<{ status: string }>(id ? `/semantic/metrics/${id}` : "/semantic/metrics", {
+      method: id ? "PATCH" : "POST", body: JSON.stringify(body), signal: getSessionSignal(),
+    });
+  },
+
+  setMetricStatus(id: string, status: "certified" | "deprecated") {
+    return apiFetch(`/semantic/metrics/${id}/status`, {
+      method: "POST", body: JSON.stringify({ status }), signal: getSessionSignal(),
+    });
+  },
+
   async getSemanticDomains(
     signal?: AbortSignal
   ): Promise<SemanticDomainItem[]> {

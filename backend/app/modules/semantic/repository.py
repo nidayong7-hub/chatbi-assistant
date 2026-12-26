@@ -115,13 +115,18 @@ class SemanticRepository:
             stmt = stmt.where(Metric.is_active.is_(True))
         return list((await self._session.execute(stmt)).scalars().all())
 
-    async def get_metric_by_id(self, metric_id: uuid.UUID) -> Metric | None:
-        return (
-            await self._session.execute(select(Metric).where(Metric.id == metric_id))
-        ).scalar_one_or_none()
+    async def get_metric_by_id(self, metric_id: uuid.UUID, *, lock: bool = False) -> Metric | None:
+        stmt = select(Metric).where(Metric.id == metric_id)
+        if lock:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return (await self._session.execute(stmt)).scalar_one_or_none()
 
     async def get_metric_by_dataset_code(self, dataset_id: uuid.UUID, code: str) -> Metric | None:
-        stmt = select(Metric).where(Metric.dataset_id == dataset_id, Metric.code == code)
+        stmt = (
+            select(Metric)
+            .where(Metric.dataset_id == dataset_id, Metric.code == code)
+            .with_for_update()
+        )
         return (await self._session.execute(stmt)).scalar_one_or_none()
 
     # --- Dimensions ---

@@ -5,10 +5,13 @@ from __future__ import annotations
 import uuid
 from typing import Literal
 
+from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 
-from app.core.errors import ConflictError, NotFoundError
+from app.core.errors import BadRequestError, ConflictError, NotFoundError
 from app.db.models.semantic import BusinessRule, Dataset, Dimension, Domain, GoldenSQL, Metric
+from app.modules.python_metrics.config import PythonConfig
+from app.modules.python_metrics.governance import check_columns, require_trial, snapshot
 from app.modules.query_guard.contracts import UserSecurityContext
 from app.modules.semantic.authz import (
     allowed_domain_filter,
@@ -33,6 +36,7 @@ from app.modules.semantic.schemas import (
     GoldenSQLUpdate,
     GoldenSQLVerifyRequest,
     MetricCreate,
+    MetricDefinition,
     MetricStatusLabel,
     MetricStatusUpdate,
     MetricUpdate,
@@ -329,7 +333,13 @@ class SemanticService:
                 f"Metric code '{payload.code}' already exists in this dataset",
                 code="METRIC_EXISTS",
             )
+        if payload.python_config:
+            check_columns(payload.code, payload.python_config, ds.columns_json)
+            if payload.status == "certified":
+                await require_trial(self._repo.session, ds, payload.code, payload.python_config)
         m = Metric(
+            compute_mode=payload.compute_mode,
+            python_config=payload.python_config.model_dump() if payload.python_config else None,
             dataset_id=ds.id,
             code=payload.code,
             name=payload.name,
@@ -352,17 +362,40 @@ class SemanticService:
     async def update_metric(
         self, metric_id: uuid.UUID, payload: MetricUpdate, ctx: UserSecurityContext
     ) -> Metric:
-        m = await self._repo.get_metric_by_id(metric_id)
+        m = await self._repo.get_metric_by_id(metric_id, lock=True)
         if m is None:
             raise NotFoundError("Metric not found", code="METRIC_NOT_FOUND")
         ds = await self._require_dataset(m.dataset_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
         if payload.no_egress is False and m.no_egress is True:
             assert_admin(ctx, "disable no_egress protection on a metric")
+        mode = payload.compute_mode or m.compute_mode
+        try:
+            definition = MetricDefinition.model_validate(
+                {
+                    "compute_mode": mode,
+                    "expression_sql": payload.expression_sql
+                    if payload.expression_sql is not None
+                    else ("" if mode == "python" else m.expression_sql),
+                    "python_config": payload.python_config
+                    if payload.python_config is not None
+                    else (m.python_config if mode == "python" else None),
+                }
+            )
+        except ValidationError as exc:
+            raise BadRequestError("指标计算配置无效", code="METRIC_DEFINITION") from exc
+        config = definition.python_config
+        if config:
+            check_columns(m.code, config, ds.columns_json)
+        config_json = config.model_dump() if config else None
+        if mode != m.compute_mode or config_json != m.python_config:
+            snapshot(m)
+        m.compute_mode = mode
+        m.python_config = config_json
+        m.expression_sql = definition.expression_sql
         for field in (
             "name",
             "description",
-            "expression_sql",
             "agg_type",
             "unit",
             "version",
@@ -382,9 +415,14 @@ class SemanticService:
         self, metric_id: uuid.UUID, payload: MetricStatusUpdate, ctx: UserSecurityContext
     ) -> Metric:
         assert_admin(ctx, "change metric certification status")
-        m = await self._repo.get_metric_by_id(metric_id)
+        m = await self._repo.get_metric_by_id(metric_id, lock=True)
         if m is None:
             raise NotFoundError("Metric not found", code="METRIC_NOT_FOUND")
+        if payload.status == "certified" and m.compute_mode == "python":
+            ds = await self._require_dataset(m.dataset_id)
+            await require_trial(
+                self._repo.session, ds, m.code, PythonConfig.model_validate(m.python_config)
+            )
         m.status = payload.status
         if payload.version is not None:
             m.version = payload.version
@@ -399,7 +437,7 @@ class SemanticService:
         return m
 
     async def delete_metric(self, metric_id: uuid.UUID, ctx: UserSecurityContext) -> None:
-        m = await self._repo.get_metric_by_id(metric_id)
+        m = await self._repo.get_metric_by_id(metric_id, lock=True)
         if m is None:
             raise NotFoundError("Metric not found", code="METRIC_NOT_FOUND")
         ds = await self._require_dataset(m.dataset_id)
@@ -829,6 +867,12 @@ class SemanticService:
             ]
             ui_metrics.append(
                 UiSemanticMetric(
+                    recordId=str(m.id),
+                    datasetId=str(m.dataset_id),
+                    compute_mode=m.compute_mode,
+                    python_config=PythonConfig.model_validate(m.python_config)
+                    if m.python_config
+                    else None,
                     code=m.code,
                     aliases=list(meta.get("aliases") or []),
                     name=m.name,
@@ -847,9 +891,13 @@ class SemanticService:
                     timeDesc=str(meta.get("time_desc") or ""),
                     synonyms=list(m.synonyms_json or []),
                     bizDef=str(meta.get("biz_def") or m.description),
-                    formula=str(meta.get("formula") or m.expression_sql),
+                    formula=("Python · " + m.python_config["scope"])
+                    if m.python_config
+                    else str(meta.get("formula") or m.expression_sql),
                     expr=m.expression_sql,
-                    defaultFilter=str(meta.get("default_filter") or ""),
+                    defaultFilter=str(m.python_config.get("pre_filter") or "")
+                    if m.python_config
+                    else str(meta.get("default_filter") or ""),
                     dims=list(meta.get("dims") or []),
                     owner=str(meta.get("owner") or ""),
                     team=str(meta.get("team") or ""),

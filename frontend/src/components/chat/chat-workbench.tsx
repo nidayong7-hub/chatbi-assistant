@@ -50,6 +50,7 @@ import type {
   ClarificationOption,
   DomainKey,
   RecomputeResponse,
+  SemanticQuerySpec,
   TraceStep,
   Track1DimKey,
   Track1ExcludeKey,
@@ -86,6 +87,7 @@ interface LiveStreamMessage {
   table?: string | null;
   explanation?: string;
   sqlPreview?: string | null;
+  spec?: SemanticQuerySpec | null;
   columns?: string[];
   rows?: unknown[][];
   truncated?: boolean;
@@ -96,6 +98,48 @@ interface LiveStreamMessage {
   asyncJob?: AsyncJobInfo;
   stepTraces: TraceStep[];
   hasError?: boolean;
+}
+
+function LiveRecompute({ spec, onResult }: {
+  spec: SemanticQuerySpec;
+  onResult: (data: RecomputeResponse) => void;
+}) {
+  const [filters, setFilters] = React.useState(JSON.stringify(spec.filters));
+  const [pending, setPending] = React.useState(false);
+  const [error, setError] = React.useState("");
+
+  async function run() {
+    const epoch = getSessionEpoch();
+    setPending(true);
+    setError("");
+    try {
+      const parsed = JSON.parse(filters);
+      if (!Array.isArray(parsed)) throw new SyntaxError();
+      const data = await api.recomputeSpec({ ...spec, filters: parsed });
+      if (epoch === getSessionEpoch()) onResult(data);
+    } catch (err) {
+      if (epoch === getSessionEpoch()) setError(err instanceof SyntaxError
+        ? "请填写筛选条件 JSON 数组"
+        : formatSafeErrorForUser(err, true, "重算失败"));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <details className="rounded-lg border border-cb-border p-3 text-xs">
+      <summary className="cursor-pointer text-cb-primary">修改筛选 · 免 LLM 重算</summary>
+      <label className="mt-2 block">
+        筛选条件 JSON（保留指标、时间范围和排名设置）
+        <textarea value={filters} onChange={e => setFilters(e.target.value)}
+          disabled={pending} rows={3} className="my-2 block w-full rounded border p-2 font-mono" />
+      </label>
+      <Button size="xs" disabled={pending} onClick={() => void run()}>
+        {pending ? "计算中…" : "重新计算"}
+      </Button>
+      {error && <span role="alert" className="ml-2 text-cb-rose">{error}</span>}
+    </details>
+  );
 }
 
 export function ChatWorkbench() {
@@ -341,6 +385,7 @@ export function ChatWorkbench() {
                     ? evt.explanation
                     : safeBusinessInterpretation(evt.track),
                   sqlPreview: canViewDevTrace ? evt.sql_preview : undefined,
+                  spec: canViewDevTrace && evt.track === "track1_spec" ? evt.spec : null,
                 };
               }
               if (evt.event === "result") {
@@ -991,6 +1036,15 @@ export function ChatWorkbench() {
                       </div>
                     )}
 
+                    {!USE_MOCK && msg.spec && msg.status === "done" && (
+                      <LiveRecompute spec={msg.spec} onResult={(data) =>
+                        setLiveMessages(prev => prev.map(m => m.id !== msg.id ? m : {
+                          ...m, spec: data.spec, rows: data.raw_rows, columns: data.columns,
+                          summary: data.summaryText, sqlPreview: data.sql, truncated: data.truncated,
+                          traceId: data.traceId, stepTraces: [], explanation: "已重新计算 · 0 次 LLM",
+                        }))
+                      } />
+                    )}
                     {!msg.hasError && msg.status !== "error" && msg.summary && (
                       <div className="rounded-r-lg border-l-[3px] border-cb-primary bg-cb-bg px-3.5 py-2.5 text-[13px] text-cb-text-2">
                         {msg.summary}

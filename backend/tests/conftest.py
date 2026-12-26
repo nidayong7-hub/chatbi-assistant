@@ -29,6 +29,8 @@ from sqlalchemy.pool import StaticPool
 def test_settings() -> Settings:
     return Settings(
         app_env="test",
+        # Local intranet opt-ins must not alter the default-deny test environment.
+        allow_private_datasource_hosts=False,
         database_url="sqlite+aiosqlite:///:memory:",
         jwt_secret_key="test-only-jwt-secret-key-with-sufficient-entropy-123456",
         credentials_master_key=generate_master_key_b64(),

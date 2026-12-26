@@ -427,6 +427,8 @@ async def _search_portable(
             .all()
         )
         for m in metrics:
+            if m.compute_mode == "python" and m.status != "certified":
+                continue
             m_ds = datasets.get(m.dataset_id)
             if m_ds is None or not m_ds.is_active or not _allowed_domain(m_ds.domain_id):
                 continue

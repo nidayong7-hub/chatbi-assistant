@@ -14,7 +14,14 @@ from sqlglot.errors import ParseError, TokenError
 
 from app.core.errors import BadRequestError
 from app.db.models.semantic import BusinessRule, Dataset, Dimension, Metric
-from app.modules.nl2sql.contracts import SemanticFilter, SemanticQuerySpec, TimeRangeSpec
+from app.modules.nl2sql.contracts import (
+    OrderBySpec,
+    SemanticFilter,
+    SemanticQuerySpec,
+    TimeRangeSpec,
+)
+from app.modules.python_metrics.config import PythonConfig
+from app.modules.python_metrics.governance import check_columns
 from app.modules.query_guard.rules import normalize_dialect
 
 _SIMPLE_COL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$")
@@ -31,6 +38,16 @@ class SpecCompileError(BadRequestError):
 
 
 @dataclass
+class InputQuery:
+    sql: str
+    period: str
+    metrics: list[str]
+    columns: list[str]
+    max_rows: int
+    python: PythonConfig | None = None
+
+
+@dataclass
 class CompiledSpecResult:
     """Output of compiling a Track 1 SemanticQuerySpec to SQL."""
 
@@ -43,6 +60,9 @@ class CompiledSpecResult:
     resolved_dimension_names: list[str] = field(default_factory=list)
     applied_rule_codes: list[str] = field(default_factory=list)
     time_column: str | None = None
+    inputs: list[InputQuery] = field(default_factory=list)
+    order: list[tuple[str, bool]] = field(default_factory=list)
+    time_index: int | None = None
     time_bounds: tuple[str | None, str | None] = (None, None)
 
 
@@ -367,6 +387,48 @@ def _build_time_predicates(
     return col, preds, start_val, end_val
 
 
+def _pre_filter(text: str, dialect: str, allowed: set[str]) -> exp.Expression:
+    if ";" in text:
+        raise SpecCompileError("前置过滤只能包含一个条件表达式", code="PYTHON_FILTER")
+    predicate = _parse_expr(text, dialect, label="Python pre-filter")
+    allowed_types = (
+        exp.Column,
+        exp.Identifier,
+        exp.Literal,
+        exp.Null,
+        exp.Boolean,
+        exp.Paren,
+        exp.And,
+        exp.Or,
+        exp.Not,
+        exp.EQ,
+        exp.NEQ,
+        exp.GT,
+        exp.GTE,
+        exp.LT,
+        exp.LTE,
+        exp.In,
+        exp.Between,
+        exp.Like,
+        exp.Is,
+        exp.Neg,
+    )
+    if (
+        any(not isinstance(node, allowed_types) or node.comments for node in predicate.walk())
+        or not predicate.find(exp.Column)
+        or any(c.table or c.name.lower() not in allowed for c in predicate.find_all(exp.Column))
+    ):
+        raise SpecCompileError("前置过滤仅允许物理列与常量比较", code="PYTHON_FILTER")
+    return exp.Paren(this=predicate)
+
+
+def shift_period(value: date, months: int, *, end: bool = False) -> date:
+    year, m = divmod(value.year * 12 + value.month - 1 + months, 12)
+    last = calendar.monthrange(year, m + 1)[1]
+    full = end and value.day == calendar.monthrange(value.year, value.month)[1]
+    return value.replace(year=year, month=m + 1, day=last if full else min(value.day, last))
+
+
 def compile_semantic_spec(
     spec: SemanticQuerySpec,
     *,
@@ -377,6 +439,7 @@ def compile_semantic_spec(
     dialect: str = "postgres",
     today: date | None = None,
     apply_default_rules: bool = True,
+    _period: str = "current",
 ) -> CompiledSpecResult:
     """Deterministically compile a validated SemanticQuerySpec into dialect-specific SQL."""
     target_dialect = normalize_dialect(dialect)
@@ -403,6 +466,8 @@ def compile_semantic_spec(
         else (dataset.default_time_column.lower() if dataset.default_time_column else None)
     )
 
+    time_index = None
+    python_metrics: dict[str, PythonConfig] = {}
     # 1. Dimensions -> SELECT + GROUP BY
     for raw_dim in spec.dimensions:
         key = raw_dim.strip().lower()
@@ -425,6 +490,10 @@ def compile_semantic_spec(
             resolved_dim_codes.append(alias_name)
             resolved_dim_names.append(alias_name)
 
+        if is_time and spec.comparisons:
+            if time_index is not None or time_granularity not in {"day", "month"}:
+                raise SpecCompileError("同环比时间序列请按日或月分组", code="SPEC_PERIOD_GRAIN")
+            time_index = len(group_exprs)
         if is_time and time_granularity:
             col_ast = _date_trunc_expr(col_ast, time_granularity, target_dialect)
 
@@ -434,17 +503,23 @@ def compile_semantic_spec(
         alias_set[bare] = exp.column(alias_name)
         group_exprs.append(col_ast.copy())
 
+    dim_count = len(select_exprs)
     # 2. Metrics -> SELECT
     for raw_metric in spec.metrics:
         key = raw_metric.strip().lower()
         bare = key.split(".")[-1]
         metric_obj = metric_lookup.get(key) or metric_lookup.get(bare)
         if metric_obj is not None:
-            expr_ast = _parse_expr(
-                metric_obj.expression_sql,
-                target_dialect,
-                label=f"metric '{metric_obj.code}'",
-            )
+            if metric_obj.compute_mode == "python":
+                if metric_obj.status != "certified":
+                    raise SpecCompileError("Python 指标尚未认证", code="PYTHON_NOT_CERTIFIED")
+                config = PythonConfig.model_validate(metric_obj.python_config)
+                check_columns(metric_obj.code, config, dataset.columns_json)
+                python_metrics[metric_obj.code] = config
+            else:
+                expr_ast = _parse_expr(
+                    metric_obj.expression_sql, target_dialect, label=metric_obj.code
+                )
             alias_name = metric_obj.code
             resolved_metric_codes.append(metric_obj.code)
             resolved_metric_names.append(metric_obj.name)
@@ -460,12 +535,15 @@ def compile_semantic_spec(
             resolved_metric_codes.append(alias_name)
             resolved_metric_names.append(alias_name)
 
-        aliased = exp.alias_(expr_ast, alias_name)
-        select_exprs.append(aliased)
+        if alias_name not in python_metrics:
+            select_exprs.append(exp.alias_(expr_ast, alias_name))
         alias_set[alias_name.lower()] = exp.column(alias_name)
         alias_set[bare] = exp.column(alias_name)
 
-    if not select_exprs:
+    names = [*resolved_dim_codes, *resolved_metric_codes]
+    if len(set(n.lower() for n in names)) != len(names):
+        raise SpecCompileError("重复输出字段", code="SPEC_DUPLICATE_OUTPUT")
+    if not select_exprs and not python_metrics:
         raise SpecCompileError(
             "SemanticQuerySpec produced no SELECT expressions",
             code="SPEC_EMPTY_SELECT",
@@ -512,6 +590,26 @@ def compile_semantic_spec(
     for flt in spec.filters:
         where_preds.append(_build_filter_expr(flt, dim_lookup, allowed_cols, target_dialect))
 
+    # The fixed Share window is evaluated before ORDER BY and LIMIT.
+    post = bool(python_metrics or spec.comparisons or _period != "current")
+    suffixes = [*spec.comparisons, *(["share"] if spec.share else [])]
+    for suffix in suffixes:
+        for idx, code in enumerate(resolved_metric_codes):
+            output = f"{code}_{suffix}"
+            if output.lower() in alias_set:
+                raise SpecCompileError("派生列与已有列冲突", code="SPEC_DUPLICATE_OUTPUT")
+            alias_set[output.lower()] = exp.column(output)
+            if not post:
+                base = select_exprs[dim_count + idx].this
+                total = exp.Window(this=exp.Sum(this=base.copy()))
+                ratio = exp.Div(
+                    this=exp.Mul(
+                        this=exp.Literal.number("1.0"), expression=exp.Paren(this=base.copy())
+                    ),
+                    expression=exp.Nullif(this=total, expression=exp.Literal.number(0)),
+                )
+                select_exprs.append(exp.alias_(ratio, output))
+
     # 4. Assemble SELECT AST
     query = exp.Select(expressions=select_exprs).from_(table_expr)
     if where_preds:
@@ -525,7 +623,17 @@ def compile_semantic_spec(
 
     # 5. ORDER BY
     order_items: list[exp.Expression] = []
-    for ob in spec.order_by:
+    order: list[tuple[str, bool]] = []
+    sorts = list(spec.order_by)
+    if spec.top_n:
+        if not sorts:
+            sorts.append(OrderBySpec(field=resolved_metric_codes[0]))
+        sorts.extend(
+            OrderBySpec(field=d, direction="asc")
+            for d in resolved_dim_codes
+            if d not in {s.field for s in sorts}
+        )
+    for ob in sorts:
         ob_key = ob.field.strip().lower()
         ob_bare = ob_key.split(".")[-1]
         if ob_key in alias_set:
@@ -533,17 +641,115 @@ def compile_semantic_spec(
         elif ob_bare in alias_set:
             target = alias_set[ob_bare].copy()
         else:
+            if post or spec.top_n:
+                raise SpecCompileError("排序必须使用已选择的字段", code="SPEC_INVALID_ORDER")
             target = _resolve_field_expr(ob.field, dim_lookup, allowed_cols, target_dialect)
+        order.append((target.name, ob.direction == "desc"))
         order_items.append(exp.Ordered(this=target, desc=(ob.direction == "desc")))
-    if order_items:
-        query = query.order_by(*order_items)
-
-    # 6. LIMIT
-    query = query.limit(spec.limit)
-
-    sql_text = query.sql(dialect=target_dialect, pretty=False)
+    inputs: list[InputQuery] = []
+    if not post:
+        if order_items:
+            query = query.order_by(*order_items)
+        sql_text = query.limit(spec.top_n or spec.limit).sql(dialect=target_dialect)
+    else:
+        # Every input must be complete before merging or applying TopN.
+        sql_codes = [c for c in resolved_metric_codes if c not in python_metrics]
+        if sql_codes:
+            inputs.append(
+                InputQuery(
+                    query.limit(100000).sql(dialect=target_dialect),
+                    _period,
+                    sql_codes,
+                    [*resolved_dim_codes, *sql_codes],
+                    99999,
+                )
+            )
+        for metric_code, config in python_metrics.items():
+            projections = [p.copy() for p in select_exprs[:dim_count]]
+            columns = list(resolved_dim_codes)
+            grouped = [g.copy() for g in group_exprs]
+            for dep in config.dependencies:
+                if dep in columns:
+                    if dep in config.pre_aggregate or group_exprs[columns.index(dep)] != exp.column(
+                        dep
+                    ):
+                        raise SpecCompileError(
+                            "依赖列与分组别名冲突", code="PYTHON_COLUMN_CONFLICT"
+                        )
+                    continue
+                col = exp.column(dep)
+                agg = config.pre_aggregate.get(dep)
+                if agg:
+                    projections.append(exp.alias_(exp.func(agg, col), dep))
+                else:
+                    projections.append(col)
+                    grouped.append(col.copy())
+                columns.append(dep)
+            source = query.copy()
+            source.set("expressions", projections)
+            source.set("group", None)
+            if config.pre_filter:
+                source = source.where(_pre_filter(config.pre_filter, target_dialect, allowed_cols))
+            if config.pre_aggregate and grouped:
+                source = source.group_by(*grouped)
+            inputs.append(
+                InputQuery(
+                    source.limit(config.max_input_rows + 1).sql(dialect=target_dialect),
+                    _period,
+                    [metric_code],
+                    columns,
+                    config.max_input_rows,
+                    config,
+                )
+            )
+        sql_text = inputs[0].sql
+        if spec.time_range and spec.comparisons:
+            start, end = time_bounds
+            if not start or not end:
+                raise SpecCompileError("同环比需要完整起止时间", code="SPEC_PERIOD_BOUNDS")
+            for period in spec.comparisons:
+                months = -12 if period == "yoy" else -1
+                prior = TimeRangeSpec(
+                    column=spec.time_range.column,
+                    granularity=time_granularity,
+                    start=shift_period(
+                        datetime.fromisoformat(start)
+                        if len(start) > 10
+                        else date.fromisoformat(start),
+                        months,
+                    ),
+                    end=shift_period(
+                        datetime.fromisoformat(end) if len(end) > 10 else date.fromisoformat(end),
+                        months,
+                        end=start[8:10] == "01" and len(end) == 10,
+                    ),
+                )
+                baseline = spec.model_copy(
+                    update={
+                        "comparisons": [],
+                        "share": False,
+                        "time_range": prior,
+                        "top_n": None,
+                        "order_by": [],
+                    }
+                )
+                inputs.extend(
+                    compile_semantic_spec(
+                        baseline,
+                        dataset=dataset,
+                        metrics=metrics,
+                        dimensions=dimensions,
+                        business_rules=business_rules,
+                        dialect=target_dialect,
+                        apply_default_rules=apply_default_rules,
+                        _period=period,
+                    ).inputs
+                )
     return CompiledSpecResult(
         sql=sql_text,
+        inputs=inputs,
+        order=order,
+        time_index=time_index,
         dialect=target_dialect,
         table_ref=table_ref,
         resolved_metrics=resolved_metric_codes,

@@ -44,6 +44,7 @@ from app.modules.nl2sql.contracts import (
     Track1Plan,
     Track2Required,
 )
+from app.modules.nl2sql.execution import execute_inputs, guard_inputs
 from app.modules.nl2sql.policy_loader import (
     ResolvedDatasetBundle,
     resolve_dataset_bundle,
@@ -110,7 +111,7 @@ _MODEL_COST_PER_1K: dict[str, tuple[float, float]] = {
 }
 
 _LOCAL_FILTER_INTENT_RE = re.compile(
-    r"(只看|仅看|仅限|限定|排除|不含|剔除|除了|大于|小于|超过|低于|高于|等于|top\s*\d+|前\s*\d+)",
+    r"(只看|仅看|仅限|限定|排除|不含|剔除|除了|大于|小于|超过|低于|高于|等于)",
     re.IGNORECASE,
 )
 _LOCAL_DETAIL_INTENT_RE = re.compile(
@@ -230,6 +231,7 @@ def _step_event(
         "RETRIEVER": "#0284C7",
         "GUARDRAIL": "#4338CA",
         "DB": "#059669",
+        "PYTHON_COMPUTE": "#0D9488",
         "CHAIN": "#64748B",
     }
     color = (
@@ -283,7 +285,11 @@ def _detect_clarification(
 
     # 1. Explicit ambiguous revenue/sales question when multiple distinct revenue metrics exist
     if bundle is not None:
-        active_metrics = [m for m in bundle.metrics if m.is_active]
+        active_metrics = [
+            m
+            for m in bundle.metrics
+            if m.is_active and (m.compute_mode != "python" or m.status == "certified")
+        ]
         metric_codes = {m.code.lower(): m for m in active_metrics}
         has_gmv = any("gmv" in k for k in metric_codes)
         has_net = any("net" in k for k in metric_codes)
@@ -357,14 +363,18 @@ def _build_local_spec_fallback(
     if unsupported_reasons is non-empty (prevents silently dropping filters/time/detail).
     """
     q_lower = question.lower()
-    active_metrics = [m for m in bundle.metrics if m.is_active]
+    active_metrics = [
+        m
+        for m in bundle.metrics
+        if m.is_active and (m.compute_mode != "python" or m.status == "certified")
+    ]
     active_dims = [d for d in bundle.dimensions if d.is_active]
     unsupported: list[str] = []
 
     if _LOCAL_DETAIL_INTENT_RE.search(question):
         unsupported.append("明细/逐笔记录查询")
     if _LOCAL_FILTER_INTENT_RE.search(question):
-        unsupported.append("显式筛选、排除或 TopN 条件")
+        unsupported.append("显式筛选、排除条件")
 
     chosen_metrics: list[str] = []
     for h in metric_hits:
@@ -433,6 +443,14 @@ def _build_local_spec_fallback(
     if not matched_time_expr and has_unparsed_time:
         unsupported.append("复杂或绝对时间范围")
 
+    top = re.search(r"(?:top|前)\s*(\d+)", q_lower)
+    comparisons = [kind for label, kind in [("同比", "yoy"), ("环比", "mom")] if label in question]
+    if top and (len(top[1]) > 5 or not 1 <= int(top[1]) <= 10000):
+        unsupported.append("TopN 数量应介于 1 和 10000")
+        top = None
+    if comparisons and not time_range:
+        unsupported.append("同环比需要时间范围")
+        comparisons = []
     # Deduplicate while preserving order
     dedup_unsupported = list(dict.fromkeys(unsupported))
 
@@ -447,6 +465,9 @@ def _build_local_spec_fallback(
             "time_range": time_range.model_dump() if time_range else None,
             "order_by": order_by,
             "limit": 100,
+            "top_n": int(top[1]) if top else None,
+            "comparisons": comparisons,
+            "share": "占比" in question,
         }
     )
     return spec, dedup_unsupported
@@ -927,7 +948,14 @@ class NL2SQLOrchestrator:
                     dataset_id=bundle.dataset.id,
                     require_datasource_ready=True,
                 )
-            if domain_obj and domain_obj.no_egress:
+            if (domain_obj and domain_obj.no_egress) or any(
+                m.no_egress
+                and any(
+                    term and term.casefold() in question.casefold()
+                    for term in (m.code, m.name, *(m.synonyms_json or []))
+                )
+                for m in bundle.metrics
+            ):
                 bundle.no_egress = True
             trace.dataset_id = bundle.dataset.id
             trace.datasource_id = bundle.datasource.id
@@ -1059,6 +1087,7 @@ class NL2SQLOrchestrator:
             )
             step_num += 1
             s3_start = _offset()
+            compiled = None
             compiled_spec: SemanticQuerySpec | None = None
             raw_sql = ""
             explanation = ""
@@ -1411,9 +1440,14 @@ class NL2SQLOrchestrator:
             qres: QueryResult | None = None
             repair_attempts = 0
             repair_limit = min(MAX_REPAIR_ATTEMPTS, MAX_LLM_CALLS_PER_ASK - calls_used)
-            if private_sql or (
-                track == "track1_spec"
-                and (track_hint == "track1_spec" or not bundle.dataset.allow_track2_sql)
+            multi = compiled is not None and bool(compiled.inputs)
+            if (
+                multi
+                or private_sql
+                or (
+                    track == "track1_spec"
+                    and (track_hint == "track1_spec" or not bundle.dataset.allow_track2_sql)
+                )
             ):
                 repair_limit = 0
             current_sql = raw_sql
@@ -1424,12 +1458,16 @@ class NL2SQLOrchestrator:
                 step_num += 1
                 gr_start = _offset()
                 try:
-                    guarded_result = self._guardrail.validate_and_rewrite(
-                        current_sql,
-                        user_ctx=user_ctx,
-                        dataset_cfg=guard_cfg,
-                        source_dialect=bundle.dialect,
-                    )
+                    if multi and compiled:
+                        inputs = guard_inputs(compiled, bundle, user_ctx, self._guardrail)
+                        guarded_result = inputs[0]
+                    else:
+                        guarded_result = self._guardrail.validate_and_rewrite(
+                            current_sql,
+                            user_ctx=user_ctx,
+                            dataset_cfg=guard_cfg,
+                            source_dialect=bundle.dialect,
+                        )
                     gr_dur = max(1, _offset() - gr_start)
                     gr_step = await self._add_step(
                         trace.id,
@@ -1601,6 +1639,44 @@ class NL2SQLOrchestrator:
                 yield StageEvent(stage="execute", message="只读数据源执行查询")
                 step_num += 1
                 db_start = _offset()
+                if multi and compiled and compiled_spec:
+                    spans: list[QueryTraceStep] = []
+                    try:
+                        qres = await execute_inputs(
+                            compiled, compiled_spec, bundle, connector, inputs, spans, db_start
+                        )
+                    finally:
+                        for span in spans:
+                            step_num += 1
+                            span.query_trace_id = trace.id
+                            span.step_order = await self._next_step_order(trace.id)
+                            self._session.add(span)
+                            await self._session.flush()
+                    for span in spans:
+                        yield _step_event(
+                            step_id=span.id,
+                            num=span.step_order,
+                            span_kind=span.span_kind,
+                            name=span.name,
+                            category="db",
+                            start_ms=span.start_offset_ms,
+                            dur_ms=span.duration_ms,
+                            status=span.status,
+                            summary=span.summary,
+                            include_dev=include_dev,
+                        )
+                    await self._add_step(
+                        trace.id,
+                        span_kind="DB",
+                        stage="execute",
+                        name="执行受控单表计算计划",
+                        status="ok",
+                        start_offset_ms=db_start,
+                        duration_ms=qres.duration_ms,
+                        summary=f"完成 {len(inputs)} 条受控查询",
+                        attributes={"row_count": qres.row_count, "input_queries": len(inputs)},
+                    )
+                    break
                 try:
                     est = await connector.explain_query(guarded_result.guarded_sql)
                     if est.recommend_async:

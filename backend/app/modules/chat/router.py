@@ -11,7 +11,6 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
-from app.db.models.datasources import DataSource
 from app.db.session import get_db_session
 from app.modules.auth.dependencies import get_current_user_context
 from app.modules.chat.repository import ChatRepository
@@ -28,27 +27,13 @@ from app.modules.chat.schemas import (
     UpdateChatSessionRequest,
 )
 from app.modules.chat.service import ChatService
-from app.modules.datasources.connectors.base import DataSourceConnector
-from app.modules.datasources.repository import DatasourceRepository
-from app.modules.datasources.service import DatasourceService
+from app.modules.datasources.resolver import get_connector_resolver
 from app.modules.llm_gateway.gateway import LLMGateway
 from app.modules.nl2sql.contracts import SemanticQuerySpec, format_sse_event
 from app.modules.nl2sql.orchestrator import ConnectorResolver, NL2SQLOrchestrator
 from app.modules.query_guard.contracts import UserSecurityContext
 
 router = APIRouter(prefix="/chat", tags=["chat"])
-
-
-def get_connector_resolver(
-    session: AsyncSession = Depends(get_db_session),
-    settings: Settings = Depends(get_settings),
-) -> ConnectorResolver:
-    ds_service = DatasourceService(DatasourceRepository(session), settings)
-
-    def _resolve(ds: DataSource) -> DataSourceConnector:
-        return ds_service.build_connector_for(ds)
-
-    return _resolve
 
 
 def get_chat_service(

@@ -39,6 +39,12 @@ export const SPAN_TYPE_META: Record<
     color: "#059669",
     badgeCls: "border-emerald-300 bg-emerald-50 text-emerald-700",
   },
+  PYTHON_COMPUTE: {
+    label: "PYTHON_COMPUTE",
+    icon: "ƒ",
+    color: "#0D9488",
+    badgeCls: "border-teal-300 bg-teal-50 text-teal-700",
+  },
   CHAIN: {
     label: "CHAIN",
     icon: "◫",

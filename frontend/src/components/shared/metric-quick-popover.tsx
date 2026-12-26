@@ -1,6 +1,8 @@
 "use client";
 
 import * as React from "react";
+import { api, getSessionEpoch, USE_MOCK } from "@/lib/api";
+import { formatSafeErrorForUser } from "@/lib/authz";
 import { useRouter } from "next/navigation";
 import { ArrowRight, BookOpen, Shield, X } from "lucide-react";
 import { useApp } from "@/components/providers/app-provider";
@@ -122,10 +124,10 @@ export function MetricQuickPopover() {
         </div>
         <div>
           <div className="text-[11px] font-semibold text-cb-text-3">
-            SQL 聚合表达式
+            {metric.python_config ? "Python 计算" : "SQL 聚合表达式"}
           </div>
           <code className="mt-1 block rounded-md bg-slate-900 px-2.5 py-1.5 font-mono text-[11.5px] text-blue-200">
-            {metric.expr}
+            {metric.python_config?.dependencies.join(", ") ?? metric.expr}
           </code>
         </div>
         <div>
@@ -167,6 +169,7 @@ export function MetricQuickPopover() {
 export function GlobalMetricDetailSheet() {
   const {
     metricDrawerCode,
+    canViewDevTrace,
     closeMetricDrawer,
     getMetricByCode,
     setMetrics,
@@ -205,10 +208,25 @@ export function GlobalMetricDetailSheet() {
     );
   };
 
-  const handleStatusChange = (status: "已认证" | "已废弃") => {
+  const handleStatusChange = async (status: "已认证" | "已废弃") => {
     if (!metric) return;
+    if (USE_MOCK && metric.python_config && status === "已认证") {
+      toast("Python 指标需要在后端通过试跑后认证");
+      return;
+    }
+    if (!USE_MOCK) {
+      if (!metric.recordId) return;
+      const epoch = getSessionEpoch();
+      try {
+        await api.setMetricStatus(metric.recordId, status === "已认证" ? "certified" : "deprecated");
+        if (epoch !== getSessionEpoch()) return;
+      } catch (error) {
+        if (epoch === getSessionEpoch()) toast(formatSafeErrorForUser(error, canViewDevTrace, "状态变更失败，请检查认证权限和试跑结果"));
+        return;
+      }
+    }
     setMetrics((prev) =>
-      prev.map((m) => (m.code === metric.code ? { ...m, status } : m))
+      prev.map((m) => (m === metric ? { ...m, status } : m))
     );
     toast(
       status === "已认证"
@@ -291,7 +309,12 @@ export function GlobalMetricDetailSheet() {
                     </button>
                   </div>
                 </div>
-                <SqlCodeBlock sql={metric.expr} className="mt-2.5 py-2.5" />
+                {metric.python_config ? (
+                  <div className="mt-2 text-xs">
+                    Python · {metric.python_config.scope} · 上限 {metric.python_config.max_input_rows} 行
+                    <pre className="mt-2 overflow-auto rounded-lg bg-slate-900 p-3 text-slate-100">{metric.python_config.code}</pre>
+                  </div>
+                ) : <SqlCodeBlock sql={metric.expr} className="mt-2.5 py-2.5" />}
                 <div className="mt-2 text-[11.5px] text-cb-text-3">
                   时间字段：<code className="font-mono">{metric.timeField}</code>{" "}
                   · {metric.timeDesc}

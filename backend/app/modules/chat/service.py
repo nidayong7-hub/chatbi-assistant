@@ -96,6 +96,17 @@ class ChatService:
         user_ctx: UserSecurityContext,
     ) -> ChatSession:
         domain_id = payload.domain_id
+        dataset_id = payload.dataset_id
+        if dataset_id is not None:
+            ds_bundle = await resolve_dataset_bundle(
+                self._repo.session,
+                user_ctx=user_ctx,
+                dataset_id=dataset_id,
+                require_datasource_ready=False,
+            )
+            dataset_id = ds_bundle.dataset.id
+            if domain_id is None:
+                domain_id = ds_bundle.domain.id
         if domain_id is None and payload.domain:
             dom = await resolve_domain_by_key_or_id(
                 self._repo.session, domain_code=payload.domain, user_ctx=user_ctx
@@ -111,6 +122,7 @@ class ChatService:
             user_id=user_ctx.user_id,
             title=payload.title.strip(),
             domain_id=domain_id,
+            dataset_id=dataset_id,
             uploaded_file_id=payload.uploaded_file_id,
         )
         await self._repo.commit()
@@ -332,7 +344,9 @@ class ChatService:
             columns=qres.columns,
             rows=safe_rows,
             truncated=qres.truncated,
-            metric_names=compiled.resolved_metric_names,
+            metric_names=compiled.resolved_metric_names or None,
+            metric_columns=compiled.resolved_metrics or None,
+            dimension_columns=compiled.resolved_dimensions or None,
             rls_applied=guarded.applied_rls_policies,
             no_egress=bundle.no_egress,
             is_recompute=True,
@@ -413,6 +427,7 @@ class ChatService:
                 QueryTraceStep(
                     query_trace_id=trace.id,
                     span_kind="CHAIN",
+                    step_order=4,
                     name="本地规则摘要生成（0 行明细出网）",
                     stage="summary",
                     status="ok",
@@ -443,19 +458,29 @@ class ChatService:
         dim_label = (
             compiled.resolved_dimension_names[0] if compiled.resolved_dimension_names else "维度"
         )
-        dim_idx = 0 if compiled.resolved_dimensions else None
-        val_idx = (
-            len(compiled.resolved_dimensions)
-            if len(qres.columns) > len(compiled.resolved_dimensions)
-            else 0
-        )
+        lower_cols = [c.strip().lower() for c in qres.columns]
+        dim_idx: int | None = None
+        for d_code in compiled.resolved_dimensions:
+            if d_code.strip().lower() in lower_cols:
+                dim_idx = lower_cols.index(d_code.strip().lower())
+                break
+        val_idx: int | None = None
+        for m_code in compiled.resolved_metrics:
+            if m_code.strip().lower() in lower_cols:
+                val_idx = lower_cols.index(m_code.strip().lower())
+                break
+        if val_idx is None and metric_code.strip().lower() in lower_cols:
+            val_idx = lower_cols.index(metric_code.strip().lower())
 
         projected_rows: list[RecomputeRowItem] = []
         for r in safe_rows:
             name_val = (
                 str(r[dim_idx]) if (dim_idx is not None and dim_idx < len(r)) else metric_label
             )
-            num_val = round(_as_float(r[val_idx]) if val_idx < len(r) else 0.0, 2)
+            num_val = round(
+                _as_float(r[val_idx]) if (val_idx is not None and val_idx < len(r)) else 0.0,
+                2,
+            )
             projected_rows.append(
                 RecomputeRowItem(
                     name=name_val,
@@ -561,6 +586,11 @@ class ChatService:
                 code="NO_EXPORTABLE_RESULT",
             )
 
+        meta_truncated = bool(meta.get("truncated", False))
+        expected_row_count = meta.get("row_count")
+        if isinstance(expected_row_count, int) and expected_row_count > len(rows):
+            meta_truncated = True
+
         if output_format == "json":
             records = [dict(zip(columns, r, strict=False)) for r in rows]
             content = json.dumps(
@@ -568,6 +598,7 @@ class ChatService:
                     "message_id": str(msg.id),
                     "columns": columns,
                     "row_count": len(records),
+                    "truncated": meta_truncated,
                     "rows": records,
                 },
                 ensure_ascii=False,

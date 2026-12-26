@@ -119,6 +119,43 @@ def _fmt_num(val: float) -> str:
     return f"{val:,.2f}"
 
 
+_ID_LIKE_COLUMN_SUFFIXES = (
+    "_id",
+    "_code",
+    "_no",
+    "_num",
+    "_key",
+    "_phone",
+    "_mobile",
+    "_year",
+    "_month",
+    "_day",
+    "_quarter",
+)
+_ID_LIKE_COLUMN_NAMES = frozenset(
+    {
+        "id",
+        "code",
+        "no",
+        "seq",
+        "index",
+        "idx",
+        "year",
+        "month",
+        "day",
+        "quarter",
+        "week",
+        "phone",
+        "mobile",
+    }
+)
+
+
+def _is_id_like_column(col_name: str) -> bool:
+    norm = col_name.strip().lower()
+    return norm in _ID_LIKE_COLUMN_NAMES or norm.endswith(_ID_LIKE_COLUMN_SUFFIXES)
+
+
 def generate_local_summary(
     *,
     question: str,
@@ -126,6 +163,8 @@ def generate_local_summary(
     rows: list[list[Any]],
     truncated: bool = False,
     metric_names: list[str] | None = None,
+    metric_columns: list[str] | None = None,
+    dimension_columns: list[str] | None = None,
     rls_applied: list[str] | None = None,
     no_egress: bool = False,
     is_recompute: bool = False,
@@ -145,23 +184,84 @@ def generate_local_summary(
 
     parts: list[str] = [f"{prefix}：共返回 {len(rows):,} 行结果"]
 
-    # Detect first categorical label column and first numeric metric column
+    lower_cols = [c.strip().lower() for c in columns]
+
+    # Locate metric column strictly by alias/name first; never treat ID columns as metrics!
     num_idx: int | None = None
+    if metric_columns:
+        wanted_metrics = [mc.strip().lower() for mc in metric_columns if mc and mc.strip()]
+        for target in wanted_metrics:
+            if target in lower_cols:
+                candidate = lower_cols.index(target)
+                sample = [
+                    r[candidate]
+                    for r in rows[:30]
+                    if candidate < len(r) and r[candidate] is not None
+                ]
+                if sample and all(_is_numeric_value(v) for v in sample):
+                    num_idx = candidate
+                    break
+    elif metric_names:
+        wanted_names = [mn.strip().lower() for mn in metric_names if mn and mn.strip()]
+        for target in wanted_names:
+            if target in lower_cols:
+                candidate = lower_cols.index(target)
+                sample = [
+                    r[candidate]
+                    for r in rows[:30]
+                    if candidate < len(r) and r[candidate] is not None
+                ]
+                if sample and all(_is_numeric_value(v) for v in sample):
+                    num_idx = candidate
+                    break
+
+    # Locate category column strictly by dimension alias if provided
     cat_idx: int | None = None
-    for idx, _col in enumerate(columns):
-        sample = [r[idx] for r in rows[:30] if idx < len(r) and r[idx] is not None]
-        if sample and all(_is_numeric_value(v) for v in sample):
-            if num_idx is None:
+    if dimension_columns:
+        wanted_dims = [dc.strip().lower() for dc in dimension_columns if dc and dc.strip()]
+        for target in wanted_dims:
+            if target in lower_cols:
+                candidate = lower_cols.index(target)
+                if candidate != num_idx:
+                    cat_idx = candidate
+                    break
+
+    # Safe fallback ONLY when caller did NOT specify explicit metric_columns
+    if num_idx is None and not metric_columns:
+        for idx, col in enumerate(columns):
+            if _is_id_like_column(col):
+                continue
+            sample = [r[idx] for r in rows[:30] if idx < len(r) and r[idx] is not None]
+            if sample and all(_is_numeric_value(v) for v in sample):
                 num_idx = idx
-        elif cat_idx is None:
-            cat_idx = idx
+                break
+
+    if cat_idx is None:
+        for idx, _col in enumerate(columns):
+            if idx == num_idx:
+                continue
+            sample = [r[idx] for r in rows[:30] if idx < len(r) and r[idx] is not None]
+            if sample and not all(_is_numeric_value(v) for v in sample):
+                cat_idx = idx
+                break
 
     if num_idx is not None:
-        m_label = (
-            metric_names[0]
-            if metric_names
-            else (columns[num_idx] if num_idx < len(columns) else "指标")
-        )
+        if metric_names and metric_columns:
+            matched_lower = lower_cols[num_idx]
+            m_label = next(
+                (
+                    mn
+                    for mc, mn in zip(metric_columns, metric_names, strict=False)
+                    if mc.strip().lower() == matched_lower
+                ),
+                metric_names[0],
+            )
+        else:
+            m_label = (
+                metric_names[0]
+                if (metric_names and not metric_columns)
+                else (columns[num_idx] if num_idx < len(columns) else "指标")
+            )
         numeric_pairs: list[tuple[str, float]] = []
         for r in rows:
             if num_idx >= len(r) or not _is_numeric_value(r[num_idx]):

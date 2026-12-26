@@ -61,16 +61,34 @@ export function SemanticLayer() {
   const [activeDomainCode, setActiveDomainCode] = React.useState<string>("sales");
   const [loadingWorkspace, setLoadingWorkspace] = React.useState<boolean>(false);
   const [workspaceError, setWorkspaceError] = React.useState<string | null>(null);
+  const [pendingDimCodes, setPendingDimCodes] = React.useState<Set<string>>(
+    () => new Set()
+  );
+  const [pendingRuleIds, setPendingRuleIds] = React.useState<Set<string>>(
+    () => new Set()
+  );
+  const loadSeqRef = React.useRef(0);
+  const workspaceAbortRef = React.useRef<AbortController | null>(null);
 
   const loadSemanticWorkspace = React.useCallback(
-    async (domainCode?: string, signal?: AbortSignal) => {
+    async (domainCode?: string) => {
       if (USE_MOCK) return;
+      workspaceAbortRef.current?.abort();
+      const controller = new AbortController();
+      workspaceAbortRef.current = controller;
+      const seq = ++loadSeqRef.current;
       const reqEpoch = getSessionEpoch();
       setLoadingWorkspace(true);
       setWorkspaceError(null);
       try {
-        const domainList = await api.getSemanticDomains(signal);
-        if (reqEpoch !== getSessionEpoch() || signal?.aborted) return;
+        const domainList = await api.getSemanticDomains(controller.signal);
+        if (
+          seq !== loadSeqRef.current ||
+          reqEpoch !== getSessionEpoch() ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
         setDomains(domainList);
         const targetCode =
           domainCode && domainList.some((d) => d.code === domainCode)
@@ -86,19 +104,36 @@ export function SemanticLayer() {
           return;
         }
         setActiveDomainCode(targetCode);
-        const ws = await api.getSemanticWorkspace(targetCode, signal);
-        if (reqEpoch !== getSessionEpoch() || signal?.aborted) return;
+        const ws = await api.getSemanticWorkspace(targetCode, controller.signal);
+        if (
+          seq !== loadSeqRef.current ||
+          reqEpoch !== getSessionEpoch() ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
         setMetrics(ws.metrics);
         setDimensions(ws.dimensions);
         setRules(ws.rules);
         setGoldenSqls(ws.goldenSqls);
       } catch (err) {
-        if (reqEpoch !== getSessionEpoch() || isAbortError(err)) return;
+        if (
+          seq !== loadSeqRef.current ||
+          reqEpoch !== getSessionEpoch() ||
+          controller.signal.aborted ||
+          isAbortError(err)
+        ) {
+          return;
+        }
         setWorkspaceError(
           formatSafeErrorForUser(err, canViewDevTrace, "加载语义层工作台失败")
         );
       } finally {
-        if (reqEpoch === getSessionEpoch() && !signal?.aborted) {
+        if (
+          seq === loadSeqRef.current &&
+          reqEpoch === getSessionEpoch() &&
+          !controller.signal.aborted
+        ) {
           setLoadingWorkspace(false);
         }
       }
@@ -115,9 +150,11 @@ export function SemanticLayer() {
 
   React.useEffect(() => {
     if (USE_MOCK) return;
-    const controller = new AbortController();
-    void loadSemanticWorkspace(undefined, controller.signal);
-    return () => controller.abort();
+    void loadSemanticWorkspace();
+    return () => {
+      loadSeqRef.current += 1;
+      workspaceAbortRef.current?.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -718,17 +755,63 @@ export function SemanticLayer() {
                           <div className="flex items-center gap-2">
                             <Switch
                               checked={d.pgTrgmLocal}
-                              onCheckedChange={(checked) => {
-                                setDimensions((prev) =>
-                                  prev.map((x) =>
-                                    x.code === d.code
-                                      ? { ...x, pgTrgmLocal: checked }
-                                      : x
-                                  )
-                                );
-                                toast(
-                                  `${d.name}：已${checked ? "开启" : "关闭"} pg_trgm 本地匹配`
-                                );
+                              disabled={pendingDimCodes.has(d.code)}
+                              onCheckedChange={async (checked) => {
+                                if (USE_MOCK) {
+                                  setDimensions((prev) =>
+                                    prev.map((x) =>
+                                      x.code === d.code
+                                        ? { ...x, pgTrgmLocal: checked }
+                                        : x
+                                    )
+                                  );
+                                  toast(
+                                    `${d.name}：已${checked ? "开启" : "关闭"} pg_trgm 本地匹配`
+                                  );
+                                  return;
+                                }
+                                if (!d.recordId) {
+                                  toast("缺少维度记录 ID，无法持久化更新");
+                                  return;
+                                }
+                                setPendingDimCodes((prev) => new Set(prev).add(d.code));
+                                try {
+                                  const nextMeta = {
+                                    ...(d.metadata ?? {}),
+                                    pg_trgm_local: checked,
+                                  };
+                                  await api.updateSemanticDimension(d.recordId, {
+                                    metadata_json: nextMeta,
+                                  });
+                                  setDimensions((prev) =>
+                                    prev.map((x) =>
+                                      x.code === d.code
+                                        ? {
+                                            ...x,
+                                            pgTrgmLocal: checked,
+                                            metadata: nextMeta,
+                                          }
+                                        : x
+                                    )
+                                  );
+                                  toast(
+                                    `${d.name}：已${checked ? "开启" : "关闭"} pg_trgm 本地匹配`
+                                  );
+                                } catch (err) {
+                                  toast(
+                                    formatSafeErrorForUser(
+                                      err,
+                                      canViewDevTrace,
+                                      "更新维度匹配配置失败"
+                                    )
+                                  );
+                                } finally {
+                                  setPendingDimCodes((prev) => {
+                                    const next = new Set(prev);
+                                    next.delete(d.code);
+                                    return next;
+                                  });
+                                }
                               }}
                             />
                             <span className="tabular text-[11.5px] text-cb-text-3">
@@ -864,15 +947,44 @@ export function SemanticLayer() {
                       <Switch
                         tone="indigo"
                         checked={r.enabled}
-                        onCheckedChange={(checked) => {
-                          setRules((prev) =>
-                            prev.map((x) =>
-                              x.id === r.id ? { ...x, enabled: checked } : x
-                            )
-                          );
-                          toast(
-                            `规则 ${r.id} 已${checked ? "启用" : "停用"}`
-                          );
+                        disabled={pendingRuleIds.has(r.id)}
+                        onCheckedChange={async (checked) => {
+                          if (USE_MOCK) {
+                            setRules((prev) =>
+                              prev.map((x) =>
+                                x.id === r.id ? { ...x, enabled: checked } : x
+                              )
+                            );
+                            toast(`规则 ${r.id} 已${checked ? "启用" : "停用"}`);
+                            return;
+                          }
+                          const targetId = r.recordId ?? r.id;
+                          setPendingRuleIds((prev) => new Set(prev).add(r.id));
+                          try {
+                            await api.updateSemanticRule(targetId, {
+                              is_active: checked,
+                            });
+                            setRules((prev) =>
+                              prev.map((x) =>
+                                x.id === r.id ? { ...x, enabled: checked } : x
+                              )
+                            );
+                            toast(`规则 ${r.id} 已${checked ? "启用" : "停用"}`);
+                          } catch (err) {
+                            toast(
+                              formatSafeErrorForUser(
+                                err,
+                                canViewDevTrace,
+                                "更新业务规则状态失败"
+                              )
+                            );
+                          } finally {
+                            setPendingRuleIds((prev) => {
+                              const next = new Set(prev);
+                              next.delete(r.id);
+                              return next;
+                            });
+                          }
                         }}
                       />
                     </div>
@@ -1029,6 +1141,7 @@ export function SemanticLayer() {
         open={yamlOpen}
         onOpenChange={setYamlOpen}
         domainCode={activeDomainCode}
+        domains={domains}
         onImported={() => {
           if (!USE_MOCK) void loadSemanticWorkspace(activeDomainCode);
         }}

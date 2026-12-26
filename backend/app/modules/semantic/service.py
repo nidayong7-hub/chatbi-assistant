@@ -886,6 +886,7 @@ class SemanticService:
             ]
             ui_dims.append(
                 UiSemanticDimension(
+                    recordId=str(dim.id),
                     code=dim.code,
                     name=dim.name,
                     domain=domain.name,
@@ -909,6 +910,7 @@ class SemanticService:
                     linkedMetrics=list(meta.get("linked_metrics") or []),
                     owner=str(meta.get("owner") or ""),
                     updatedAt=dim.updated_at.strftime("%Y-%m-%d") if dim.updated_at else "",
+                    metadata=dict(meta),
                 )
             )
 
@@ -918,6 +920,7 @@ class SemanticService:
             ui_rules.append(
                 UiBusinessRule(
                     id=r.code or str(r.id),
+                    recordId=str(r.id),
                     name=r.title,
                     type=r.rule_type,
                     domain=domain.name,

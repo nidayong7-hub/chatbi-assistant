@@ -26,12 +26,14 @@ class ChatRepository:
         user_id: uuid.UUID,
         title: str,
         domain_id: uuid.UUID | None = None,
+        dataset_id: uuid.UUID | None = None,
         uploaded_file_id: uuid.UUID | None = None,
     ) -> ChatSession:
         obj = ChatSession(
             user_id=user_id,
             title=title,
             domain_id=domain_id,
+            dataset_id=dataset_id,
             uploaded_file_id=uploaded_file_id,
             status="active",
         )
@@ -101,6 +103,23 @@ class ChatRepository:
             .limit(limit)
         )
         return list((await self._session.execute(stmt)).scalars().all())
+
+    async def list_recent_messages(
+        self,
+        session_id: uuid.UUID,
+        *,
+        limit: int = 6,
+    ) -> list[ChatMessage]:
+        """Return the latest N messages ordered chronologically (oldest -> newest)."""
+        stmt = (
+            select(ChatMessage)
+            .where(ChatMessage.session_id == session_id)
+            .order_by(ChatMessage.created_at.desc())
+            .limit(limit)
+        )
+        rows = list((await self._session.execute(stmt)).scalars().all())
+        rows.reverse()
+        return rows
 
     async def get_feedback_by_user_message(
         self,

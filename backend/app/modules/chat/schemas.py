@@ -34,6 +34,7 @@ class ChatSessionResponse(BaseModel):
     id: uuid.UUID
     user_id: uuid.UUID
     domain_id: uuid.UUID | None = None
+    dataset_id: uuid.UUID | None = None
     uploaded_file_id: uuid.UUID | None = None
     title: str
     status: str

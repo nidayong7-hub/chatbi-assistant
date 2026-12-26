@@ -101,11 +101,32 @@ _TRACK2_HINT_RE = re.compile(
 _AMBIGUOUS_REVENUE_TERMS = ("收入", "销售额", "销售金额", "业绩", "营收")
 
 _MODEL_COST_PER_1K: dict[str, tuple[float, float]] = {
-    "gpt-4o": (0.005, 0.015),
     "gpt-4o-mini": (0.00015, 0.0006),
+    "gpt-4o": (0.005, 0.015),
     "claude-3-5-sonnet": (0.003, 0.015),
     "claude-sonnet": (0.003, 0.015),
 }
+
+_LOCAL_FILTER_INTENT_RE = re.compile(
+    r"(只看|仅看|仅限|限定|排除|不含|剔除|除了|大于|小于|超过|低于|高于|等于|top\s*\d+|前\s*\d+)",
+    re.IGNORECASE,
+)
+_LOCAL_DETAIL_INTENT_RE = re.compile(
+    r"(明细|逐笔|详情|原始记录|异常门店|异常订单|订单列表)",
+    re.IGNORECASE,
+)
+_LOCAL_UNPARSED_TIME_RE = re.compile(
+    r"(\d{4}\s*[-/年]\s*\d{1,2}|\d{1,2}\s*月|本周|上周[一二三四五六日天]|"
+    r"q[1-4]|第[一二三四]季度|近\s*\d+\s*[天周月年]|去年|前年)",
+    re.IGNORECASE,
+)
+
+
+def _truncate_label(text: str, max_len: int = 48) -> str:
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max_len - 1].rstrip(" ,，、:：;；") + "…"
 
 
 class RewriteOutput(BaseModel):
@@ -134,10 +155,11 @@ def estimate_cost_usd(
         return 0.0
     m = (model_name or "").lower()
     in_rate, out_rate = (0.001, 0.002)
+    matched_key = ""
     for key, rates in _MODEL_COST_PER_1K.items():
-        if key in m:
+        if key in m and len(key) > len(matched_key):
+            matched_key = key
             in_rate, out_rate = rates
-            break
     cost = ((prompt_tokens or 0) / 1000.0) * in_rate + (
         (completion_tokens or 0) / 1000.0
     ) * out_rate
@@ -276,14 +298,20 @@ def _detect_clarification(
             )
 
     # 2. Competing top datasets with nearly equal scores
-    ds_hits = [h for h in hits if h.entity_type == "dataset"]
+    ds_hits: list[SemanticSearchHit] = []
+    seen_ds_ids: set[uuid.UUID] = set()
+    for h in hits:
+        if h.entity_type == "dataset" and h.id not in seen_ds_ids:
+            seen_ds_ids.add(h.id)
+            ds_hits.append(h)
     if len(ds_hits) >= 2 and abs(ds_hits[0].score - ds_hits[1].score) <= 0.05 and bundle is None:
+        short_q = _truncate_label(question, 40)
         return ClarificationEvent(
             question="检测到多个相关性相近的数据集，请选择要分析的目标数据集：",
             options=[
                 ClarificationOption(
-                    label=f"{h.name}（{h.code or h.id}）",
-                    value=f"使用数据集 {h.code or h.name}：{question}",
+                    label=_truncate_label(f"{h.name}（{h.code or h.id}）", 60),
+                    value=f"使用数据集 {h.code or h.name}：{short_q}",
                 )
                 for h in ds_hits[:3]
             ],
@@ -307,11 +335,21 @@ def _build_local_spec_fallback(
     bundle: ResolvedDatasetBundle,
     metric_hits: list[SemanticSearchHit],
     dim_hits: list[SemanticSearchHit],
-) -> SemanticQuerySpec:
-    """Deterministic local Track 1 spec builder used when no_egress=True or offline."""
+) -> tuple[SemanticQuerySpec, list[str]]:
+    """Deterministic local Track 1 spec builder used when no_egress=True or offline.
+
+    Returns (spec, unsupported_reasons). Callers MUST NOT silently execute the spec
+    if unsupported_reasons is non-empty (prevents silently dropping filters/time/detail).
+    """
     q_lower = question.lower()
     active_metrics = [m for m in bundle.metrics if m.is_active]
     active_dims = [d for d in bundle.dimensions if d.is_active]
+    unsupported: list[str] = []
+
+    if _LOCAL_DETAIL_INTENT_RE.search(question):
+        unsupported.append("明细/逐笔记录查询")
+    if _LOCAL_FILTER_INTENT_RE.search(question):
+        unsupported.append("显式筛选、排除或 TopN 条件")
 
     chosen_metrics: list[str] = []
     for h in metric_hits:
@@ -345,32 +383,50 @@ def _build_local_spec_fallback(
                 if len(chosen_dims) >= 2:
                     break
 
+    # Detect unmapped enum values from dimension dictionaries (e.g. "上海", "华东")
+    for d in active_dims:
+        for enum_val in d.enum_values_json or []:
+            val_str = str(enum_val).strip()
+            if len(val_str) >= 2 and val_str.lower() in q_lower:
+                unsupported.append(f"维度值筛选（{val_str}）")
+                break
+
     time_range: TimeRangeSpec | None = None
+    matched_time_expr = False
+    relative_map: tuple[tuple[tuple[str, ...], str], ...] = (
+        (("今天", "今日", "today"), "today"),
+        (("昨天", "昨日", "yesterday"), "yesterday"),
+        (("本月", "当月", "this month"), "this_month"),
+        (("上月", "上个月", "last month"), "last_month"),
+        (("上周", "last week"), "last_week"),
+        (("本季", "本季度", "this quarter"), "this_quarter"),
+        (("上季", "上季度", "last quarter"), "last_quarter"),
+        (("今年", "本年", "ytd"), "this_year"),
+        (("近30天", "最近30天", "30天"), "last_30_days"),
+        (("近7天", "最近7天", "7天"), "last_7_days"),
+        (("近3个月", "最近3个月"), "last_3_months"),
+    )
     if bundle.dataset.default_time_column:
-        if any(k in q_lower for k in ("上月", "上个月", "last month")):
-            time_range = TimeRangeSpec(
-                column=bundle.dataset.default_time_column,
-                relative="last_month",
-            )
-        elif any(k in q_lower for k in ("近30天", "最近30天", "30天")):
-            time_range = TimeRangeSpec(
-                column=bundle.dataset.default_time_column,
-                relative="last_30_days",
-            )
-        elif any(k in q_lower for k in ("近7天", "最近7天", "7天")):
-            time_range = TimeRangeSpec(
-                column=bundle.dataset.default_time_column,
-                relative="last_7_days",
-            )
-        elif any(k in q_lower for k in ("近3个月", "最近3个月")):
-            time_range = TimeRangeSpec(
-                column=bundle.dataset.default_time_column,
-                relative="last_3_months",
-            )
+        for phrases, rel_key in relative_map:
+            if any(p in q_lower for p in phrases):
+                time_range = TimeRangeSpec(
+                    column=bundle.dataset.default_time_column,
+                    relative=rel_key,
+                )
+                matched_time_expr = True
+                break
+    elif any(any(p in q_lower for p in phrases) for phrases, _ in relative_map):
+        unsupported.append("时间范围条件（数据集未配置默认时间字段）")
+
+    if not matched_time_expr and _LOCAL_UNPARSED_TIME_RE.search(question):
+        unsupported.append("复杂或绝对时间范围")
+
+    # Deduplicate while preserving order
+    dedup_unsupported = list(dict.fromkeys(unsupported))
 
     order_by = [{"field": chosen_metrics[0], "direction": "desc"}] if chosen_metrics else []
     dataset_name = bundle.dataset.code
-    return SemanticQuerySpec.model_validate(
+    spec = SemanticQuerySpec.model_validate(
         {
             "dataset": dataset_name,
             "metrics": chosen_metrics,
@@ -381,6 +437,7 @@ def _build_local_spec_fallback(
             "limit": 100,
         }
     )
+    return spec, dedup_unsupported
 
 
 def _should_use_track2(
@@ -754,12 +811,31 @@ class NL2SQLOrchestrator:
             rule_hits = [h for h in hits if h.entity_type == "business_rule"]
             golden_hits = [h for h in hits if h.entity_type == "golden_sql"]
 
-            bundle = await self._find_candidate_dataset_from_hits(
-                hits=hits,
-                user_ctx=user_ctx,
-                domain_obj=domain_obj,
-                anchored_table=anchored_table,
-                dataset_ref=dataset_ref,
+            # Detect competing top datasets BEFORE resolving a single bundle
+            competing_datasets = False
+            if not anchored_table and not dataset_ref and not clarification_selected:
+                ds_only_hits: list[SemanticSearchHit] = []
+                seen_ds: set[uuid.UUID] = set()
+                for h in hits:
+                    if h.entity_type == "dataset" and h.id not in seen_ds:
+                        seen_ds.add(h.id)
+                        ds_only_hits.append(h)
+                if (
+                    len(ds_only_hits) >= 2
+                    and abs(ds_only_hits[0].score - ds_only_hits[1].score) <= 0.05
+                ):
+                    competing_datasets = True
+
+            bundle = (
+                None
+                if competing_datasets
+                else await self._find_candidate_dataset_from_hits(
+                    hits=hits,
+                    user_ctx=user_ctx,
+                    domain_obj=domain_obj,
+                    anchored_table=anchored_table,
+                    dataset_ref=dataset_ref,
+                )
             )
             s2_dur = max(1, _offset() - s2_start)
             ret_step = await self._add_step(
@@ -881,6 +957,8 @@ class NL2SQLOrchestrator:
             raw_sql = ""
             explanation = ""
             resolved_metric_names: list[str] = []
+            resolved_metric_cols: list[str] = []
+            resolved_dim_cols: list[str] = []
             dlp_level: DlpLevel = (
                 bundle.egress_dlp_level  # type: ignore[assignment]
                 if bundle.egress_dlp_level in ("L1", "L2", "L3")
@@ -931,9 +1009,53 @@ class NL2SQLOrchestrator:
                         include_dev=include_dev,
                     )
                 else:
-                    compiled_spec = _build_local_spec_fallback(
+                    compiled_spec, unsupported_reasons = _build_local_spec_fallback(
                         rewritten_question, bundle, metric_hits, dim_hits
                     )
+                    if unsupported_reasons:
+                        reason_text = "、".join(unsupported_reasons)
+                        m_code = compiled_spec.metrics[0] if compiled_spec.metrics else "指标"
+                        m_val = compiled_spec.metrics[0] if compiled_spec.metrics else ""
+                        clar_evt = ClarificationEvent(
+                            question=(
+                                f"当前处于离线/防出网本地模式，无法完整解析以下条件：{reason_text}。"
+                                "为避免结果失真，请确认后续操作："
+                            ),
+                            options=[
+                                ClarificationOption(
+                                    label=f"仅查看全口径 {m_code} 汇总（无额外筛选）",
+                                    value=f"查询 {m_val} 汇总".strip(),
+                                ),
+                                ClarificationOption(
+                                    label="使用免 LLM 重算接口指定精确筛选条件",
+                                    value="请通过筛选器指定精确过滤条件与时间范围后重算",
+                                ),
+                            ],
+                        )
+                        trace.execution_status = "clarification_required"
+                        trace.guard_status = "skipped"
+                        trace.duration_ms = _offset()
+                        final_meta["status"] = "clarification_required"
+                        final_meta["clarification"] = clar_evt.model_dump(mode="json")
+                        await self._add_step(
+                            trace.id,
+                            span_kind="CHAIN",
+                            name="本地规则回退拦截未解析条件",
+                            stage="plan",
+                            status="ok",
+                            start_offset_ms=s3_start,
+                            duration_ms=max(1, _offset() - s3_start),
+                            summary=f"未静默丢弃条件：{reason_text}",
+                            attributes={"unsupported_reasons": unsupported_reasons},
+                        )
+                        await self._session.commit()
+                        if on_complete is not None:
+                            await on_complete(final_meta)
+                        yield clar_evt
+                        yield DoneEvent(
+                            query_trace_id=trace_id_str, status="clarification_required"
+                        )
+                        return
                     s3_dur = max(1, _offset() - s3_start)
                     local_plan_step = await self._add_step(
                         trace.id,
@@ -980,6 +1102,8 @@ class NL2SQLOrchestrator:
                 )
                 raw_sql = compiled.sql
                 resolved_metric_names = compiled.resolved_metric_names
+                resolved_metric_cols = compiled.resolved_metrics
+                resolved_dim_cols = compiled.resolved_dimensions
                 explanation = (
                     f"Track 1 已认证语义口径编译（指标：{', '.join(resolved_metric_names)}）"
                 )
@@ -1057,9 +1181,53 @@ class NL2SQLOrchestrator:
                     )
                 else:
                     # Safe local fallback for sandbox / no_egress Track 2
-                    local_spec = _build_local_spec_fallback(
+                    local_spec, unsupported_reasons = _build_local_spec_fallback(
                         rewritten_question, bundle, metric_hits, dim_hits
                     )
+                    if unsupported_reasons:
+                        reason_text = "、".join(unsupported_reasons)
+                        m_code = local_spec.metrics[0] if local_spec.metrics else "指标"
+                        m_val = local_spec.metrics[0] if local_spec.metrics else ""
+                        clar_evt = ClarificationEvent(
+                            question=(
+                                f"当前处于离线/防出网本地模式，无法完整解析以下条件：{reason_text}。"
+                                "为避免退化为全表聚合导致结果失真，请确认后续操作："
+                            ),
+                            options=[
+                                ClarificationOption(
+                                    label=f"仅查看全口径 {m_code} 汇总（无额外筛选）",
+                                    value=f"查询 {m_val} 汇总".strip(),
+                                ),
+                                ClarificationOption(
+                                    label="使用免 LLM 重算接口指定精确筛选条件",
+                                    value="请通过筛选器指定精确过滤条件与时间范围后重算",
+                                ),
+                            ],
+                        )
+                        trace.execution_status = "clarification_required"
+                        trace.guard_status = "skipped"
+                        trace.duration_ms = _offset()
+                        final_meta["status"] = "clarification_required"
+                        final_meta["clarification"] = clar_evt.model_dump(mode="json")
+                        await self._add_step(
+                            trace.id,
+                            span_kind="CHAIN",
+                            name="Track 2 本地回退拦截未解析条件",
+                            stage="plan",
+                            status="ok",
+                            start_offset_ms=s3_start,
+                            duration_ms=max(1, _offset() - s3_start),
+                            summary=f"未静默丢弃条件：{reason_text}",
+                            attributes={"unsupported_reasons": unsupported_reasons},
+                        )
+                        await self._session.commit()
+                        if on_complete is not None:
+                            await on_complete(final_meta)
+                        yield clar_evt
+                        yield DoneEvent(
+                            query_trace_id=trace_id_str, status="clarification_required"
+                        )
+                        return
                     compiled = compile_semantic_spec(
                         local_spec,
                         dataset=bundle.dataset,
@@ -1071,6 +1239,8 @@ class NL2SQLOrchestrator:
                     raw_sql = compiled.sql
                     compiled_spec = local_spec
                     resolved_metric_names = compiled.resolved_metric_names
+                    resolved_metric_cols = compiled.resolved_metrics
+                    resolved_dim_cols = compiled.resolved_dimensions
                     explanation = (
                         "本地沙箱探索性口径（0 次 LLM 出网）"
                         if track == "file_sandbox"
@@ -1256,7 +1426,7 @@ class NL2SQLOrchestrator:
                     rep_step = await self._add_step(
                         trace.id,
                         span_kind="CHAIN",
-                        name=f"AST 自修复尝试 #{repair_attempts}",
+                        name=f"AST 自修复决策 #{repair_attempts}",
                         stage="repair",
                         status="repair",
                         start_offset_ms=rep_start,
@@ -1428,7 +1598,7 @@ class NL2SQLOrchestrator:
                         rep_step = await self._add_step(
                             trace.id,
                             span_kind="CHAIN",
-                            name=f"DB 错误受控自修复 #{repair_attempts}",
+                            name=f"DB 错误自修复决策 #{repair_attempts}",
                             stage="repair",
                             status="repair",
                             start_offset_ms=rep_start,
@@ -1516,7 +1686,9 @@ class NL2SQLOrchestrator:
                 columns=qres.columns,
                 rows=safe_rows,
                 truncated=qres.truncated,
-                metric_names=resolved_metric_names,
+                metric_names=resolved_metric_names or None,
+                metric_columns=resolved_metric_cols or None,
+                dimension_columns=resolved_dim_cols or None,
                 rls_applied=guarded_result.applied_rls_policies,
                 no_egress=bundle.no_egress,
                 is_recompute=False,
@@ -1565,7 +1737,7 @@ class NL2SQLOrchestrator:
                 "guarded_sql": guarded_result.guarded_sql,
                 "columns": qres.columns,
                 "column_types": qres.column_types,
-                "rows": safe_rows[:200],
+                "rows": safe_rows,
                 "row_count": qres.row_count,
                 "truncated": qres.truncated,
                 "chart_spec": chart_spec.model_dump(mode="json"),
@@ -1596,6 +1768,7 @@ class NL2SQLOrchestrator:
             yield DoneEvent(query_trace_id=trace_id_str, status="completed")
 
         except EgressBlockedError as exc:
+            trace.guard_status = "blocked"
             trace.execution_status = "blocked"
             trace.error_code = exc.code
             trace.error_message = redact_text(exc.detail)

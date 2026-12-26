@@ -141,14 +141,40 @@ def _resolve_relative_dates(expr_text: str, today: date | None = None) -> tuple[
 
 
 def _date_trunc_expr(col_expr: exp.Expression, granularity: str, dialect: str) -> exp.Expression:
-    """Emit dialect-compatible date truncation AST."""
+    """Emit dialect-compatible date truncation AST (true quarter grouping across dialects)."""
     if dialect == "sqlite":
+        if granularity == "quarter":
+            year_part = exp.Anonymous(
+                this="STRFTIME",
+                expressions=[exp.Literal.string("%Y"), col_expr.copy()],
+            )
+            month_int = exp.Cast(
+                this=exp.Anonymous(
+                    this="STRFTIME",
+                    expressions=[exp.Literal.string("%m"), col_expr.copy()],
+                ),
+                to=exp.DataType.build("INTEGER"),
+            )
+            quarter_num = exp.Add(
+                this=exp.Paren(
+                    this=exp.Div(
+                        this=exp.Paren(
+                            this=exp.Sub(this=month_int, expression=exp.Literal.number(1))
+                        ),
+                        expression=exp.Literal.number(3),
+                    )
+                ),
+                expression=exp.Literal.number(1),
+            )
+            return exp.DPipe(
+                this=exp.DPipe(this=year_part, expression=exp.Literal.string("-Q")),
+                expression=quarter_num,
+            )
         fmt_map = {
             "hour": "%Y-%m-%d %H:00:00",
             "day": "%Y-%m-%d",
             "week": "%Y-W%W",
             "month": "%Y-%m-01",
-            "quarter": "%Y-%m-01",
             "year": "%Y-01-01",
         }
         fmt = fmt_map.get(granularity, "%Y-%m-%d")
@@ -157,12 +183,20 @@ def _date_trunc_expr(col_expr: exp.Expression, granularity: str, dialect: str) -
             expressions=[exp.Literal.string(fmt), col_expr.copy()],
         )
     if dialect == "mysql":
+        if granularity == "quarter":
+            return exp.Anonymous(
+                this="CONCAT",
+                expressions=[
+                    exp.Anonymous(this="YEAR", expressions=[col_expr.copy()]),
+                    exp.Literal.string("-Q"),
+                    exp.Anonymous(this="QUARTER", expressions=[col_expr.copy()]),
+                ],
+            )
         fmt_map = {
             "hour": "%Y-%m-%d %H:00:00",
             "day": "%Y-%m-%d",
             "week": "%x-W%v",
             "month": "%Y-%m-01",
-            "quarter": "%Y-%m-01",
             "year": "%Y-01-01",
         }
         fmt = fmt_map.get(granularity, "%Y-%m-%d")
@@ -287,6 +321,12 @@ def _build_filter_expr(
     raise SpecCompileError(f"Unsupported filter operator '{op}'", code="SPEC_INVALID_FILTER")
 
 
+def _format_datetime_literal(dt: datetime) -> str:
+    """Format datetime preserving HH:MM:SS (naive ISO space separator for SQL portability)."""
+    naive = dt.replace(tzinfo=None) if dt.tzinfo is not None else dt
+    return naive.isoformat(sep=" ")
+
+
 def _build_time_predicates(
     time_range: TimeRangeSpec,
     dim_lookup: dict[str, exp.Expression],
@@ -302,30 +342,26 @@ def _build_time_predicates(
 
     if time_range.start is not None or time_range.end is not None:
         if time_range.start is not None:
-            start_val = (
-                time_range.start.date().isoformat()
-                if isinstance(time_range.start, datetime)
-                else time_range.start.isoformat()
-            )
+            if isinstance(time_range.start, datetime):
+                start_val = _format_datetime_literal(time_range.start)
+            else:
+                start_val = time_range.start.isoformat()
             preds.append(exp.GTE(this=col.copy(), expression=exp.Literal.string(start_val)))
         if time_range.end is not None:
-            end_val = (
-                time_range.end.date().isoformat()
-                if isinstance(time_range.end, datetime)
-                else time_range.end.isoformat()
-            )
-            preds.append(exp.LTE(this=col.copy(), expression=exp.Literal.string(end_val)))
+            if isinstance(time_range.end, datetime):
+                end_val = _format_datetime_literal(time_range.end)
+                preds.append(exp.LTE(this=col.copy(), expression=exp.Literal.string(end_val)))
+            else:
+                end_val = time_range.end.isoformat()
+                next_day = (time_range.end + timedelta(days=1)).isoformat()
+                preds.append(exp.LT(this=col.copy(), expression=exp.Literal.string(next_day)))
     elif time_range.relative:
         d_start, d_end = _resolve_relative_dates(time_range.relative, today=today)
         start_val = d_start.isoformat()
         end_val = d_end.isoformat()
-        preds.append(
-            exp.Between(
-                this=col.copy(),
-                low=exp.Literal.string(start_val),
-                high=exp.Literal.string(end_val),
-            )
-        )
+        next_day = (d_end + timedelta(days=1)).isoformat()
+        preds.append(exp.GTE(this=col.copy(), expression=exp.Literal.string(start_val)))
+        preds.append(exp.LT(this=col.copy(), expression=exp.Literal.string(next_day)))
 
     return col, preds, start_val, end_val
 

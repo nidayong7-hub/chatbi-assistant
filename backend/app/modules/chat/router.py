@@ -178,8 +178,8 @@ async def _stream_ask_response(
             ctx,
         )
 
-    # Load recent conversation history for coreference rewrite
-    prior_msgs = await repo.list_messages(chat_sess.id, limit=6)
+    # Load latest conversation history for coreference rewrite (chronological order)
+    prior_msgs = await repo.list_recent_messages(chat_sess.id, limit=6)
     history = [{"role": m.role, "content": m.content} for m in prior_msgs]
 
     # Persist user message immediately

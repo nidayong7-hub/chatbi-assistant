@@ -38,17 +38,16 @@ def build_rewrite_messages(
         '只输出严格 JSON：{"rewritten_question": "...", "needs_rewrite": true/false}。'
         "禁止输出 SQL 或编造数据。"
     )
-    compact_history = [
-        {"role": m.get("role", "user"), "content": str(m.get("content", ""))[:200]}
+    role_labels = {"user": "用户", "assistant": "助手", "system": "系统"}
+    history_lines = [
+        f"- {role_labels.get(str(m.get('role', 'user')).lower(), '用户')}: "
+        f"{str(m.get('content', ''))[:200]}"
         for m in history[-4:]
     ]
-    user_payload = json.dumps(
-        {
-            "domain": domain_name,
-            "history": compact_history,
-            "current_question": question,
-        },
-        ensure_ascii=False,
+    user_payload = (
+        f"主题域：{domain_name}\n"
+        f"最近对话：\n" + "\n".join(history_lines) + "\n"
+        f"当前提问：{question}"
     )
     return [
         {"role": "system", "content": system},

@@ -403,7 +403,8 @@ def test_compile_semantic_spec_and_dialects() -> None:
     assert "dw_sales.dws_sales_orders" in res_pg.sql
     assert "SUM(gmv_amount - refund_amount) AS net_rev" in res_pg.sql
     assert "order_status <> 'test'" in res_pg.sql or "order_status != 'test'" in res_pg.sql
-    assert "2026-11-01" in res_pg.sql and "2026-11-30" in res_pg.sql
+    assert "2026-11-01" in res_pg.sql and "2026-12-01" in res_pg.sql
+    assert "< '2026-12-01'" in res_pg.sql
     assert res_pg.applied_rule_codes == ["BR-001"]
 
     res_sqlite = compile_semantic_spec(
@@ -925,3 +926,498 @@ async def test_no_egress_domain_never_calls_llm(
     assert len(provider.recorded_requests) == 0
     summary = next(e["data"] for e in evts if e["event"] == "summary")
     assert "已禁用外部 AI" in summary["content"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression tests for PR #5 review findings (6 High + 6 Medium + 2 QA)
+# ---------------------------------------------------------------------------
+def test_compiler_datetime_open_interval_and_quarter_grouping() -> None:
+    ds = Dataset(
+        id=uuid.uuid4(),
+        domain_id=uuid.uuid4(),
+        datasource_id=uuid.uuid4(),
+        code="orders",
+        name="Orders",
+        source_schema="dw_sales",
+        source_table="dws_sales_orders",
+        default_time_column="pay_date",
+        columns_json=[{"name": "pay_date"}, {"name": "gmv_amount"}],
+    )
+    metrics = [
+        Metric(
+            dataset_id=ds.id,
+            code="gmv",
+            name="GMV",
+            expression_sql="SUM(gmv_amount)",
+            is_active=True,
+        )
+    ]
+    dims = [
+        Dimension(
+            dataset_id=ds.id,
+            code="pay_date",
+            name="支付日期",
+            column_expr="pay_date",
+            is_time_dimension=True,
+            is_active=True,
+        )
+    ]
+
+    # Same-day datetime range 09:00:00 - 12:00:00 MUST preserve HH:MM:SS
+    dt_spec = SemanticQuerySpec.model_validate(
+        {
+            "dataset": "orders",
+            "metrics": ["gmv"],
+            "dimensions": ["pay_date"],
+            "time_range": {
+                "column": "pay_date",
+                "start": "2026-11-10T09:00:00",
+                "end": "2026-11-10T12:00:00",
+                "granularity": "hour",
+            },
+            "limit": 50,
+        }
+    )
+    dt_pg = compile_semantic_spec(dt_spec, dataset=ds, metrics=metrics, dimensions=dims)
+    assert "2026-11-10 09:00:00" in dt_pg.sql
+    assert "2026-11-10 12:00:00" in dt_pg.sql
+
+    # Whole-day date range MUST use half-open < next day
+    day_spec = SemanticQuerySpec.model_validate(
+        {
+            "dataset": "orders",
+            "metrics": ["gmv"],
+            "dimensions": ["pay_date"],
+            "time_range": {
+                "column": "pay_date",
+                "start": "2026-11-10",
+                "end": "2026-11-10",
+                "granularity": "quarter",
+            },
+            "limit": 50,
+        }
+    )
+    q_sqlite = compile_semantic_spec(
+        day_spec, dataset=ds, metrics=metrics, dimensions=dims, dialect="sqlite"
+    )
+    assert ">= '2026-11-10'" in q_sqlite.sql
+    assert "< '2026-11-11'" in q_sqlite.sql
+    assert "'-Q'" in q_sqlite.sql
+    assert "%Y-%m-01" not in q_sqlite.sql
+
+    q_mysql = compile_semantic_spec(
+        day_spec, dataset=ds, metrics=metrics, dimensions=dims, dialect="mysql"
+    )
+    assert "QUARTER(" in q_mysql.sql
+    assert "YEAR(" in q_mysql.sql
+    assert "%Y-%m-01" not in q_mysql.sql
+
+
+def test_summarizer_ignores_store_id_and_uses_metric_alias() -> None:
+    s1 = generate_local_summary(
+        question="各门店GMV",
+        columns=["store_id", "city", "gmv"],
+        rows=[[101, "上海", 500], [102, "杭州", 300]],
+        metric_names=["GMV成交额"],
+        metric_columns=["gmv"],
+        dimension_columns=["city"],
+    )
+    assert "800" in s1
+    assert "203" not in s1
+
+    # When metric_columns doesn't match, must NOT fall back to summing store_id
+    s2 = generate_local_summary(
+        question="各门店指标",
+        columns=["store_id", "city"],
+        rows=[[101, "上海"], [102, "杭州"]],
+        metric_names=["未知指标"],
+        metric_columns=["missing_metric"],
+    )
+    assert "203" not in s2
+
+    # Even without metric_columns, ID-like columns are skipped
+    s3 = generate_local_summary(
+        question="各门店GMV",
+        columns=["store_id", "gmv_amount"],
+        rows=[[101, 500], [102, 300]],
+    )
+    assert "800" in s3
+    assert "203" not in s3
+
+
+def test_estimate_cost_usd_matches_gpt4o_mini_rate() -> None:
+    from app.modules.nl2sql.orchestrator import estimate_cost_usd
+
+    assert estimate_cost_usd("gpt-4o-mini", 1000, 1000) == pytest.approx(0.00075, abs=1e-6)
+    assert estimate_cost_usd("gpt-4o", 1000, 1000) == pytest.approx(0.02, abs=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_local_fallback_does_not_drop_filter_time_or_detail_intent(
+    test_app: FastAPI,
+    client: AsyncClient,
+    db_session: AsyncSession,
+    test_settings: Settings,
+    seeded_users: dict[str, dict[str, object]],
+) -> None:
+    await _seed_sales_semantic(
+        db_session,
+        test_settings,
+        sales_domain_id=seeded_users["viewer"]["domain_id"],  # type: ignore[arg-type]
+    )
+    sqlite_conn = _build_sales_sqlite()
+    connector = _InMemorySQLiteConnector(sqlite_conn)
+    test_app.dependency_overrides[get_connector_resolver] = lambda: lambda _ds: connector
+    test_app.dependency_overrides[get_llm_gateway] = lambda: None
+    test_app.dependency_overrides[get_nl2sql_orchestrator] = lambda: NL2SQLOrchestrator(
+        session=db_session,
+        connector_resolver=lambda _ds: connector,
+        llm_gateway=None,
+        llm_configured=False,
+    )
+
+    admin_token = await _login(client, "admin", "AdminPass!2026")
+    resp = await client.post(
+        "/api/v1/chat/ask",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        json={"domain": "sales", "question": "只看上海今天GMV明细"},
+    )
+    assert resp.status_code == 200
+    evts = _parse_sse(resp.text)
+    assert any(e["event"] == "clarification" for e in evts)
+    assert evts[-1]["data"]["status"] == "clarification_required"
+    assert len(connector.executed_sqls) == 0
+
+
+@pytest.mark.asyncio
+async def test_export_250_rows_not_silently_truncated_and_session_dataset_id(
+    test_app: FastAPI,
+    client: AsyncClient,
+    db_session: AsyncSession,
+    test_settings: Settings,
+    seeded_users: dict[str, dict[str, object]],
+) -> None:
+    seeded = await _seed_sales_semantic(
+        db_session,
+        test_settings,
+        sales_domain_id=seeded_users["viewer"]["domain_id"],  # type: ignore[arg-type]
+    )
+    ds_id = str(seeded["dataset"].id)
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        """
+        CREATE TABLE dws_sales_orders (
+            order_id TEXT, pay_date TEXT, region TEXT, city TEXT,
+            category TEXT, order_status TEXT, gmv_amount REAL, refund_amount REAL
+        )
+        """
+    )
+    conn.executemany(
+        "INSERT INTO dws_sales_orders VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (f"O{i}", "2026-11-10", "east", f"City_{i:03d}", "电子", "paid", float(i + 1), 0.0)
+            for i in range(250)
+        ],
+    )
+    conn.commit()
+    connector = _InMemorySQLiteConnector(conn)
+
+    mock_provider = MockTestProvider(
+        handler=lambda _req: LLMResponse(
+            provider="mock",
+            model="gpt-4o-mini",
+            content=json.dumps(
+                {
+                    "dataset": "dws_sales_orders",
+                    "metrics": ["gmv"],
+                    "dimensions": ["city"],
+                    "filters": [],
+                    "order_by": [{"field": "gmv", "direction": "desc"}],
+                    "limit": 500,
+                }
+            ),
+            parsed_json={
+                "dataset": "dws_sales_orders",
+                "metrics": ["gmv"],
+                "dimensions": ["city"],
+                "filters": [],
+                "order_by": [{"field": "gmv", "direction": "desc"}],
+                "limit": 500,
+            },
+            prompt_tokens=80,
+            completion_tokens=40,
+            latency_ms=10,
+        )
+    )
+    test_app.dependency_overrides[get_connector_resolver] = lambda: lambda _ds: connector
+    test_app.dependency_overrides[get_nl2sql_orchestrator] = lambda: NL2SQLOrchestrator(
+        session=db_session,
+        connector_resolver=lambda _ds: connector,
+        llm_gateway=LLMGateway(
+            settings=test_settings, session=db_session, provider=mock_provider, auto_commit=False
+        ),
+        llm_configured=True,
+    )
+
+    admin_token = await _login(client, "admin", "AdminPass!2026")
+    headers = {"Authorization": f"Bearer {admin_token}"}
+
+    # Session persists & returns dataset_id
+    s_resp = await client.post(
+        "/api/v1/chat/sessions",
+        headers=headers,
+        json={"title": "250行测试", "domain": "sales", "dataset_id": ds_id},
+    )
+    assert s_resp.status_code == 201
+    assert s_resp.json()["dataset_id"] == ds_id
+    session_id = s_resp.json()["id"]
+
+    ask_resp = await client.post(
+        f"/api/v1/chat/sessions/{session_id}/ask",
+        headers=headers,
+        json={"domain": "sales", "question": "查询各城市GMV", "clarification_selected": True},
+    )
+    evts = _parse_sse(ask_resp.text)
+    res_evt = next(e["data"] for e in evts if e["event"] == "result")
+    assert res_evt["row_count"] == 250
+    assert res_evt["truncated"] is False
+
+    msgs = (
+        await client.get(f"/api/v1/chat/sessions/{session_id}/messages", headers=headers)
+    ).json()
+    assistant_msg_id = next(m["id"] for m in msgs if m["role"] == "assistant")
+
+    json_exp = await client.get(
+        f"/api/v1/chat/messages/{assistant_msg_id}/export?format=json", headers=headers
+    )
+    assert json_exp.status_code == 200
+    assert json_exp.json()["row_count"] == 250
+    assert len(json_exp.json()["rows"]) == 250
+    assert json_exp.json()["truncated"] is False
+
+    csv_exp = await client.get(
+        f"/api/v1/chat/messages/{assistant_msg_id}/export?format=csv", headers=headers
+    )
+    assert csv_exp.status_code == 200
+    csv_lines = [line for line in csv_exp.text.lstrip("\ufeff").splitlines() if line.strip()]
+    assert len(csv_lines) == 251  # 1 header + 250 data rows
+
+    # Recompute step_order must be strictly [1, 2, 3, 4]
+    recomp = await client.post(
+        "/api/v1/chat/recompute",
+        headers=headers,
+        json={
+            "dataset": "dws_sales_orders",
+            "metrics": ["gmv"],
+            "dimensions": ["city"],
+            "filters": [],
+            "limit": 500,
+        },
+    )
+    assert recomp.status_code == 200
+    rt_id = uuid.UUID(recomp.json()["query_trace_id"])
+    r_steps = list(
+        (
+            await db_session.execute(
+                select(QueryTraceStep)
+                .where(QueryTraceStep.query_trace_id == rt_id)
+                .order_by(QueryTraceStep.step_order.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert [s.step_order for s in r_steps] == [1, 2, 3, 4]
+
+
+@pytest.mark.asyncio
+async def test_recent_history_rewrite_and_competing_datasets_and_qa_low(
+    test_app: FastAPI,
+    client: AsyncClient,
+    db_session: AsyncSession,
+    test_settings: Settings,
+    seeded_users: dict[str, dict[str, object]],
+) -> None:
+    from datetime import timedelta
+
+    from app.db.base import utc_now
+    from app.db.models.chat import ChatMessage, ChatSession
+
+    seeded = await _seed_sales_semantic(
+        db_session,
+        test_settings,
+        sales_domain_id=seeded_users["viewer"]["domain_id"],  # type: ignore[arg-type]
+    )
+    domain = seeded["domain"]
+    datasource = seeded["datasource"]
+
+    # 1. Recent history (8 prior messages -> rewrite sees latest messages msg7/msg8!)
+    sess = ChatSession(user_id=seeded_users["admin"]["id"], domain_id=domain.id, title="多轮")  # type: ignore[arg-type]
+    db_session.add(sess)
+    await db_session.flush()
+    base_time = utc_now() - timedelta(minutes=10)
+    for i in range(1, 9):
+        db_session.add(
+            ChatMessage(
+                session_id=sess.id,
+                role="user" if i % 2 == 1 else "assistant",
+                content=f"HIST_MSG_{i}",
+                created_at=base_time + timedelta(seconds=i * 10),
+            )
+        )
+    await db_session.commit()
+
+    sqlite_conn = _build_sales_sqlite()
+    seen_rewrite_prompt: dict[str, str] = {}
+
+    def _hist_handler(req: LLMRequest) -> LLMResponse:
+        txt = json.dumps(req.messages, ensure_ascii=False)
+        if "指代改写" in txt:
+            seen_rewrite_prompt["content"] = txt
+            return LLMResponse(
+                provider="mock",
+                model="gpt-4o-mini",
+                content='{"rewritten_question": "查询各城市GMV", "needs_rewrite": true}',
+                parsed_json={"rewritten_question": "查询各城市GMV", "needs_rewrite": True},
+                prompt_tokens=40,
+                completion_tokens=20,
+                latency_ms=5,
+            )
+        if "修复" in txt:
+            fixed_sql = (
+                "SELECT city, SUM(gmv_amount) AS gmv FROM dws_sales_orders GROUP BY city LIMIT 10"
+            )
+            payload = {"sql": fixed_sql, "explanation": "repaired"}
+            return LLMResponse(
+                provider="mock",
+                model="gpt-4o-mini",
+                content=json.dumps(payload),
+                parsed_json=payload,
+                prompt_tokens=50,
+                completion_tokens=20,
+                latency_ms=5,
+            )
+        return LLMResponse(
+            provider="mock",
+            model="gpt-4o-mini",
+            content=json.dumps(
+                {
+                    "dataset": "dws_sales_orders",
+                    "metrics": ["gmv"],
+                    "dimensions": ["city"],
+                    "filters": [],
+                    "limit": 10,
+                }
+            ),
+            parsed_json={
+                "dataset": "dws_sales_orders",
+                "metrics": ["gmv"],
+                "dimensions": ["city"],
+                "filters": [],
+                "limit": 10,
+            },
+            prompt_tokens=50,
+            completion_tokens=20,
+            latency_ms=5,
+        )
+
+    provider = MockTestProvider(handler=_hist_handler)
+    raw_stack = (
+        'Traceback (most recent call last):\n  File "x.py", line 1, in f\nRuntimeError: boom'
+    )
+    repair_conn = _InMemorySQLiteConnector(sqlite_conn, fail_once_msg=raw_stack)
+    test_app.dependency_overrides[get_connector_resolver] = lambda: lambda _ds: repair_conn
+    test_app.dependency_overrides[get_nl2sql_orchestrator] = lambda: NL2SQLOrchestrator(
+        session=db_session,
+        connector_resolver=lambda _ds: repair_conn,
+        llm_gateway=LLMGateway(
+            settings=test_settings, session=db_session, provider=provider, auto_commit=False
+        ),
+        llm_configured=True,
+    )
+
+    admin_token = await _login(client, "admin", "AdminPass!2026")
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    resp = await client.post(
+        f"/api/v1/chat/sessions/{sess.id}/ask",
+        headers=headers,
+        json={"domain": "sales", "question": "那它按城市呢", "clarification_selected": True},
+    )
+    assert resp.status_code == 200
+    evts = _parse_sse(resp.text)
+    assert evts[-1]["data"]["status"] == "completed"
+    assert "HIST_MSG_8" in seen_rewrite_prompt.get("content", "")
+    assert "HIST_MSG_1" not in seen_rewrite_prompt.get("content", "")
+
+    # Verify DB repair CHAIN step uses distinct name ("DB 错误自修复决策 #1")
+    tid = uuid.UUID(evts[-1]["data"]["query_trace_id"])
+    steps = list(
+        (
+            await db_session.execute(
+                select(QueryTraceStep).where(QueryTraceStep.query_trace_id == tid)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    chain_rep = [s for s in steps if s.span_kind == "CHAIN" and s.stage == "repair"]
+    llm_rep = [s for s in steps if s.span_kind == "LLM" and s.stage == "repair"]
+    assert chain_rep and llm_rep
+    assert chain_rep[0].name != llm_rep[0].name
+    assert "决策" in chain_rep[0].name
+
+    # 2. Competing datasets with equal relevance score trigger clarification
+    ds2 = Dataset(
+        domain_id=domain.id,
+        datasource_id=datasource.id,
+        code="dws_sales_orders_v2",
+        name="销售订单宽表",
+        description="按日汇总的订单金额与城市维度",
+        source_schema=None,
+        source_table="dws_sales_orders",
+        is_active=True,
+    )
+    db_session.add(ds2)
+    await db_session.commit()
+
+    clar_resp = await client.post(
+        "/api/v1/chat/ask",
+        headers=headers,
+        json={"domain": "sales", "question": "销售订单宽表"},
+    )
+    clar_evts = _parse_sse(clar_resp.text)
+    assert any(e["event"] == "clarification" for e in clar_evts)
+    assert clar_evts[-1]["data"]["status"] == "clarification_required"
+    clar_card = next(e["data"] for e in clar_evts if e["event"] == "clarification")
+    assert len(clar_card["options"]) == 2
+
+    # 3. DLP block sets trace.guard_status == "blocked" (not "pending")
+    from app.modules.llm_gateway.contracts import EgressBlockedError
+
+    class _AlwaysBlockGateway:
+        async def structured_json(self, **_kwargs: Any) -> Any:
+            raise EgressBlockedError("blocked by DLP", dlp_level="L1", matched_rules=["TEST_BLOCK"])
+
+    test_app.dependency_overrides[get_nl2sql_orchestrator] = lambda: NL2SQLOrchestrator(
+        session=db_session,
+        connector_resolver=lambda _ds: repair_conn,
+        llm_gateway=_AlwaysBlockGateway(),  # type: ignore[arg-type]
+        llm_configured=True,
+    )
+    dlp_resp = await client.post(
+        "/api/v1/chat/ask",
+        headers=headers,
+        json={
+            "domain": "sales",
+            "question": "查询各城市GMV",
+            "dataset_ref": "dws_sales_orders",
+            "clarification_selected": True,
+        },
+    )
+    dlp_evts = _parse_sse(dlp_resp.text)
+    assert dlp_evts[-1]["data"]["status"] == "failed"
+    dlp_tid = uuid.UUID(dlp_evts[-1]["data"]["query_trace_id"])
+    dlp_trace = await db_session.get(QueryTrace, dlp_tid)
+    assert dlp_trace is not None
+    assert dlp_trace.guard_status == "blocked"

@@ -188,7 +188,7 @@ export interface Track1Row {
 }
 
 export interface RecomputeResponse {
-  metric: Track1MetricKey;
+  metric: Track1MetricKey | string;
   metricLabel: string;
   metricCode: string;
   metricVersion: string;
@@ -214,6 +214,7 @@ export interface RecomputeResponse {
   raw_rows?: unknown[][];
   row_count?: number;
   truncated?: boolean;
+  spec?: SemanticQuerySpec;
   chart_spec?: ChartSpec | null;
 }
 
@@ -668,6 +669,7 @@ export interface DimensionEnumItem {
 }
 
 export interface SemanticDimension {
+  recordId?: string | null;
   code: string;
   name: string;
   domain: string;
@@ -686,6 +688,7 @@ export interface SemanticDimension {
   linkedMetrics: string[];
   owner: string;
   updatedAt: string;
+  metadata?: Record<string, unknown>;
 }
 
 export type BusinessRuleType =
@@ -695,6 +698,7 @@ export type BusinessRuleType =
 
 export interface BusinessRule {
   id: string;
+  recordId?: string | null;
   name: string;
   type: BusinessRuleType;
   domain: string;

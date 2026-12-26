@@ -199,11 +199,19 @@ function delay(ms: number) {
 // ============================================================================
 // Track 1 SemanticQuerySpec Builder (strictly aligns with nl2sql/contracts.py)
 // ============================================================================
+function formatYmd(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
 export function buildTrack1SemanticSpec(params: {
   metric: Track1MetricKey;
   range: Track1RangeKey;
   exclude: Track1ExcludeKey;
   dim: Track1DimKey;
+  now?: Date;
 }): SemanticQuerySpec {
   const metricCode = params.metric === "net_rev" ? "net_sales_rev" : "gmv_gross";
   const dimCol = params.dim === "city" ? "city_name" : "product_line";
@@ -217,25 +225,40 @@ export function buildTrack1SemanticSpec(params: {
     filters.push({ field: "order_type", op: "neq", value: "INTERNAL_SAMPLE" });
   }
 
+  const ref = params.now ?? new Date();
+  const prevMonthEnd = new Date(ref.getFullYear(), ref.getMonth(), 0);
+  const prevMonthStart = new Date(
+    prevMonthEnd.getFullYear(),
+    prevMonthEnd.getMonth(),
+    1
+  );
+  const threeMonthsAgoStart = new Date(
+    prevMonthEnd.getFullYear(),
+    prevMonthEnd.getMonth() - 2,
+    1
+  );
+  const q4Year = ref.getMonth() >= 9 ? ref.getFullYear() : ref.getFullYear() - 1;
+  const q4Start = new Date(q4Year, 9, 1);
+
   const timeRange =
     params.range === "last_month"
       ? {
           column: "order_date",
-          start: "2025-11-01",
-          end: "2025-11-30",
+          start: formatYmd(prevMonthStart),
+          end: formatYmd(prevMonthEnd),
           granularity: "month" as const,
         }
       : params.range === "last_3m"
       ? {
           column: "order_date",
-          start: "2025-09-01",
-          end: "2025-11-30",
+          start: formatYmd(threeMonthsAgoStart),
+          end: formatYmd(prevMonthEnd),
           granularity: "month" as const,
         }
       : {
           column: "order_date",
-          start: "2025-10-01",
-          end: "2025-11-30",
+          start: formatYmd(q4Start),
+          end: formatYmd(ref),
           granularity: "week" as const,
         };
 
@@ -891,6 +914,9 @@ export const api = {
     domain: DomainKey;
     question: string;
     anchoredTable?: string | null;
+    datasetRef?: string | null;
+    track?: "auto" | "track1_spec" | "track2_sql";
+    clarificationSelected?: boolean;
     simulateError?: boolean;
     includeDevFields?: boolean;
     signal?: AbortSignal;
@@ -940,6 +966,9 @@ export const api = {
             domain: params.domain,
             question: params.question,
             anchored_table: params.anchoredTable ?? undefined,
+            dataset_ref: params.datasetRef ?? undefined,
+            track: params.track ?? "auto",
+            clarification_selected: Boolean(params.clarificationSelected),
           }),
           signal: params.signal,
         }
@@ -964,6 +993,7 @@ export const api = {
       let buffer = "";
       let pendingCR = false;
       let sawValidDone = false;
+      let terminalError = false;
 
       const parseFrame = (chunk: string): ChatSSEEvent | null => {
         if (!chunk.trim()) return null;
@@ -983,6 +1013,7 @@ export const api = {
         try {
           parsed = JSON.parse(rawData) as Record<string, unknown>;
         } catch {
+          terminalError = true;
           return {
             event: "error",
             code: "SSE_PARSE_ERROR",
@@ -993,6 +1024,7 @@ export const api = {
         if (currentEvent === "done") {
           const st = String(parsed.status ?? "");
           if (!VALID_DONE_STATUSES.has(st)) {
+            terminalError = true;
             return {
               event: "error",
               code: "SSE_INVALID_DONE",
@@ -1017,6 +1049,10 @@ export const api = {
           for (const chunk of buffer.split("\n\n")) {
             const evt = parseFrame(chunk);
             if (evt) yield evt;
+            if (terminalError) {
+              await reader.cancel().catch(() => undefined);
+              return;
+            }
           }
           break;
         }
@@ -1036,10 +1072,14 @@ export const api = {
         for (const chunk of parts) {
           const evt = parseFrame(chunk);
           if (evt) yield evt;
+          if (terminalError) {
+            await reader.cancel().catch(() => undefined);
+            return;
+          }
         }
       }
 
-      if (!sawValidDone && !params.signal?.aborted) {
+      if (!sawValidDone && !terminalError && !params.signal?.aborted) {
         yield {
           event: "error",
           code: "SSE_INCOMPLETE_STREAM",
@@ -1523,9 +1563,32 @@ export const api = {
     });
   },
 
+  async updateSemanticDimension(
+    dimensionId: string,
+    payload: {
+      name?: string;
+      description?: string;
+      metadata_json?: Record<string, unknown>;
+      is_active?: boolean;
+    }
+  ): Promise<Record<string, unknown>> {
+    return apiFetch<Record<string, unknown>>(
+      `/semantic/dimensions/${encodeURIComponent(dimensionId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
   async updateSemanticRule(
     ruleId: string,
-    payload: { is_active?: boolean; title?: string; rule_text?: string }
+    payload: {
+      is_active?: boolean;
+      title?: string;
+      rule_text?: string;
+      metadata_json?: Record<string, unknown>;
+    }
   ): Promise<Record<string, unknown>> {
     return apiFetch<Record<string, unknown>>(
       `/semantic/rules/${encodeURIComponent(ruleId)}`,

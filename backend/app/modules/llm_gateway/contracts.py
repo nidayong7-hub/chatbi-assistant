@@ -38,6 +38,8 @@ class SanitizedEgressPayload(BaseModel):
     sanitized_messages: list[dict[str, Any]]
     matched_rules: list[str] = Field(default_factory=list)
     redaction_count: int = Field(default=0, ge=0)
+    placeholder_counts: dict[str, int] = Field(default_factory=dict)
+    redaction_summary: str = "PASSED"
 
 
 @runtime_checkable

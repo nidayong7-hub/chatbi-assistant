@@ -22,6 +22,7 @@ from app.modules.auth.router import router as auth_router
 from app.modules.datasources.router import router as datasources_router
 from app.modules.explorer.router import router as explorer_router
 from app.modules.files.router import router as files_router
+from app.modules.semantic.router import router as semantic_router
 
 logger = logging.getLogger("app.main")
 
@@ -200,6 +201,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(explorer_router, prefix=cfg.api_v1_prefix)
     app.include_router(files_router, prefix=cfg.api_v1_prefix)
     app.include_router(audit_router, prefix=cfg.api_v1_prefix)
+    app.include_router(semantic_router, prefix=cfg.api_v1_prefix)
     return app
 
 

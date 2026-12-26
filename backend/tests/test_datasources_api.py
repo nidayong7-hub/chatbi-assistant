@@ -180,3 +180,86 @@ async def test_datasources_crud_and_aes_gcm_encryption(
     assert (
         await client.get(f"/api/v1/datasources/{ds_id}", headers=admin_headers)
     ).status_code == 404
+
+
+async def test_update_datasource_database_guards_schemaless_datasets(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    test_settings: Settings,
+    seeded_users: dict[str, dict[str, object]],
+) -> None:
+    from app.db.models.semantic import Dataset, Domain
+
+    test_settings.allow_private_datasource_hosts = True
+    admin_tok = await _login(client, "admin", str(seeded_users["admin"]["password"]))
+    admin_h = {"Authorization": f"Bearer {admin_tok}"}
+
+    fake_ok = ConnectionTestResult(
+        ok=True, latency_ms=10, server_version="PostgreSQL 16", is_read_only_verified=True
+    )
+    with patch(
+        "app.modules.datasources.connectors.postgres.PostgresConnector.test_connection",
+        new=AsyncMock(return_value=fake_ok),
+    ):
+        resp = await client.post(
+            "/api/v1/datasources",
+            json={
+                "name": "dw_switch_test",
+                "engine": "PostgreSQL",
+                "host": "10.24.8.10",
+                "port": 5432,
+                "database": "dw_v1",
+                "username": "ro",
+                "password": "StrongPassword!1",
+            },
+            headers=admin_h,
+        )
+    assert resp.status_code == 201
+    ds_id = uuid.UUID(resp.json()["id"])
+
+    domain = (await db_session.execute(select(Domain).where(Domain.code == "sales"))).scalar_one()
+    schemaless = Dataset(
+        domain_id=domain.id,
+        datasource_id=ds_id,
+        code="legacy_orders",
+        name="Legacy Orders",
+        source_schema=None,
+        source_table="orders",
+        is_active=True,
+    )
+    qualified = Dataset(
+        domain_id=domain.id,
+        datasource_id=ds_id,
+        code="explicit_orders",
+        name="Explicit Orders",
+        source_schema="dw_sales",
+        source_table="orders",
+        is_active=True,
+    )
+    db_session.add_all([schemaless, qualified])
+    await db_session.commit()
+
+    # Changing database WITHOUT confirmation MUST fail with 409
+    blocked = await client.patch(
+        f"/api/v1/datasources/{ds_id}",
+        json={"database": "dw_v2"},
+        headers=admin_h,
+    )
+    assert blocked.status_code == 409
+    assert blocked.json()["code"] == "DATABASE_CHANGE_REQUIRES_CONFIRMATION"
+
+    # Changing database WITH confirm_database_change=True invalidates schema-less dataset only
+    with patch(
+        "app.modules.datasources.connectors.postgres.PostgresConnector.test_connection",
+        new=AsyncMock(return_value=fake_ok),
+    ):
+        confirmed = await client.patch(
+            f"/api/v1/datasources/{ds_id}",
+            json={"database": "dw_v2", "confirm_database_change": True},
+            headers=admin_h,
+        )
+    assert confirmed.status_code == 200
+    await db_session.refresh(schemaless)
+    await db_session.refresh(qualified)
+    assert schemaless.is_active is False
+    assert qualified.is_active is True

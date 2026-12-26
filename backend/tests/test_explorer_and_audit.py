@@ -457,3 +457,111 @@ async def test_schemaless_dataset_requires_unique_physical_object(
     assert (
         await client.get(f"{explorer}/tables/{name}/schema", headers=headers)
     ).status_code == 403
+
+
+async def test_explorer_rls_preserves_exact_pg_dual_case_column(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    test_settings: Settings,
+    seeded_users: dict[str, dict[str, object]],
+) -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from app.db.models.datasources import DataSource
+    from app.db.models.governance import RLSPolicy
+    from app.modules.datasources.connectors.base import ColumnMeta, QueryResult, TableMeta
+    from app.modules.datasources.service import encrypt_credentials
+
+    test_settings.allow_private_datasource_hosts = True
+    ds_id = uuid.uuid4()
+    enc, ver = encrypt_credentials(test_settings, ds_id, {"username": "ro", "password": "pw"})
+    ds = DataSource(
+        id=ds_id,
+        name="pg_dual_case_rls",
+        engine_type="postgresql",
+        connection_meta_json={"host": "10.24.8.10", "port": 5432, "database": "dw"},
+        credentials_encrypted=enc,
+        encryption_key_version=ver,
+        is_read_only=True,
+        is_active=True,
+        last_test_status="ok_readonly",
+    )
+    domain = (await db_session.scalars(select(Domain).where(Domain.code == "sales"))).one()
+    dataset = Dataset(
+        domain_id=domain.id,
+        datasource_id=ds.id,
+        code="dual_orders",
+        name="Dual Case Orders",
+        source_schema="public",
+        source_table="orders",
+        is_active=True,
+    )
+    db_session.add_all([ds, dataset])
+    await db_session.flush()
+    db_session.add_all(
+        [
+            RLSPolicy(
+                dataset_id=dataset.id,
+                name="unquoted_lower_region",
+                subject_type="all",
+                predicate_json={"column": "region", "op": "eq", "attr_key": "region"},
+                priority=1,
+            ),
+            RLSPolicy(
+                dataset_id=dataset.id,
+                name="quoted_upper_region",
+                subject_type="all",
+                predicate_json={"column": '"Region"', "op": "eq", "value": "west"},
+                priority=2,
+            ),
+        ]
+    )
+    await db_session.commit()
+
+    fake_table = TableMeta(
+        schema_name="public",
+        table_name="orders",
+        table_type="table",
+        columns=[
+            ColumnMeta(name="id", data_type="integer", is_primary_key=True),
+            ColumnMeta(name="region", data_type="text"),
+            ColumnMeta(name="Region", data_type="text"),
+        ],
+    )
+    captured_sqls: list[str] = []
+
+    async def _fake_exec(sql: str, **_kwargs: object) -> QueryResult:
+        captured_sqls.append(sql)
+        return QueryResult(
+            columns=["id", "region", "Region"],
+            column_types=["integer", "text", "text"],
+            rows=[[1, "east", "west"]],
+            row_count=1,
+            duration_ms=1,
+        )
+
+    token = await _login(client, "viewer", str(seeded_users["viewer"]["password"]))
+    headers = {"Authorization": f"Bearer {token}"}
+    with (
+        patch(
+            "app.modules.datasources.connectors.postgres.PostgresConnector.list_tables",
+            new=AsyncMock(return_value=[fake_table]),
+        ),
+        patch(
+            "app.modules.datasources.connectors.postgres.PostgresConnector.execute_sync",
+            new=AsyncMock(side_effect=_fake_exec),
+        ),
+    ):
+        resp = await client.post(
+            f"/api/v1/datasources/{ds.id}/explorer/tables/public.orders/preview",
+            json={"limit": 10},
+            headers=headers,
+        )
+    assert resp.status_code == 200
+    assert len(captured_sqls) == 1
+    executed = captured_sqls[0]
+    assert "\"orders\".region IN ('east')" in executed
+    assert '"orders"."Region" = \'west\'' in executed
+    # Must NOT have expanded unquoted 'region' into quoted "Region"='east'
+    assert "\"Region\" IN ('east')" not in executed
+    assert "\"Region\" = 'east'" not in executed

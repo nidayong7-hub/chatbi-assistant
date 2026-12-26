@@ -8,8 +8,11 @@ import uuid
 from datetime import datetime
 from typing import Literal
 
+import sqlglot
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlglot import exp
+from sqlglot.errors import ParseError, TokenError
 
 from app.core.errors import BadRequestError, ForbiddenError, NotFoundError, ServiceUnavailableError
 from app.core.logging import get_request_id, redact_text
@@ -589,6 +592,61 @@ class ExplorerService:
             else:
                 physical_cls.append(rule)
 
+        physical_rls: list[RLSPredicateRule] = []
+        for rls_rule in rls_rules:
+            pred = dict(rls_rule.predicate_json or {})
+            raw_col = str(pred.get("column", "")).strip()
+            if not raw_col:
+                physical_rls.append(rls_rule)
+                continue
+            try:
+                parsed_col = sqlglot.parse_one(raw_col, into=exp.Identifier, read=dialect)
+            except (ParseError, TokenError, ValueError):
+                physical_rls.append(rls_rule)
+                continue
+            if not isinstance(parsed_col, exp.Identifier):
+                physical_rls.append(rls_rule)
+                continue
+            if parsed_col.quoted or pred.get("column_quoted") is True:
+                # Preserve exact quoted identifier identity — never expand to other case variants.
+                exact_match = next((c for c in table.columns if c.name == parsed_col.name), None)
+                if exact_match is not None:
+                    physical_rls.append(
+                        rls_rule.model_copy(
+                            update={
+                                "predicate_json": {
+                                    **pred,
+                                    "column": _quote_ident(exact_match.name, dialect),
+                                    "column_quoted": True,
+                                }
+                            }
+                        )
+                    )
+                else:
+                    physical_rls.append(rls_rule)
+            else:
+                # Unquoted RLS column: on PostgreSQL match ONLY the folded lowercase target column
+                # (do NOT expand to quoted mixed-case siblings and do NOT force quoting).
+                if dialect == "postgres":
+                    folded = parsed_col.name.lower()
+                    folded_match = next((c for c in table.columns if c.name == folded), None)
+                    if folded_match is not None:
+                        physical_rls.append(
+                            rls_rule.model_copy(
+                                update={
+                                    "predicate_json": {
+                                        **pred,
+                                        "column": folded_match.name,
+                                        "column_quoted": False,
+                                    }
+                                }
+                            )
+                        )
+                    else:
+                        physical_rls.append(rls_rule)
+                else:
+                    physical_rls.append(rls_rule)
+
         guard_cfg = DatasetGuardConfig(
             dataset_id=dataset.id if dataset else uuid.uuid4(),
             datasource_id=ds.id,
@@ -598,7 +656,7 @@ class ExplorerService:
             default_time_column=dataset.default_time_column if dataset else None,
             allow_track2_sql=False,
             max_rows=effective_limit + 1,
-            rls_rules=rls_rules,
+            rls_rules=physical_rls,
             cls_rules=physical_cls,
         )
 

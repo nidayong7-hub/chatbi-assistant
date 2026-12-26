@@ -246,6 +246,7 @@ def _build_rls_predicate_ast(
     *,
     table_qualifier: exp.Identifier,
     user_ctx: UserSecurityContext,
+    dialect: str,
     warnings: list[str],
 ) -> exp.Expression | None:
     """Construct a parameterized AST boolean predicate for a single RLS rule."""
@@ -255,15 +256,30 @@ def _build_rls_predicate_ast(
         return None
 
     column = str(pred.get("column", "")).strip()
-    if not column or not IDENTIFIER_RE.match(column):
+    if not column:
         raise QueryGuardError(
             f"Invalid RLS predicate column configuration in policy {rule.policy_name!r}",
             reason_code="RLS_INVALID_CONFIG",
         )
+    try:
+        col_ident = sqlglot.parse_one(column, into=exp.Identifier, read=dialect)
+    except (ParseError, TokenError, ValueError) as exc:
+        raise QueryGuardError(
+            f"Invalid RLS predicate column configuration in policy {rule.policy_name!r}",
+            reason_code="RLS_INVALID_CONFIG",
+        ) from exc
+    if not isinstance(col_ident, exp.Identifier) or not IDENTIFIER_RE.match(col_ident.name):
+        raise QueryGuardError(
+            f"Invalid RLS predicate column configuration in policy {rule.policy_name!r}",
+            reason_code="RLS_INVALID_CONFIG",
+        )
+    if pred.get("column_quoted") is True and not col_ident.quoted:
+        col_ident = exp.Identifier(this=col_ident.name, quoted=True)
 
     op = str(pred.get("op", "eq")).strip().lower()
     col_expr: exp.Expression = exp.Column(
-        this=exp.to_identifier(column), table=table_qualifier.copy()
+        this=col_ident.copy(),
+        table=table_qualifier.copy(),
     )
 
     def _fail_closed(msg: str) -> exp.Expression:
@@ -845,6 +861,7 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
                         rule,
                         table_qualifier=qualifier,
                         user_ctx=user_ctx,
+                        dialect=dialect,
                         warnings=warnings,
                     )
                     if predicate is None:

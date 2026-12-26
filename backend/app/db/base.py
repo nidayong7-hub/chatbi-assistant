@@ -6,11 +6,11 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import JSON, DateTime, MetaData, Uuid, func
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.engine import Dialect
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-from sqlalchemy.types import TypeDecorator, TypeEngine
+from sqlalchemy.types import TypeEngine
 
 NAMING_CONVENTION: dict[str, str] = {
     "ix": "ix_%(column_0_label)s",
@@ -24,22 +24,9 @@ NAMING_CONVENTION: dict[str, str] = {
 JSONType: JSON = JSON().with_variant(JSONB(), "postgresql")
 
 
-class EmbeddingVector(TypeDecorator[list[float]]):
-    """Stores pgvector Vector(dim) on PostgreSQL and JSON float list on SQLite."""
-
-    impl = JSON
-    cache_ok = True
-
-    def __init__(self, dim: int = 1536) -> None:
-        super().__init__()
-        self.dim = dim
-
-    def load_dialect_impl(self, dialect: Dialect) -> TypeEngine[Any]:
-        if dialect.name == "postgresql":
-            from pgvector.sqlalchemy import Vector
-
-            return dialect.type_descriptor(Vector(self.dim))
-        return dialect.type_descriptor(JSON())
+def EmbeddingVector(dim: int = 1536) -> TypeEngine[Any]:  # noqa: N802
+    """Native pgvector Vector(dim) on PostgreSQL (with cosine_distance), JSON on SQLite."""
+    return Vector(dim).with_variant(JSON(), "sqlite")
 
 
 class Base(DeclarativeBase):

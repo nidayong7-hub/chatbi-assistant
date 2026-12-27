@@ -71,6 +71,8 @@ def _keyword_score(query: str, primary: str, extras: list[str]) -> float:
         return 1.0
     if q in p:
         score = max(score, 0.85)
+    elif len(p) >= 2 and p in q:
+        score = max(score, 0.72)
     for ex in extras:
         en = _normalize(ex)
         if not en:

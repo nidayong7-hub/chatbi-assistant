@@ -17,7 +17,7 @@ from app.core.errors import AppError, BadRequestError, ForbiddenError, ServiceUn
 from app.core.logging import get_request_id, redact_text
 from app.db.models.audit import LLMEgressAudit, QueryTrace, QueryTraceStep
 from app.db.models.datasources import DataSource
-from app.db.models.semantic import Dataset, Domain
+from app.db.models.semantic import Dataset, Dimension, Domain
 from app.modules.audit.projection import can_view_dev_trace
 from app.modules.datasources.connectors.base import DataSourceConnector, QueryResult
 from app.modules.llm_gateway.contracts import DlpLevel, EgressBlockedError
@@ -45,7 +45,14 @@ from app.modules.nl2sql.contracts import (
     Track1Plan,
     Track2Required,
 )
-from app.modules.nl2sql.entities import Resolution, align_planned, mask_messages, resolve_entities
+from app.modules.nl2sql.entities import (
+    Resolution,
+    align_planned,
+    candidates,
+    indexed_terms,
+    mask_messages,
+    resolve_entities,
+)
 from app.modules.nl2sql.execution import execute_inputs, guard_inputs
 from app.modules.nl2sql.policy_loader import (
     ResolvedDatasetBundle,
@@ -67,6 +74,7 @@ from app.modules.query_guard import (
     UserSecurityContext,
 )
 from app.modules.semantic.authz import allowed_domain_filter
+from app.modules.semantic.dimensions import normalize as normalize_term
 from app.modules.semantic.retrieval import hybrid_search
 from app.modules.semantic.schemas import SemanticSearchHit, SemanticSearchRequest
 
@@ -674,6 +682,65 @@ class NL2SQLOrchestrator:
                 )
         return None
 
+    async def _find_dataset_by_open_entity(
+        self,
+        *,
+        question: str,
+        user_ctx: UserSecurityContext,
+        domain_obj: Domain | None,
+        datasource_id: uuid.UUID | None,
+    ) -> ResolvedDatasetBundle | None:
+        """Resolve a unique authorized dataset from the local open-entity index."""
+        stmt = (
+            select(Dimension, Dataset.id)
+            .join(Dataset, Dataset.id == Dimension.dataset_id)
+            .where(
+                Dataset.is_active.is_(True),
+                Dimension.is_active.is_(True),
+                Dimension.value_mode == "open_entity",
+            )
+        )
+        if datasource_id is not None:
+            stmt = stmt.where(Dataset.datasource_id == datasource_id)
+        if domain_obj is not None:
+            stmt = stmt.where(Dataset.domain_id == domain_obj.id)
+        if not user_ctx.has_role("admin"):
+            if not user_ctx.allowed_domain_ids:
+                return None
+            stmt = stmt.where(Dataset.domain_id.in_(user_ctx.allowed_domain_ids))
+        rows = list((await self._session.execute(stmt)).all())
+        if not rows:
+            return None
+
+        dim_to_ds: dict[uuid.UUID, uuid.UUID] = {dim.id: ds_id for dim, ds_id in rows}
+        matched_ds_ids: set[uuid.UUID] = {
+            dim_to_ds[dim_id]
+            for dim_id, _, _ in await indexed_terms(self._session, question, list(dim_to_ds.keys()))
+        }
+        if not matched_ds_ids:
+            q_norm = normalize_term(question)
+            frags = re.findall(r"""[“"‘']([^”"’']{2,128})[”"’']""", q_norm)
+            frags += re.findall(r"[a-z][a-z0-9._%+-]*(?:\s+[a-z0-9._%+-]+)*", q_norm)
+            frags = list(dict.fromkeys(f.strip() for f in frags if len(f.strip()) >= 3))[:8]
+            for frag in frags:
+                for dim, ds_id in rows:
+                    if ds_id in matched_ds_ids:
+                        continue
+                    exact_or_contains, _ = await candidates(self._session, dim, frag)
+                    if exact_or_contains:
+                        matched_ds_ids.add(ds_id)
+                if matched_ds_ids:
+                    break
+        if len(matched_ds_ids) != 1:
+            return None
+        return await resolve_dataset_bundle(
+            self._session,
+            user_ctx=user_ctx,
+            dataset_id=next(iter(matched_ds_ids)),
+            datasource_id=datasource_id,
+            require_datasource_ready=False,
+        )
+
     async def stream_ask(
         self,
         *,
@@ -858,6 +925,13 @@ class NL2SQLOrchestrator:
                     default_dataset_id=dataset_id,
                 )
             )
+            if bundle is None and not competing_datasets and not anchored_table and not dataset_ref:
+                bundle = await self._find_dataset_by_open_entity(
+                    question=rewritten_question,
+                    user_ctx=user_ctx,
+                    domain_obj=domain_obj,
+                    datasource_id=datasource_id,
+                )
             s2_dur = max(1, _offset() - s2_start)
             ret_step = await self._add_step(
                 trace.id,

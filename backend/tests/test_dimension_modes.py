@@ -302,3 +302,83 @@ async def test_protect_catalog_in_history_and_repair(env, client, db_session, te
     assert "iphone" not in str(provider.recorded_requests).lower()
     audits = list(await db_session.scalars(select(LLMEgressAudit)))
     assert len(audits) == 3 and "iphone" not in str([vars(a) for a in audits]).lower()
+
+
+async def test_open_entity_question_does_not_fall_into_cold_start(
+    env, client, db_session, test_settings
+):
+    from app.db.models.datasources import DataSource
+    from app.db.models.semantic import Metric
+    from app.modules.semantic.retrieval import hybrid_search
+    from app.modules.semantic.schemas import SemanticSearchRequest
+
+    create, h, conn, user, _ = env
+    # Enable unmodeled cold-start on the datasource and add a Chinese primary metric name
+    # with synonyms that do not appear in the question (mirrors the live omni_retail bug).
+    ds = await db_session.scalar(select(DataSource))
+    assert ds is not None
+    ds.allow_unmodeled_query = True
+    gmv = await db_session.scalar(select(Metric).where(Metric.code == "gmv"))
+    assert gmv is not None
+    gmv.name = "销售额"
+    gmv.synonyms_json = ["成交额", "销售金额"]
+    net_rev = await db_session.scalar(select(Metric).where(Metric.code == "net_rev"))
+    if net_rev is not None:
+        net_rev.is_active = False
+    await db_session.commit()
+
+    dim = await create(
+        "product_name",
+        name="商品名称",
+        value_mode="open_entity",
+        multi_match_policy="contains",
+    )
+    sync = await client.post(f"{DIMS}/{dim['id']}/sync-values", headers=h)
+    assert sync.status_code == 200, sync.text
+    conn.executed_sqls.clear()
+
+    # 1. Retrieval recalls metric whose primary name appears inside a natural-language question
+    search = await hybrid_search(
+        db_session,
+        SemanticSearchRequest(query="iPhone 16 Pro 销售额是多少？", top_k=12),
+        allowed_domain_ids=user.allowed_domain_ids,
+    )
+    assert any(hit.entity_type == "metric" and hit.code == "gmv" for hit in search.hits)
+
+    # 2. Fresh session (no history): metric + open-entity hits modeled dataset, never cold-start
+    orch, provider = _wave1_pipeline(
+        db_session,
+        test_settings,
+        conn,
+        [PLAN, PLAN],
+    )
+    events = await _wave1_ask(
+        orch,
+        user,
+        question="iPhone 16 Pro 销售额是多少？",
+        domain_code="sales",
+    )
+    assert events[-1]["status"] == "completed", events
+    assert not any(e.get("event") == "clarification" for e in events)
+    assert any(
+        e.get("event") == "interpretation"
+        and "商品名称已按包含匹配聚合" in (e.get("match_notes") or [])
+        for e in events
+    )
+    assert "LIKE" in conn.executed_sqls[-1].upper()
+    assert next(e for e in events if e["event"] == "result")["rows"] == [[1800.0]]
+
+    # 3. Fresh session with NO metric name at all: local open-entity index resolves modeled dataset
+    events_no_metric = await _wave1_ask(
+        orch,
+        user,
+        question="iPhone 16 Pro 卖得怎么样？",
+        domain_code="sales",
+    )
+    assert events_no_metric[-1]["status"] == "completed", events_no_metric
+    assert not any(e.get("event") == "clarification" for e in events_no_metric)
+    assert "LIKE" in conn.executed_sqls[-1].upper()
+    assert len(provider.recorded_requests) == 2
+    assert "iphone" not in str(provider.recorded_requests).lower()
+    audits = list(await db_session.scalars(select(LLMEgressAudit)))
+    assert len(audits) == 2 and "iphone" not in str([vars(a) for a in audits]).lower()

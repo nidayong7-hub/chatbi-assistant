@@ -1,1 +1,1 @@
-"""Governance policies module (domain permissions, RLS, CLS)."""
+"""Enterprise RBAC/ABAC governance module: users, roles, domain authz, RLS/CLS, & preview."""

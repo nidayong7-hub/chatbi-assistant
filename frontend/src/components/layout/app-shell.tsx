@@ -25,6 +25,12 @@ import {
   MetricQuickPopover,
 } from "@/components/shared/metric-quick-popover";
 import { USE_MOCK } from "@/lib/api";
+import {
+  formatActiveRlsBadge,
+  isAdminUser,
+  isViewerOnlyUser,
+  roleDisplayLabel,
+} from "@/lib/authz";
 import { cn } from "@/lib/utils";
 
 interface NavItem {
@@ -94,27 +100,40 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     },
   ];
 
+  const isAdmin = isAdminUser(user);
+  const isViewerOnly = isViewerOnlyUser(user);
+
   const governanceNav: NavItem[] = [
-    {
-      href: "/datasources",
-      label: "数据源管理",
-      icon: Database,
-      count: datasources.length || undefined,
-    },
+    ...(!isViewerOnly
+      ? [
+          {
+            href: "/datasources",
+            label: "数据源管理",
+            icon: Database,
+            count: datasources.length || undefined,
+          },
+        ]
+      : []),
     {
       href: "/semantic",
-      label: "语义层管理",
+      label: isViewerOnly ? "指标口径" : "语义层管理",
       icon: BookOpen,
       count: semanticTotal || undefined,
-      badge: "v1.3",
+      badge: isViewerOnly ? undefined : "v1.3",
     },
-    { href: "/governance", label: "权限与链路", icon: Lock, badge: "v1.4" },
-    {
-      href: "/evaluation",
-      label: "评测看板",
-      icon: Activity,
-      count: pendingEvalCount || undefined,
-    },
+    ...(isAdmin
+      ? [{ href: "/governance", label: "权限治理台", icon: Lock, badge: "RBAC" }]
+      : []),
+    ...(!isViewerOnly
+      ? [
+          {
+            href: "/evaluation",
+            label: "评测看板",
+            icon: Activity,
+            count: pendingEvalCount || undefined,
+          },
+        ]
+      : []),
   ];
 
   const renderLink = (item: NavItem) => {
@@ -163,9 +182,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   };
 
   const displayName = user?.display_name ?? "未登录";
-  const displayTitle = String(
-    user?.attributes_json?.title ?? user?.roles?.[0] ?? "业务用户"
-  );
+  const primaryRole = user?.roles?.[0] ? roleDisplayLabel(user.roles[0]) : "业务用户";
+  const rlsStatusLabel = formatActiveRlsBadge(user);
 
   const handleLogoutOrSwitch = async () => {
     if (!USE_MOCK) {
@@ -253,20 +271,32 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             onClick={handleLogoutOrSwitch}
             className="hidden sm:inline-flex"
           >
-            {USE_MOCK ? "登录页" : "退出登录"}
+            {USE_MOCK ? "登录页" : "切换账号 / 退出"}
           </Button>
           <div
             className="flex items-center gap-2 rounded-full border border-cb-border bg-cb-surface py-[3px] pl-1 pr-2.5 text-[12.5px]"
-            title="当前登录用户及 RLS 身份属性"
+            title={`当前用户: ${displayName} (${user?.username ?? ""}) | 角色: ${(user?.roles ?? []).join(", ")} | 属性: ${rlsStatusLabel}`}
           >
             <span className="grid h-6 w-6 place-items-center rounded-full bg-slate-800 text-[11px] font-semibold text-white">
               {displayName.slice(0, 1)}
             </span>
             <div className="hidden leading-tight sm:block">
-              <div className="font-semibold text-cb-text">{displayName}</div>
-              <div className="text-[11px] text-cb-text-3">
-                {displayTitle} · RLS
+              <div className="flex items-center gap-1.5">
+                <span className="font-semibold text-cb-text">{displayName}</span>
+                <span
+                  className={cn(
+                    "rounded px-1 py-[1px] text-[10px] font-semibold",
+                    isAdmin
+                      ? "bg-purple-100 text-purple-800"
+                      : isViewerOnly
+                      ? "bg-amber-100 text-amber-800"
+                      : "bg-blue-100 text-blue-800"
+                  )}
+                >
+                  {primaryRole}
+                </span>
               </div>
+              <div className="text-[11px] text-cb-text-3">{rlsStatusLabel}</div>
             </div>
           </div>
         </div>

@@ -36,10 +36,16 @@ import type {
   ChatMessageItem,
   ChatSessionItem,
   ChatSSEEvent,
+  CLSPolicyCreatePayload,
+  CLSPolicyItem,
+  CLSPolicyUpdatePayload,
   CreateDatasourcePayload,
   DatasourceItem,
   DatasourceTestResult,
   DomainKey,
+  DomainPermissionItem,
+  DomainPermissionUpsertPayload,
+  EffectiveAccessPreviewResponse,
   EvalFeedbackItem,
   ExplorerPreviewResponse,
   ExplorerTable,
@@ -47,9 +53,19 @@ import type {
   ExplorerTreeResponse,
   FileUploadResponse,
   GoldenSqlItem,
+  GovernanceOptionsResponse,
+  GovernanceResetPasswordResponse,
+  GovernanceRoleItem,
+  GovernanceUserCreatePayload,
+  GovernanceUserItem,
+  GovernanceUserListResponse,
+  GovernanceUserUpdatePayload,
   LoginRequest,
   RecomputeRequest,
   RecomputeResponse,
+  RLSPolicyCreatePayload,
+  RLSPolicyItem,
+  RLSPolicyUpdatePayload,
   MetricDataset,
   MetricTrialResult,
   PythonMetricConfig,
@@ -1683,5 +1699,323 @@ export const api = {
       return apiFetch<EvalFeedbackItem[]>("/eval/feedbacks");
     }
     return INITIAL_EVAL_FEEDBACKS;
+  },
+
+  // --- Governance RBAC / ABAC (/api/v1/governance/*) ---
+  async getGovernanceUsers(params?: {
+    keyword?: string;
+    role?: string;
+    is_active?: boolean;
+    page?: number;
+    page_size?: number;
+    signal?: AbortSignal;
+  }): Promise<GovernanceUserListResponse> {
+    if (USE_MOCK) {
+      const now = new Date().toISOString();
+      const items: GovernanceUserItem[] = [
+        {
+          id: DEMO_DEV_USER.id,
+          username: DEMO_DEV_USER.username,
+          email: DEMO_DEV_USER.email,
+          display_name: DEMO_DEV_USER.display_name,
+          is_active: true,
+          roles: ["admin", "developer"],
+          role_ids: ["r-admin", "r-dev"],
+          attributes_json: DEMO_DEV_USER.attributes_json,
+          active_session_count: 1,
+          last_login_at: DEMO_DEV_USER.last_login_at,
+          created_at: now,
+          updated_at: now,
+        },
+        {
+          id: DEMO_USER.id,
+          username: DEMO_USER.username,
+          email: DEMO_USER.email,
+          display_name: DEMO_USER.display_name,
+          is_active: true,
+          roles: ["analyst"],
+          role_ids: ["r-analyst"],
+          attributes_json: { region: ["华东"], dept: "sales" },
+          active_session_count: 1,
+          last_login_at: DEMO_USER.last_login_at,
+          created_at: now,
+          updated_at: now,
+        },
+      ];
+      return { items, total: items.length, page: 1, page_size: 20 };
+    }
+    const qs = new URLSearchParams();
+    if (params?.keyword) qs.set("keyword", params.keyword);
+    if (params?.role) qs.set("role", params.role);
+    if (params?.is_active !== undefined) {
+      qs.set("is_active", String(params.is_active));
+    }
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.page_size) qs.set("page_size", String(params.page_size));
+    const q = qs.toString();
+    return apiFetch<GovernanceUserListResponse>(
+      `/governance/users${q ? `?${q}` : ""}`,
+      { signal: params?.signal }
+    );
+  },
+
+  async createGovernanceUser(
+    payload: GovernanceUserCreatePayload
+  ): Promise<GovernanceUserItem> {
+    return apiFetch<GovernanceUserItem>("/governance/users", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateGovernanceUser(
+    userId: string,
+    payload: GovernanceUserUpdatePayload
+  ): Promise<GovernanceUserItem> {
+    return apiFetch<GovernanceUserItem>(
+      `/governance/users/${encodeURIComponent(userId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  async resetGovernanceUserPassword(
+    userId: string,
+    newPassword: string
+  ): Promise<GovernanceResetPasswordResponse> {
+    return apiFetch<GovernanceResetPasswordResponse>(
+      `/governance/users/${encodeURIComponent(userId)}/reset-password`,
+      {
+        method: "POST",
+        body: JSON.stringify({ new_password: newPassword }),
+      }
+    );
+  },
+
+  async getGovernanceRoles(signal?: AbortSignal): Promise<GovernanceRoleItem[]> {
+    if (USE_MOCK) {
+      return [
+        {
+          id: "r-admin",
+          name: "admin",
+          description: "系统管理员（全权限）",
+          is_system: true,
+          member_count: 1,
+          capabilities: ["governance:manage", "datasources:manage", "semantic:manage", "trace:view_dev"],
+        },
+        {
+          id: "r-analyst",
+          name: "analyst",
+          description: "数据分析师（授权域查询与受控探索）",
+          is_system: true,
+          member_count: 2,
+          capabilities: ["chat:ask", "chat:unmodeled_query", "semantic:read"],
+        },
+        {
+          id: "r-viewer",
+          name: "viewer",
+          description: "业务查看员（仅授权域只读指标）",
+          is_system: true,
+          member_count: 1,
+          capabilities: ["chat:ask", "semantic:read"],
+        },
+      ];
+    }
+    const resp = await apiFetch<{ items: GovernanceRoleItem[] }>(
+      "/governance/roles",
+      { signal }
+    );
+    return resp.items;
+  },
+
+  async getGovernanceOptions(
+    signal?: AbortSignal
+  ): Promise<GovernanceOptionsResponse> {
+    if (USE_MOCK) {
+      return {
+        domains: [
+          { id: "d-sales", code: "sales", name: "销售分析域", is_active: true, egress_dlp_level: "L1" },
+          { id: "d-omni", code: "omni_retail", name: "全渠道零售域", is_active: true, egress_dlp_level: "L1" },
+        ],
+        datasets: [
+          {
+            id: "ds-sales-orders",
+            code: "dws_sales_orders",
+            name: "销售订单宽表",
+            domain_id: "d-sales",
+            domain_code: "sales",
+            domain_name: "销售分析域",
+            datasource_id: "pg-1",
+            datasource_name: "销售业务库（PG16 只读）",
+            source_schema: "public",
+            source_table: "dws_sales_orders",
+            columns: ["order_id", "pay_date", "region", "city", "category", "gmv_amount", "customer_phone"],
+            is_active: true,
+          },
+        ],
+      };
+    }
+    return apiFetch<GovernanceOptionsResponse>("/governance/options", { signal });
+  },
+
+  async getDomainPermissions(
+    signal?: AbortSignal
+  ): Promise<DomainPermissionItem[]> {
+    if (USE_MOCK) return [];
+    const resp = await apiFetch<{ items: DomainPermissionItem[] }>(
+      "/governance/domain-permissions",
+      { signal }
+    );
+    return resp.items;
+  },
+
+  async upsertDomainPermission(
+    payload: DomainPermissionUpsertPayload
+  ): Promise<DomainPermissionItem> {
+    return apiFetch<DomainPermissionItem>("/governance/domain-permissions", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async batchPutDomainPermissions(
+    items: DomainPermissionUpsertPayload[]
+  ): Promise<DomainPermissionItem[]> {
+    const resp = await apiFetch<{ items: DomainPermissionItem[] }>(
+      "/governance/domain-permissions",
+      {
+        method: "PUT",
+        body: JSON.stringify({ items }),
+      }
+    );
+    return resp.items;
+  },
+
+  async deleteDomainPermission(permissionId: string): Promise<void> {
+    await apiFetch(
+      `/governance/domain-permissions/${encodeURIComponent(permissionId)}`,
+      { method: "DELETE" }
+    );
+  },
+
+  async getRLSPolicies(signal?: AbortSignal): Promise<RLSPolicyItem[]> {
+    if (USE_MOCK) return [];
+    const resp = await apiFetch<{ items: RLSPolicyItem[] }>(
+      "/governance/rls-policies",
+      { signal }
+    );
+    return resp.items;
+  },
+
+  async createRLSPolicy(
+    payload: RLSPolicyCreatePayload
+  ): Promise<RLSPolicyItem> {
+    return apiFetch<RLSPolicyItem>("/governance/rls-policies", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateRLSPolicy(
+    policyId: string,
+    payload: RLSPolicyUpdatePayload
+  ): Promise<RLSPolicyItem> {
+    return apiFetch<RLSPolicyItem>(
+      `/governance/rls-policies/${encodeURIComponent(policyId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  async deleteRLSPolicy(policyId: string): Promise<void> {
+    await apiFetch(
+      `/governance/rls-policies/${encodeURIComponent(policyId)}`,
+      { method: "DELETE" }
+    );
+  },
+
+  async getCLSPolicies(signal?: AbortSignal): Promise<CLSPolicyItem[]> {
+    if (USE_MOCK) return [];
+    const resp = await apiFetch<{ items: CLSPolicyItem[] }>(
+      "/governance/cls-policies",
+      { signal }
+    );
+    return resp.items;
+  },
+
+  async createCLSPolicy(
+    payload: CLSPolicyCreatePayload
+  ): Promise<CLSPolicyItem> {
+    return apiFetch<CLSPolicyItem>("/governance/cls-policies", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateCLSPolicy(
+    policyId: string,
+    payload: CLSPolicyUpdatePayload
+  ): Promise<CLSPolicyItem> {
+    return apiFetch<CLSPolicyItem>(
+      `/governance/cls-policies/${encodeURIComponent(policyId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  async deleteCLSPolicy(policyId: string): Promise<void> {
+    await apiFetch(
+      `/governance/cls-policies/${encodeURIComponent(policyId)}`,
+      { method: "DELETE" }
+    );
+  },
+
+  async previewEffectiveAccess(payload: {
+    user_id: string;
+    dataset_id?: string;
+    domain_id?: string;
+    table_ref?: string;
+  }): Promise<EffectiveAccessPreviewResponse> {
+    if (USE_MOCK) {
+      return {
+        user_id: payload.user_id,
+        username: "demo",
+        display_name: "演示用户",
+        is_active: true,
+        roles: ["analyst"],
+        attributes_json: { region: ["华东"] },
+        accessible_domains: [{ id: "d-sales", code: "sales", name: "销售分析域", access: "read" }],
+        target_domain_accessible: true,
+        dataset_id: payload.dataset_id ?? null,
+        dataset_code: "dws_sales_orders",
+        dataset_name: "销售订单宽表",
+        table_ref: "public.dws_sales_orders",
+        dialect: "postgres",
+        sample_sql: "SELECT order_id, region, customer_phone FROM public.dws_sales_orders LIMIT 50",
+        guarded_sql:
+          "SELECT order_id, region, CASE WHEN ... END AS customer_phone FROM public.dws_sales_orders WHERE region IN ('华东') LIMIT 50",
+        fail_closed_triggered: false,
+        applied_rls_policies: ["销售大区行级隔离"],
+        applied_cls_columns: ["customer_phone"],
+        matched_rls_policies: [],
+        column_policies: [],
+        warnings: [],
+        guardrail_error_code: null,
+        guardrail_error_detail: null,
+      };
+    }
+    return apiFetch<EffectiveAccessPreviewResponse>(
+      "/governance/preview-effective-access",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
   },
 };

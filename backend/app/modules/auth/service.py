@@ -6,9 +6,10 @@ import logging
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
 
 from app.core.config import Settings
-from app.core.errors import UnauthorizedError
+from app.core.errors import BadRequestError, UnauthorizedError
 from app.core.security import (
     create_access_token,
     decode_access_token,
@@ -19,11 +20,38 @@ from app.core.security import (
     verify_password,
 )
 from app.db.models.auth import User
+from app.db.models.governance import CLSPolicy, RLSPolicy
 from app.modules.auth.repository import AuthRepository
-from app.modules.auth.schemas import TokenResponse, UserProfile
+from app.modules.auth.schemas import (
+    MyColumnProtectionItem,
+    MyDatasetPermissionSummary,
+    MyDomainAccessItem,
+    MyPermissionsResponse,
+    TokenResponse,
+    UserProfile,
+)
 from app.modules.query_guard.contracts import UserSecurityContext
 
 logger = logging.getLogger("app.auth")
+
+_CLS_SEVERITY: dict[str, int] = {
+    "allow": 0,
+    "mask_partial": 1,
+    "mask_hash": 2,
+    "deny": 3,
+}
+
+_CLS_LABELS: dict[str, str] = {
+    "mask_partial": "部分掩码脱敏",
+    "mask_hash": "哈希脱敏",
+    "deny": "禁访拦截",
+}
+
+
+def _format_attr_value(val: Any) -> str:
+    if isinstance(val, list):
+        return "、".join(str(v) for v in val)
+    return str(val)
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,14 +245,19 @@ class AuthService:
             secret_key=self._settings.jwt_secret_key,
             algorithm=self._settings.jwt_algorithm,
         )
-        return await self.security_context(claims.user_id)
+        return await self.security_context(claims.user_id, sid=claims.sid)
 
-    async def security_context(self, user_id: uuid.UUID) -> UserSecurityContext:
+    async def security_context(
+        self,
+        user_id: uuid.UUID,
+        *,
+        sid: uuid.UUID | None = None,
+    ) -> UserSecurityContext:
         user = await self._repo.get_user_by_id(user_id)
         if user is None or not user.is_active:
             raise UnauthorizedError("User is inactive or missing", code="ACCOUNT_DISABLED")
-        if claims.sid is not None:
-            session_active = await self._repo.is_refresh_token_active(claims.sid, user.id)
+        if sid is not None:
+            session_active = await self._repo.is_refresh_token_active(sid, user.id)
             if not session_active:
                 raise UnauthorizedError(
                     "Session has been revoked; please sign in again",
@@ -248,3 +281,210 @@ class AuthService:
             raise UnauthorizedError("User is inactive or missing", code="ACCOUNT_DISABLED")
         roles = await self._repo.get_user_roles(user.id)
         return await self._build_profile(user, roles)
+
+    async def change_password(
+        self,
+        *,
+        user_id: uuid.UUID,
+        current_password: str,
+        new_password: str,
+    ) -> AuthSessionResult:
+        user = await self._repo.get_user_by_id(user_id)
+        if user is None or not user.is_active:
+            raise UnauthorizedError("User is inactive or missing", code="ACCOUNT_DISABLED")
+
+        if not verify_password(current_password, user.password_hash):
+            logger.warning(
+                "Failed self password change: wrong current password",
+                extra={"user_id": str(user.id)},
+            )
+            raise UnauthorizedError(
+                "Current password is incorrect",
+                code="INVALID_CURRENT_PASSWORD",
+            )
+
+        if new_password == current_password:
+            raise BadRequestError(
+                "New password must be different from current password",
+                code="PASSWORD_UNCHANGED",
+            )
+
+        user.password_hash = hash_password(new_password)
+        revoked_count = await self._repo.revoke_all_user_refresh_tokens(user.id)
+        roles = await self._repo.get_user_roles(user.id)
+        new_session = await self._issue_session(user, roles)
+        await self._repo.commit()
+
+        logger.info(
+            "User changed password and revoked prior sessions",
+            extra={"user_id": str(user.id), "sessions_revoked": revoked_count},
+        )
+        return new_session
+
+    async def get_my_permissions(self, user_id: uuid.UUID) -> MyPermissionsResponse:
+        user = await self._repo.get_user_by_id(user_id)
+        if user is None or not user.is_active:
+            raise UnauthorizedError("User is inactive or missing", code="ACCOUNT_DISABLED")
+
+        roles = await self._repo.get_user_roles(user.id)
+        role_ids = await self._repo.get_user_role_ids(user.id)
+        role_set = {r.lower() for r in roles}
+        is_admin = "admin" in role_set
+        attrs = dict(user.attributes_json or {})
+
+        dom_access_pairs = await self._repo.get_active_domains_with_access(
+            is_admin=is_admin,
+            user_id=user.id,
+            role_ids=role_ids,
+        )
+        domain_ids = [d.id for d, _ in dom_access_pairs]
+        datasets = await self._repo.get_active_datasets_for_domains(domain_ids)
+        dataset_ids = [ds.id for ds in datasets]
+
+        rls_policies = await self._repo.get_applicable_rls_policies(
+            dataset_ids=dataset_ids,
+            user_id=user.id,
+            role_ids=role_ids,
+        )
+        cls_policies = await self._repo.get_applicable_cls_policies(
+            dataset_ids=dataset_ids,
+            user_id=user.id,
+            role_ids=role_ids,
+        )
+
+        rls_by_ds: dict[uuid.UUID, list[RLSPolicy]] = {}
+        for rp in rls_policies:
+            rls_by_ds.setdefault(rp.dataset_id, []).append(rp)
+
+        cls_by_ds: dict[uuid.UUID, list[CLSPolicy]] = {}
+        for cp in cls_policies:
+            cls_by_ds.setdefault(cp.dataset_id, []).append(cp)
+
+        datasets_by_domain: dict[uuid.UUID, list[MyDatasetPermissionSummary]] = {}
+        missing_attr_domains: list[str] = []
+
+        for ds in datasets:
+            ds_rls = rls_by_ds.get(ds.id, [])
+            summaries: list[str] = []
+            has_missing_attr = False
+            any_applied = False
+            any_bypassed = False
+
+            for rp in ds_rls:
+                pred = dict(rp.predicate_json or {})
+                bypass_roles = {str(r).lower() for r in (pred.get("bypass_roles") or [])}
+                if bypass_roles and (role_set & bypass_roles):
+                    any_bypassed = True
+                    continue
+
+                attr_key = str(pred.get("attr_key") or "").strip()
+                if attr_key:
+                    raw_val = attrs.get(attr_key)
+                    if raw_val in (None, [], ""):
+                        has_missing_attr = True
+                        summaries.append(
+                            f"受限保护：该数据集启用了行级权限，但当前账号缺少属性「{attr_key}」，查询将被保护拦截（不返回明细）"
+                        )
+                    else:
+                        any_applied = True
+                        summaries.append(
+                            f"按本人属性「{attr_key}」限定数据范围（当前值：{_format_attr_value(raw_val)}）"
+                        )
+                else:
+                    any_applied = True
+                    summaries.append("按预设业务范围受控过滤")
+
+            if has_missing_attr:
+                row_scope_status: Literal["unrestricted", "filtered", "restricted_missing_attr"] = (
+                    "restricted_missing_attr"
+                )
+            elif any_applied:
+                row_scope_status = "filtered"
+            else:
+                row_scope_status = "unrestricted"
+                if any_bypassed:
+                    summaries.append("当前角色可查看本数据集授权范围内的全量行数据")
+                else:
+                    summaries.append("未配置额外行级限制，按主题域授权范围访问")
+
+            # Merge CLS policies affecting THIS user by highest severity;
+            # never expose policy IDs, SQL templates, mask configs, or other roles/users.
+            eff_cls: dict[str, str] = {}
+            for cp in cls_by_ds.get(ds.id, []):
+                action = str(cp.action)
+                if action not in _CLS_SEVERITY:
+                    action = "mask_partial"
+                col_key = cp.column_name.strip()
+                prev = eff_cls.get(col_key.lower())
+                if prev is None or _CLS_SEVERITY[action] >= _CLS_SEVERITY[prev]:
+                    eff_cls[col_key.lower()] = action
+
+            # Preserve canonical column casing from first matching rule
+            col_casing: dict[str, str] = {}
+            for cp in cls_by_ds.get(ds.id, []):
+                col_casing.setdefault(cp.column_name.strip().lower(), cp.column_name.strip())
+
+            masked_columns: list[MyColumnProtectionItem] = []
+            for lower_col, eff_action in eff_cls.items():
+                if eff_action in ("mask_partial", "mask_hash", "deny"):
+                    typed_action: Literal["mask_partial", "mask_hash", "deny"] = eff_action  # type: ignore[assignment]
+                    masked_columns.append(
+                        MyColumnProtectionItem(
+                            column_name=col_casing[lower_col],
+                            action=typed_action,
+                            label=_CLS_LABELS[eff_action],
+                        )
+                    )
+
+            datasets_by_domain.setdefault(ds.domain_id, []).append(
+                MyDatasetPermissionSummary(
+                    dataset_code=ds.code,
+                    dataset_name=ds.name,
+                    row_scope_status=row_scope_status,
+                    row_scope_summaries=summaries,
+                    has_missing_rls_attr=has_missing_attr,
+                    masked_columns=masked_columns,
+                )
+            )
+            if has_missing_attr:
+                missing_attr_domains.append(ds.name)
+
+        domain_items: list[MyDomainAccessItem] = []
+        for dom, access_level in dom_access_pairs:
+            typed_access: Literal["admin", "manage", "read"] = (
+                "admin"
+                if access_level == "admin"
+                else "manage"
+                if access_level == "manage"
+                else "read"
+            )
+            domain_items.append(
+                MyDomainAccessItem(
+                    id=dom.id,
+                    code=dom.code,
+                    name=dom.name,
+                    access=typed_access,
+                    datasets=datasets_by_domain.get(dom.id, []),
+                )
+            )
+
+        summary_warnings: list[str] = []
+        if not domain_items:
+            summary_warnings.append("当前账号暂未获得任何主题域访问授权，请联系管理员配置。")
+        if missing_attr_domains:
+            summary_warnings.append(
+                f"部分数据集（{'、'.join(dict.fromkeys(missing_attr_domains))}）因缺少对应行级属性处于受限保护状态，请联系管理员补齐属性。"
+            )
+
+        return MyPermissionsResponse(
+            user_id=user.id,
+            username=user.username,
+            display_name=user.display_name,
+            email=user.email,
+            roles=roles,
+            is_admin=is_admin,
+            attributes_json=attrs,
+            capabilities=compute_role_capabilities(roles),
+            domains=domain_items,
+            summary_warnings=summary_warnings,
+        )

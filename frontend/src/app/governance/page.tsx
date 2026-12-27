@@ -2,7 +2,9 @@
 
 import * as React from "react";
 import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
+  ArrowRight,
   Eye,
   KeyRound,
   Layers,
@@ -11,25 +13,18 @@ import {
   Search,
   Shield,
   ShieldOff,
-  Users,
   Zap,
 } from "lucide-react";
 import { useApp } from "@/components/providers/app-provider";
 import { Button } from "@/components/ui/button";
 import { TrustBadge } from "@/components/shared/trust-badge";
-import { UsersTab } from "@/components/governance/users-tab";
 import { DomainPermsTab } from "@/components/governance/domain-perms-tab";
 import {
   CLSPoliciesTab,
   RLSPoliciesTab,
 } from "@/components/governance/policies-tab";
 import { AccessPreviewDrawer } from "@/components/governance/access-preview-drawer";
-import {
-  api,
-  getSessionEpoch,
-  isAbortError,
-  USE_MOCK,
-} from "@/lib/api";
+import { api, getSessionEpoch, isAbortError, USE_MOCK } from "@/lib/api";
 import { formatSafeErrorForUser, isAdminUser } from "@/lib/authz";
 import { cn } from "@/lib/utils";
 import type {
@@ -44,7 +39,9 @@ import type {
   TraceStatus,
 } from "@/types/contracts";
 
-type GovTab = "users" | "domains" | "rls" | "cls" | "traces";
+type GovTab = "domains" | "rls" | "cls" | "traces";
+
+const VALID_TABS: readonly GovTab[] = ["domains", "rls", "cls", "traces"];
 
 function traceStatusBadge(status: TraceStatus, label: string) {
   if (status === "recompute")
@@ -56,13 +53,33 @@ function traceStatusBadge(status: TraceStatus, label: string) {
   return <TrustBadge variant="rose">🛡 {label}</TrustBadge>;
 }
 
-export default function GovernancePage() {
+function GovernancePageInner() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const tabParam = searchParams.get("tab");
+
   const { user, canViewDevTrace, traces, upsertTrace, openTraceDrawer } =
     useApp();
   const isAdmin = isAdminUser(user);
 
-  const [activeTab, setActiveTab] = React.useState<GovTab>("users");
+  const [activeTab, setActiveTab] = React.useState<GovTab>(() => {
+    if (tabParam && VALID_TABS.includes(tabParam as GovTab)) {
+      return tabParam as GovTab;
+    }
+    return "domains";
+  });
   const [reloadTick, setReloadTick] = React.useState(0);
+
+  // Legacy compatibility: redirect /governance?tab=users to standalone /users page
+  React.useEffect(() => {
+    if (tabParam === "users") {
+      router.replace("/users");
+      return;
+    }
+    if (tabParam && VALID_TABS.includes(tabParam as GovTab)) {
+      setActiveTab(tabParam as GovTab);
+    }
+  }, [tabParam, router]);
 
   // Governance data state
   const [govUsers, setGovUsers] = React.useState<GovernanceUserItem[]>([]);
@@ -76,13 +93,6 @@ export default function GovernancePage() {
   const [clsPolicies, setClsPolicies] = React.useState<CLSPolicyItem[]>([]);
   const [govLoading, setGovLoading] = React.useState(true);
   const [govError, setGovError] = React.useState<string | null>(null);
-
-  // User filters
-  const [userKeyword, setUserKeyword] = React.useState("");
-  const [userRoleFilter, setUserRoleFilter] = React.useState("");
-  const [userStatusFilter, setUserStatusFilter] = React.useState<
-    "all" | "active" | "inactive"
-  >("all");
 
   // Preview drawer
   const [previewOpen, setPreviewOpen] = React.useState(false);
@@ -101,7 +111,7 @@ export default function GovernancePage() {
 
   // Load RBAC/ABAC governance resources (admin only)
   React.useEffect(() => {
-    if (!isAdmin) {
+    if (!isAdmin || tabParam === "users") {
       setGovLoading(false);
       return;
     }
@@ -112,12 +122,6 @@ export default function GovernancePage() {
     setGovError(null);
     Promise.all([
       api.getGovernanceUsers({
-        keyword: userKeyword.trim() || undefined,
-        role: userRoleFilter || undefined,
-        is_active:
-          userStatusFilter === "all"
-            ? undefined
-            : userStatusFilter === "active",
         page_size: 100,
         signal: controller.signal,
       }),
@@ -156,19 +160,13 @@ export default function GovernancePage() {
       cancelled = true;
       controller.abort();
     };
-  }, [
-    canViewDevTrace,
-    isAdmin,
-    reloadTick,
-    userKeyword,
-    userRoleFilter,
-    userStatusFilter,
-    user?.id,
-  ]);
+  }, [canViewDevTrace, isAdmin, reloadTick, tabParam, user?.id]);
 
-  // Load Audit traces (when on traces tab or initial)
+  // Load Audit traces (when on traces tab)
   React.useEffect(() => {
-    if (USE_MOCK || !isAdmin || activeTab !== "traces") return;
+    if (USE_MOCK || !isAdmin || activeTab !== "traces" || tabParam === "users") {
+      return;
+    }
     let cancelled = false;
     const reqEpoch = getSessionEpoch();
     const controller = new AbortController();
@@ -204,7 +202,7 @@ export default function GovernancePage() {
       cancelled = true;
       controller.abort();
     };
-  }, [activeTab, canViewDevTrace, isAdmin, upsertTrace, user?.id]);
+  }, [activeTab, canViewDevTrace, isAdmin, tabParam, upsertTrace, user?.id]);
 
   const traceList = React.useMemo(() => {
     const source = USE_MOCK ? Object.values(traces) : liveTraces;
@@ -220,6 +218,16 @@ export default function GovernancePage() {
     });
   }, [liveTraces, statusFilter, traceKeyword, traces]);
 
+  // Brief transition state while redirecting legacy ?tab=users
+  if (tabParam === "users") {
+    return (
+      <div className="flex flex-1 items-center justify-center gap-2 text-[13px] text-cb-text-3">
+        <Loader2 className="h-4 w-4 animate-spin text-cb-primary" />
+        正在前往用户管理...
+      </div>
+    );
+  }
+
   // Friendly 403 screen for non-admin direct navigation
   if (!isAdmin) {
     return (
@@ -229,12 +237,12 @@ export default function GovernancePage() {
             <ShieldOff className="h-6 w-6" />
           </div>
           <h1 className="text-[17px] font-bold text-cb-text">
-            无权限访问企业权限治理台
+            无权限访问权限与审计
           </h1>
           <p className="mt-2 text-[13px] leading-relaxed text-cb-text-3">
             当前账号（{user?.display_name ?? "未登录"}，角色：
             {(user?.roles ?? []).join(", ") || "无"}）不是系统管理员（admin）。
-            用户管理、主题域授权与 RLS/CLS 策略配置仅限管理员操作。
+            主题域授权、RLS/CLS 策略与审计链路追踪仅限管理员操作。
           </p>
           <div className="mt-5 flex justify-center gap-2">
             <Button asChild size="sm">
@@ -255,7 +263,6 @@ export default function GovernancePage() {
     icon: React.ComponentType<{ className?: string }>;
     count?: number;
   }[] = [
-    { id: "users", label: "用户与属性管理", icon: Users, count: govUsers.length },
     {
       id: "domains",
       label: "主题域授权",
@@ -280,20 +287,28 @@ export default function GovernancePage() {
           <div>
             <h1 className="flex items-center gap-2 text-[19px] font-bold tracking-tight text-cb-text">
               <KeyRound className="h-5 w-5 text-cb-indigo" />
-              企业权限治理台（RBAC / ABAC / RLS / CLS）
+              权限与审计（授权 / RLS / CLS / 链路追踪）
             </h1>
             <p className="mt-1 text-[13px] text-cb-text-3">
-              统一管理账号启停、角色分配、行权属性、主题域授权与 sqlglot AST 安全策略，所有变更实时生效并自动撤销受影响会话。
+              统一配置主题域授权、sqlglot AST 行级/列级安全策略、权限仿真预览与查询审计链路追踪。
             </p>
           </div>
-          <Button
-            variant="trace"
-            size="sm"
-            onClick={() => openPreviewFor(govUsers[0]?.id)}
-          >
-            <Eye className="h-3.5 w-3.5" />
-            权限生效仿真预览
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button asChild variant="outline" size="sm">
+              <Link href="/users">
+                前往用户管理
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Link>
+            </Button>
+            <Button
+              variant="trace"
+              size="sm"
+              onClick={() => openPreviewFor(govUsers[0]?.id)}
+            >
+              <Eye className="h-3.5 w-3.5" />
+              权限仿真预览
+            </Button>
+          </div>
         </div>
 
         {/* Navigation Tabs */}
@@ -341,25 +356,10 @@ export default function GovernancePage() {
         {govLoading && activeTab !== "traces" ? (
           <div className="flex items-center justify-center gap-2 rounded-xl border border-cb-border bg-cb-surface py-16 text-[13px] text-cb-text-3">
             <Loader2 className="h-4 w-4 animate-spin text-cb-primary" />
-            正在加载权限治理配置...
+            正在加载权限策略配置...
           </div>
         ) : (
           <>
-            {activeTab === "users" && (
-              <UsersTab
-                users={govUsers}
-                roles={roles}
-                keyword={userKeyword}
-                roleFilter={userRoleFilter}
-                statusFilter={userStatusFilter}
-                onKeywordChange={setUserKeyword}
-                onRoleFilterChange={setUserRoleFilter}
-                onStatusFilterChange={setUserStatusFilter}
-                onReload={triggerReload}
-                onPreviewUser={(uid) => openPreviewFor(uid)}
-              />
-            )}
-
             {activeTab === "domains" && (
               <DomainPermsTab
                 domains={domains}
@@ -541,5 +541,20 @@ export default function GovernancePage() {
         initialUserId={previewUserId}
       />
     </div>
+  );
+}
+
+export default function GovernancePage() {
+  return (
+    <React.Suspense
+      fallback={
+        <div className="flex flex-1 items-center justify-center gap-2 text-[13px] text-cb-text-3">
+          <Loader2 className="h-4 w-4 animate-spin text-cb-primary" />
+          正在加载权限与审计...
+        </div>
+      }
+    >
+      <GovernancePageInner />
+    </React.Suspense>
   );
 }

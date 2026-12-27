@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class LoginRequest(BaseModel):
@@ -16,6 +16,26 @@ class LoginRequest(BaseModel):
 
     username: str = Field(min_length=1, max_length=255, description="Username or email address")
     password: str = Field(min_length=1, max_length=256, repr=False)
+
+
+class ChangePasswordRequest(BaseModel):
+    """Self-service password change payload for the currently authenticated user."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: str = Field(min_length=1, max_length=256, repr=False)
+    new_password: str = Field(min_length=8, max_length=256, repr=False)
+
+    @field_validator("new_password")
+    @classmethod
+    def _validate_new_password_complexity(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("新密码不能为空或纯空白字符")
+        has_letter = any(ch.isalpha() for ch in v)
+        has_digit_or_symbol = any(not ch.isalpha() and not ch.isspace() for ch in v)
+        if not (has_letter and has_digit_or_symbol):
+            raise ValueError("新密码需至少 8 位，且同时包含字母与数字或符号")
+        return v
 
 
 class UserProfile(BaseModel):
@@ -32,6 +52,50 @@ class UserProfile(BaseModel):
     allowed_domain_codes: list[str] = Field(default_factory=list)
     capabilities: list[str] = Field(default_factory=list)
     last_login_at: datetime | None = None
+
+
+class MyColumnProtectionItem(BaseModel):
+    """Redacted column-level protection summary visible to the current user."""
+
+    column_name: str
+    action: Literal["mask_partial", "mask_hash", "deny"]
+    label: str
+
+
+class MyDatasetPermissionSummary(BaseModel):
+    """Self-scoped RLS/CLS summary for an authorized dataset (no SQL or policy IDs)."""
+
+    dataset_code: str
+    dataset_name: str
+    row_scope_status: Literal["unrestricted", "filtered", "restricted_missing_attr"]
+    row_scope_summaries: list[str] = Field(default_factory=list)
+    has_missing_rls_attr: bool = False
+    masked_columns: list[MyColumnProtectionItem] = Field(default_factory=list)
+
+
+class MyDomainAccessItem(BaseModel):
+    """Authorized domain and its dataset permission summaries for the current user."""
+
+    id: uuid.UUID
+    code: str
+    name: str
+    access: Literal["admin", "manage", "read"]
+    datasets: list[MyDatasetPermissionSummary] = Field(default_factory=list)
+
+
+class MyPermissionsResponse(BaseModel):
+    """Read-only self-scoped data permission view returned by GET /api/v1/auth/me/permissions."""
+
+    user_id: uuid.UUID
+    username: str
+    display_name: str
+    email: str
+    roles: list[str] = Field(default_factory=list)
+    is_admin: bool = False
+    attributes_json: dict[str, Any] = Field(default_factory=dict)
+    capabilities: list[str] = Field(default_factory=list)
+    domains: list[MyDomainAccessItem] = Field(default_factory=list)
+    summary_warnings: list[str] = Field(default_factory=list)
 
 
 class TokenResponse(BaseModel):

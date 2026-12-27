@@ -941,7 +941,7 @@ export const api = {
   // --- Chat SSE Ask (/api/v1/chat/sessions/{id}/ask) ---
   async *streamAsk(params: {
     sessionId: string;
-    domain: DomainKey;
+    domain: DomainKey | string;
     question: string;
     datasourceId?: string | null;
     anchoredTable?: string | null;

@@ -52,6 +52,7 @@ import type {
   Alternative,
   DomainKey,
   RecomputeResponse,
+  SemanticDomainItem,
   SemanticQuerySpec,
   TraceStep,
   Track1DimKey,
@@ -160,7 +161,8 @@ export function ChatWorkbench() {
     toast,
   } = useApp();
 
-  const [domain, setDomain] = React.useState<DomainKey>("sales");
+  const [domain, setDomain] = React.useState<string>("sales");
+  const [liveDomains, setLiveDomains] = React.useState<SemanticDomainItem[]>([]);
   const [datasourceId, setDatasourceId] = React.useState<string | null>(null);
   const [anchoredTable, setAnchoredTable] = React.useState<string | null>(null);
   const [liveSessionId, setLiveSessionId] = React.useState<string | null>(
@@ -210,13 +212,47 @@ export function ChatWorkbench() {
     };
   }, []);
 
+  React.useEffect(() => {
+    if (USE_MOCK || !user?.id) {
+      setLiveDomains([]);
+      return;
+    }
+    const controller = new AbortController();
+    const reqEpoch = getSessionEpoch();
+    api
+      .getSemanticDomains(controller.signal)
+      .then((list) => {
+        if (controller.signal.aborted || reqEpoch !== getSessionEpoch()) return;
+        setLiveDomains(list);
+        const paramDom = searchParams.get("domain");
+        setDomain((prev) => {
+          if (paramDom && list.some((d) => d.code === paramDom)) return paramDom;
+          if (list.some((d) => d.code === prev)) return prev;
+          return list[0]?.code ?? prev;
+        });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted && reqEpoch === getSessionEpoch()) {
+          setLiveDomains([]);
+        }
+      });
+    return () => controller.abort();
+  }, [searchParams, user?.id]);
+
+  const activeLiveDomain = React.useMemo(
+    () => (USE_MOCK ? undefined : liveDomains.find((d) => d.code === domain)),
+    [domain, liveDomains]
+  );
+  const currentDomain = DOMAINS[domain as DomainKey] ?? DOMAINS.sales;
+  const currentDomainName = activeLiveDomain?.name ?? currentDomain.name;
+
   const ensureSessionId = React.useCallback(
     async (reqEpoch: number, signal: AbortSignal, source?: string | null): Promise<string | null> => {
       if (USE_MOCK) return "sess-demo-001";
       if (liveSessionId) return liveSessionId;
       const created = await api.createChatSession(
         {
-          title: source ? "指定数据源问数" : `${DOMAINS[domain].name} 会话`,
+          title: source ? "指定数据源问数" : `${currentDomainName} 会话`,
           domain: source ? undefined : domain,
         },
         signal
@@ -227,7 +263,7 @@ export function ChatWorkbench() {
       setLiveSessionId(created.id);
       return created.id;
     },
-    [domain, liveSessionId]
+    [currentDomainName, domain, liveSessionId]
   );
 
   const handleTrack1Recompute = React.useCallback(
@@ -255,7 +291,7 @@ export function ChatWorkbench() {
           dim: nextDim,
         });
         const res = await api.recomputeTrack1({
-          domain,
+          domain: (domain in DOMAINS ? domain : "sales") as DomainKey,
           metric: nextMetric,
           range: nextRange,
           exclude: nextExclude,
@@ -282,7 +318,7 @@ export function ChatWorkbench() {
       question: string,
       opts?: {
         simulateError?: boolean;
-        overrideDomain?: DomainKey;
+        overrideDomain?: string;
         datasourceId?: string | null;
         overrideTable?: string | null;
         datasetRef?: string | null;
@@ -534,7 +570,7 @@ export function ChatWorkbench() {
 
   // Sync URL query params (?domain=&table=&q=) from Explorer / Semantic Layer links
   React.useEffect(() => {
-    const domParam = searchParams.get("domain") as DomainKey | null;
+    const domParam = searchParams.get("domain");
     const source = searchParams.get("datasource_id");
     const tblParam = searchParams.get("table");
     const qParam = searchParams.get("q");
@@ -542,7 +578,8 @@ export function ChatWorkbench() {
     if (sig === "|||" || initializedQueryRef.current === sig) return;
     initializedQueryRef.current = sig;
 
-    const nextDom = domParam && DOMAINS[domParam] ? domParam : undefined;
+    const nextDom =
+      domParam && (domParam in DOMAINS || !USE_MOCK) ? domParam : undefined;
     if (nextDom) setDomain(nextDom);
     setDatasourceId(source);
     setAnchoredTable(tblParam);
@@ -574,15 +611,13 @@ export function ChatWorkbench() {
     }
   }, [user?.id]);
 
-  const currentDomain = DOMAINS[domain];
-
   const resetDemoSession = () => {
     askAbortRef.current?.abort();
     setIsStreaming(false);
     setLiveMessages([]);
     setAnchoredTable(null);
     setDatasourceId(null);
-    setDomain("sales");
+    setDomain(USE_MOCK ? "sales" : liveDomains[0]?.code ?? "sales");
     setFeedbackState("none");
     if (!USE_MOCK) setLiveSessionId(null);
     if (USE_MOCK) {
@@ -605,40 +640,79 @@ export function ChatWorkbench() {
         <div>
           <div className="mb-2 flex items-center justify-between text-[11.5px] font-semibold text-cb-text-3">
             <span>主题域切换</span>
-            <span className="text-[11px] text-cb-text-4">3 个可用</span>
+            <span className="text-[11px] text-cb-text-4">
+              {!USE_MOCK && liveDomains.length > 0
+                ? `${liveDomains.length} 个可用`
+                : "3 个可用"}
+            </span>
           </div>
-          {(Object.keys(DOMAINS) as DomainKey[]).map((key) => {
-            const d = DOMAINS[key];
-            const active = !datasourceId && domain === key;
-            return (
-              <button
-                key={key}
-                type="button"
-                onClick={() => {
-                  setDatasourceId(null);
-                  setAnchoredTable(null);
-                  setDomain(key);
-                  toast(`已切换至「${d.name}」`);
-                }}
-                className={cn(
-                  "mb-1.5 flex w-full flex-col gap-1 rounded-[9px] border px-2.5 py-2 text-left transition",
-                  active
-                    ? "border-cb-primary bg-[#F5F9FF] shadow-[0_0_0_2px_rgba(29,78,216,0.08)]"
-                    : "border-cb-border bg-cb-surface hover:border-cb-border-strong hover:bg-cb-bg"
-                )}
-              >
-                <div className="flex items-center justify-between gap-1.5">
-                  <span className="text-[13px] font-semibold text-cb-text">
-                    {d.name}
-                  </span>
-                  <TrustBadge variant={d.shortStatusVariant}>
-                    {d.shortStatus}
-                  </TrustBadge>
-                </div>
-                <span className="text-[11px] text-cb-text-3">{d.meta}</span>
-              </button>
-            );
-          })}
+          {!USE_MOCK && liveDomains.length > 0
+            ? liveDomains.map((d) => {
+                const active = !datasourceId && domain === d.code;
+                return (
+                  <button
+                    key={d.id}
+                    type="button"
+                    onClick={() => {
+                      setDatasourceId(null);
+                      setAnchoredTable(null);
+                      setDomain(d.code);
+                      setLiveSessionId(null);
+                      toast(`已切换至「${d.name}」`);
+                    }}
+                    className={cn(
+                      "mb-1.5 flex w-full flex-col gap-1 rounded-[9px] border px-2.5 py-2 text-left transition",
+                      active
+                        ? "border-cb-primary bg-[#F5F9FF] shadow-[0_0_0_2px_rgba(29,78,216,0.08)]"
+                        : "border-cb-border bg-cb-surface hover:border-cb-border-strong hover:bg-cb-bg"
+                    )}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="text-[13px] font-semibold text-cb-text">
+                        {d.name}
+                      </span>
+                      <TrustBadge variant={d.no_egress ? "amber" : "emerald"}>
+                        {d.no_egress ? "本地" : "已建模"}
+                      </TrustBadge>
+                    </div>
+                    <span className="line-clamp-2 text-[11px] text-cb-text-3">
+                      {d.description || d.code}
+                    </span>
+                  </button>
+                );
+              })
+            : (Object.keys(DOMAINS) as DomainKey[]).map((key) => {
+                const d = DOMAINS[key];
+                const active = !datasourceId && domain === key;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => {
+                      setDatasourceId(null);
+                      setAnchoredTable(null);
+                      setDomain(key);
+                      toast(`已切换至「${d.name}」`);
+                    }}
+                    className={cn(
+                      "mb-1.5 flex w-full flex-col gap-1 rounded-[9px] border px-2.5 py-2 text-left transition",
+                      active
+                        ? "border-cb-primary bg-[#F5F9FF] shadow-[0_0_0_2px_rgba(29,78,216,0.08)]"
+                        : "border-cb-border bg-cb-surface hover:border-cb-border-strong hover:bg-cb-bg"
+                    )}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="text-[13px] font-semibold text-cb-text">
+                        {d.name}
+                      </span>
+                      <TrustBadge variant={d.shortStatusVariant}>
+                        {d.shortStatus}
+                      </TrustBadge>
+                    </div>
+                    <span className="text-[11px] text-cb-text-3">{d.meta}</span>
+                  </button>
+                );
+              })}
         </div>
 
         <div>
@@ -690,23 +764,25 @@ export function ChatWorkbench() {
           )}
         </div>
 
-        <div>
-          <div className="mb-2 text-[11.5px] font-semibold text-cb-text-3">
-            推荐问法（点击体验流式出数）
+        {(activeLiveDomain ? [] : currentDomain.prompts).length > 0 && (
+          <div>
+            <div className="mb-2 text-[11.5px] font-semibold text-cb-text-3">
+              推荐问法（点击体验流式出数）
+            </div>
+            <div className="flex flex-col gap-1.5">
+              {currentDomain.prompts.map((prompt) => (
+                <button
+                  key={prompt}
+                  type="button"
+                  onClick={() => runLiveAsk(prompt)}
+                  className="w-full rounded-[7px] border border-dashed border-cb-border-strong bg-cb-surface px-2.5 py-2 text-left text-[12px] leading-[1.4] text-cb-text-2 transition hover:border-solid hover:border-cb-primary hover:bg-cb-primary-soft hover:text-cb-primary"
+                >
+                  {prompt}
+                </button>
+              ))}
+            </div>
           </div>
-          <div className="flex flex-col gap-1.5">
-            {currentDomain.prompts.map((prompt) => (
-              <button
-                key={prompt}
-                type="button"
-                onClick={() => runLiveAsk(prompt)}
-                className="w-full rounded-[7px] border border-dashed border-cb-border-strong bg-cb-surface px-2.5 py-2 text-left text-[12px] leading-[1.4] text-cb-text-2 transition hover:border-solid hover:border-cb-primary hover:bg-cb-primary-soft hover:text-cb-primary"
-              >
-                {prompt}
-              </button>
-            ))}
-          </div>
-        </div>
+        )}
       </aside>
 
       {/* Main Chat Area */}
@@ -714,7 +790,18 @@ export function ChatWorkbench() {
         {/* Top Context Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cb-border bg-cb-surface px-5 py-2 text-[12.5px]">
           <div className="flex flex-wrap items-center gap-2">
-            {!datasourceId && (
+            {!datasourceId && activeLiveDomain ? (
+              <>
+                <span className="font-bold text-cb-text">{activeLiveDomain.name}</span>
+                <TrustBadge variant="slate">{activeLiveDomain.code}</TrustBadge>
+                <TrustBadge variant={activeLiveDomain.no_egress ? "amber" : "emerald"}>
+                  <Shield className="h-3 w-3" />
+                  {activeLiveDomain.no_egress
+                    ? "no_egress 本地防出网"
+                    : `DLP ${activeLiveDomain.egress_dlp_level} · 明细不出网`}
+                </TrustBadge>
+              </>
+            ) : !datasourceId ? (
               <>
                 <span className="font-bold text-cb-text">{currentDomain.name}</span>
                 <TrustBadge variant={currentDomain.coverageVariant}>
@@ -728,7 +815,7 @@ export function ChatWorkbench() {
                   {currentDomain.summaryPolicyBadge}
                 </TrustBadge>
               </>
-            )}
+            ) : null}
             {datasourceId && (
               <button
                 type="button"
@@ -1245,7 +1332,7 @@ export function ChatWorkbench() {
                   }
                 }}
                 rows={1}
-                placeholder={`向「${currentDomain.name}」提问（Enter 发送，Shift+Enter 换行）...`}
+                placeholder={`向「${currentDomainName}」提问（Enter 发送，Shift+Enter 换行）...`}
                 className="max-h-24 min-h-[24px] flex-1 resize-none bg-transparent text-[13.5px] leading-[1.5] outline-none"
               />
               <Button

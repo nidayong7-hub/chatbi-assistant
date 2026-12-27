@@ -30,6 +30,52 @@ export function canAccessDevTrace(user: UserProfile | null): boolean {
   return user.roles.some((r) => DEV_TRACE_ROLES.has(r.toLowerCase()));
 }
 
+export function isAdminUser(user: UserProfile | null): boolean {
+  if (!user || !Array.isArray(user.roles)) return false;
+  return user.roles.some((r) => r.toLowerCase() === "admin");
+}
+
+export function isViewerOnlyUser(user: UserProfile | null): boolean {
+  if (!user || !Array.isArray(user.roles) || user.roles.length === 0) {
+    return true;
+  }
+  const lower = user.roles.map((r) => r.toLowerCase());
+  return lower.includes("viewer") && !lower.some((r) =>
+    ["admin", "analyst", "data_steward", "developer"].includes(r)
+  );
+}
+
+const ROLE_LABEL_MAP: Record<string, string> = {
+  admin: "管理员",
+  analyst: "分析师",
+  viewer: "查看员",
+  data_steward: "数据管家",
+  developer: "研发",
+  regional_manager: "大区经理",
+};
+
+export function roleDisplayLabel(role: string): string {
+  return ROLE_LABEL_MAP[role.toLowerCase()] ?? role;
+}
+
+export function formatActiveRlsBadge(user: UserProfile | null): string {
+  if (!user) return "未登录";
+  if (isAdminUser(user)) return "全大区可见 · 治理台";
+  const attrs = user.attributes_json ?? {};
+  const region = attrs.region ?? attrs.region_name;
+  if (Array.isArray(region) && region.length > 0) {
+    return `${region.join("/")} · RLS 生效`;
+  }
+  if (typeof region === "string" && region.trim()) {
+    return `${region.trim()} · RLS 生效`;
+  }
+  const dept = attrs.dept ?? attrs.department;
+  if (typeof dept === "string" && dept.trim()) {
+    return `部门:${dept.trim()} · 缺 region (Fail-Closed)`;
+  }
+  return "未配置大区 · Fail-Closed";
+}
+
 // Strict ALLOWLIST of pure business KV labels permitted for non-privileged roles.
 // Any key NOT present in this set is dropped unconditionally (fail-closed).
 const BUSINESS_KV_ALLOWLIST = new Set<string>([

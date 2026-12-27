@@ -48,6 +48,7 @@ class AccessTokenPayload:
     roles: tuple[str, ...]
     jti: str
     expires_at: datetime
+    sid: uuid.UUID | None = None
 
 
 def create_access_token(
@@ -57,6 +58,7 @@ def create_access_token(
     secret_key: str,
     algorithm: str = "HS256",
     expires_minutes: int = 15,
+    sid: uuid.UUID | None = None,
 ) -> tuple[str, int]:
     """Create a signed short-lived Access JWT. Returns (token, expires_in_seconds)."""
     now = datetime.now(tz=UTC)
@@ -70,6 +72,8 @@ def create_access_token(
         "iat": int(now.timestamp()),
         "exp": int(exp.timestamp()),
     }
+    if sid is not None:
+        payload["sid"] = str(sid)
     token = jwt.encode(payload, secret_key, algorithm=algorithm)
     return token, expires_in
 
@@ -101,6 +105,14 @@ def decode_access_token(
     except (ValueError, KeyError) as exc:
         raise UnauthorizedError("Invalid token subject", code="INVALID_TOKEN") from exc
 
+    raw_sid = payload.get("sid")
+    sid: uuid.UUID | None = None
+    if raw_sid is not None:
+        try:
+            sid = uuid.UUID(str(raw_sid))
+        except (ValueError, TypeError) as exc:
+            raise UnauthorizedError("Invalid token session id", code="INVALID_TOKEN") from exc
+
     raw_roles = payload.get("roles", [])
     roles = tuple(str(r) for r in raw_roles) if isinstance(raw_roles, list) else ()
     expires_at = datetime.fromtimestamp(int(payload["exp"]), tz=UTC)
@@ -109,6 +121,7 @@ def decode_access_token(
         roles=roles,
         jti=str(payload["jti"]),
         expires_at=expires_at,
+        sid=sid,
     )
 
 

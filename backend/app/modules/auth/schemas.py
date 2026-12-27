@@ -28,6 +28,9 @@ class UserProfile(BaseModel):
     is_active: bool
     roles: list[str] = Field(default_factory=list)
     attributes_json: dict[str, Any] = Field(default_factory=dict)
+    allowed_domain_ids: list[uuid.UUID] = Field(default_factory=list)
+    allowed_domain_codes: list[str] = Field(default_factory=list)
+    capabilities: list[str] = Field(default_factory=list)
     last_login_at: datetime | None = None
 
 

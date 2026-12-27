@@ -40,6 +40,32 @@ def _ensure_utc(dt: datetime) -> datetime:
     return dt.astimezone(UTC)
 
 
+def compute_role_capabilities(roles: list[str] | tuple[str, ...]) -> list[str]:
+    """Derive deterministic UI/API capability codes from canonical role names."""
+    role_set = {r.lower() for r in roles}
+    caps: set[str] = {"chat:ask", "semantic:read", "explorer:read_registered"}
+    if "admin" in role_set:
+        caps.update(
+            {
+                "governance:manage",
+                "datasources:manage",
+                "semantic:manage",
+                "explorer:browse_raw",
+                "chat:unmodeled_query",
+                "trace:view_dev",
+            }
+        )
+    if "analyst" in role_set:
+        caps.update({"semantic:edit_authorized"})
+        if "viewer" not in role_set:
+            caps.add("chat:unmodeled_query")
+    if "data_steward" in role_set:
+        caps.update({"semantic:edit_authorized"})
+    if role_set & {"developer", "engineer", "security_auditor", "auditor"}:
+        caps.add("trace:view_dev")
+    return sorted(caps)
+
+
 class AuthService:
     """Handles password login, refresh token rotation, logout, and security context building."""
 
@@ -48,7 +74,13 @@ class AuthService:
         self._settings = settings
 
     @staticmethod
-    def _to_profile(user: User, roles: list[str]) -> UserProfile:
+    def _to_profile(
+        user: User,
+        roles: list[str],
+        *,
+        allowed_domain_ids: list[uuid.UUID] | None = None,
+        allowed_domain_codes: list[str] | None = None,
+    ) -> UserProfile:
         return UserProfile(
             id=user.id,
             email=user.email,
@@ -57,31 +89,54 @@ class AuthService:
             is_active=user.is_active,
             roles=roles,
             attributes_json=dict(user.attributes_json or {}),
+            allowed_domain_ids=list(allowed_domain_ids or []),
+            allowed_domain_codes=list(allowed_domain_codes or []),
+            capabilities=compute_role_capabilities(roles),
             last_login_at=user.last_login_at,
         )
 
+    async def _build_profile(self, user: User, roles: list[str]) -> UserProfile:
+        is_admin = "admin" in roles
+        if is_admin:
+            domain_ids = await self._repo.get_all_active_domain_ids()
+        else:
+            role_ids = await self._repo.get_user_role_ids(user.id)
+            domain_ids = await self._repo.get_allowed_domain_ids(user.id, role_ids)
+        domain_codes = await self._repo.get_allowed_domain_codes(
+            is_admin=is_admin,
+            allowed_domain_ids=domain_ids,
+        )
+        return self._to_profile(
+            user,
+            roles,
+            allowed_domain_ids=domain_ids,
+            allowed_domain_codes=domain_codes,
+        )
+
     async def _issue_session(self, user: User, roles: list[str]) -> AuthSessionResult:
+        raw_refresh = generate_refresh_token()
+        refresh_expires_at = datetime.now(tz=UTC) + timedelta(
+            days=self._settings.refresh_token_expire_days
+        )
+        refresh_record = await self._repo.save_refresh_token(
+            user_id=user.id,
+            token_hash=hash_refresh_token(raw_refresh),
+            expires_at=refresh_expires_at,
+        )
         access_token, expires_in = create_access_token(
             user_id=user.id,
             roles=roles,
             secret_key=self._settings.jwt_secret_key,
             algorithm=self._settings.jwt_algorithm,
             expires_minutes=self._settings.access_token_expire_minutes,
+            sid=refresh_record.id,
         )
-        raw_refresh = generate_refresh_token()
-        refresh_expires_at = datetime.now(tz=UTC) + timedelta(
-            days=self._settings.refresh_token_expire_days
-        )
-        await self._repo.save_refresh_token(
-            user_id=user.id,
-            token_hash=hash_refresh_token(raw_refresh),
-            expires_at=refresh_expires_at,
-        )
+        profile = await self._build_profile(user, roles)
         return AuthSessionResult(
             response=TokenResponse(
                 access_token=access_token,
                 expires_in=expires_in,
-                user=self._to_profile(user, roles),
+                user=profile,
             ),
             refresh_token=raw_refresh,
         )
@@ -165,6 +220,13 @@ class AuthService:
         user = await self._repo.get_user_by_id(claims.user_id)
         if user is None or not user.is_active:
             raise UnauthorizedError("User is inactive or missing", code="ACCOUNT_DISABLED")
+        if claims.sid is not None:
+            session_active = await self._repo.is_refresh_token_active(claims.sid, user.id)
+            if not session_active:
+                raise UnauthorizedError(
+                    "Session has been revoked; please sign in again",
+                    code="SESSION_REVOKED",
+                )
         roles = await self._repo.get_user_roles(user.id)
         role_ids = await self._repo.get_user_role_ids(user.id)
         allowed_domains = await self._repo.get_allowed_domain_ids(user.id, role_ids)
@@ -182,4 +244,4 @@ class AuthService:
         if user is None or not user.is_active:
             raise UnauthorizedError("User is inactive or missing", code="ACCOUNT_DISABLED")
         roles = await self._repo.get_user_roles(user.id)
-        return self._to_profile(user, roles)
+        return await self._build_profile(user, roles)

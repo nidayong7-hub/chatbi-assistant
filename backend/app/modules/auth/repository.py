@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.auth import RefreshToken, Role, User, UserRole
 from app.db.models.governance import DomainPermission
+from app.db.models.semantic import Domain
 
 
 class AuthRepository:
@@ -65,6 +66,48 @@ class AuthRepository:
         )
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
+
+    async def get_allowed_domain_codes(
+        self,
+        *,
+        is_admin: bool,
+        allowed_domain_ids: list[uuid.UUID],
+    ) -> list[str]:
+        if is_admin:
+            stmt = select(Domain.code).where(Domain.is_active.is_(True)).order_by(Domain.code)
+        elif not allowed_domain_ids:
+            return []
+        else:
+            stmt = (
+                select(Domain.code)
+                .where(Domain.is_active.is_(True), Domain.id.in_(allowed_domain_ids))
+                .order_by(Domain.code)
+            )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def get_all_active_domain_ids(self) -> list[uuid.UUID]:
+        stmt = select(Domain.id).where(Domain.is_active.is_(True)).order_by(Domain.code)
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def is_refresh_token_active(
+        self,
+        token_id: uuid.UUID,
+        user_id: uuid.UUID,
+    ) -> bool:
+        stmt = select(RefreshToken.expires_at, RefreshToken.revoked_at).where(
+            RefreshToken.id == token_id,
+            RefreshToken.user_id == user_id,
+        )
+        row = (await self._session.execute(stmt)).first()
+        if row is None:
+            return False
+        expires_at, revoked_at = row
+        if revoked_at is not None:
+            return False
+        exp = expires_at if expires_at.tzinfo is not None else expires_at.replace(tzinfo=UTC)
+        return bool(exp > datetime.now(tz=UTC))
 
     async def update_last_login(self, user: User, login_time: datetime) -> None:
         user.last_login_at = login_time

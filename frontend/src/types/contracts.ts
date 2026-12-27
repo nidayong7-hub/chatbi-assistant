@@ -16,6 +16,9 @@ export interface UserProfile {
   is_active: boolean;
   roles: string[];
   attributes_json: Record<string, unknown>;
+  allowed_domain_ids?: string[];
+  allowed_domain_codes?: string[];
+  capabilities?: string[];
   last_login_at: string | null;
 }
 
@@ -830,4 +833,269 @@ export interface EvalFeedbackItem {
   note: string;
   status: "待复核" | "已转权限组" | "已晋升 Golden SQL";
   traceId: string;
+}
+
+// --- RBAC / ABAC Governance (/api/v1/governance/*) ---
+export type GovernanceSubjectType = "all" | "role" | "user";
+export type DomainSubjectType = "role" | "user";
+export type DomainPermissionLevel = "read" | "manage";
+export type RLSOperator =
+  | "eq"
+  | "neq"
+  | "in"
+  | "not_in"
+  | "gt"
+  | "gte"
+  | "lt"
+  | "lte";
+export type CLSAction = "deny" | "mask_hash" | "mask_partial" | "allow";
+
+export interface GovernanceUserItem {
+  id: string;
+  username: string;
+  email: string;
+  display_name: string;
+  is_active: boolean;
+  roles: string[];
+  role_ids: string[];
+  attributes_json: Record<string, unknown>;
+  active_session_count: number;
+  last_login_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GovernanceUserListResponse {
+  items: GovernanceUserItem[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface GovernanceUserCreatePayload {
+  username: string;
+  email: string;
+  display_name: string;
+  password: string;
+  is_active?: boolean;
+  roles: string[];
+  attributes_json?: Record<string, unknown>;
+}
+
+export interface GovernanceUserUpdatePayload {
+  email?: string;
+  display_name?: string;
+  is_active?: boolean;
+  roles?: string[];
+  attributes_json?: Record<string, unknown>;
+}
+
+export interface GovernanceResetPasswordResponse {
+  user_id: string;
+  sessions_revoked: number;
+  ok: boolean;
+}
+
+export interface GovernanceRoleItem {
+  id: string;
+  name: string;
+  description: string;
+  is_system: boolean;
+  member_count: number;
+  capabilities: string[];
+}
+
+export interface GovernanceDomainOption {
+  id: string;
+  code: string;
+  name: string;
+  is_active: boolean;
+  egress_dlp_level: string;
+}
+
+export interface GovernanceDatasetOption {
+  id: string;
+  code: string;
+  name: string;
+  domain_id: string;
+  domain_code: string;
+  domain_name: string;
+  datasource_id: string;
+  datasource_name: string;
+  source_schema: string | null;
+  source_table: string;
+  columns: string[];
+  is_active: boolean;
+}
+
+export interface GovernanceOptionsResponse {
+  domains: GovernanceDomainOption[];
+  datasets: GovernanceDatasetOption[];
+}
+
+export interface DomainPermissionItem {
+  id: string;
+  domain_id: string;
+  domain_code: string;
+  domain_name: string;
+  subject_type: DomainSubjectType;
+  subject_id: string;
+  subject_name: string;
+  permission: DomainPermissionLevel;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DomainPermissionUpsertPayload {
+  domain_id: string;
+  subject_type: DomainSubjectType;
+  subject_id: string;
+  permission: DomainPermissionLevel;
+  is_active: boolean;
+}
+
+export interface RLSPredicateSpec {
+  column: string;
+  op: RLSOperator;
+  attr_key?: string | null;
+  value?: string | number | boolean | null;
+  values?: (string | number | boolean)[] | null;
+  allow_wildcard?: boolean;
+  bypass_roles?: string[];
+  column_quoted?: boolean;
+}
+
+export interface RLSPolicyItem {
+  id: string;
+  dataset_id: string;
+  dataset_code: string;
+  dataset_name: string;
+  domain_id: string;
+  domain_code: string;
+  name: string;
+  description: string;
+  subject_type: GovernanceSubjectType;
+  subject_id: string | null;
+  subject_name: string;
+  predicate_json: Record<string, unknown>;
+  priority: number;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RLSPolicyCreatePayload {
+  dataset_id: string;
+  name: string;
+  description?: string;
+  subject_type: GovernanceSubjectType;
+  subject_id?: string | null;
+  predicate: RLSPredicateSpec;
+  priority?: number;
+  is_active?: boolean;
+}
+
+export interface RLSPolicyUpdatePayload {
+  name?: string;
+  description?: string;
+  subject_type?: GovernanceSubjectType;
+  subject_id?: string | null;
+  predicate?: RLSPredicateSpec;
+  priority?: number;
+  is_active?: boolean;
+}
+
+export interface CLSMaskConfig {
+  prefix: number;
+  suffix: number;
+  mask: string;
+}
+
+export interface CLSPolicyItem {
+  id: string;
+  dataset_id: string;
+  dataset_code: string;
+  dataset_name: string;
+  domain_id: string;
+  domain_code: string;
+  column_name: string;
+  subject_type: GovernanceSubjectType;
+  subject_id: string | null;
+  subject_name: string;
+  action: CLSAction;
+  mask_config_json: Record<string, unknown>;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CLSPolicyCreatePayload {
+  dataset_id: string;
+  column_name: string;
+  subject_type: GovernanceSubjectType;
+  subject_id?: string | null;
+  action: CLSAction;
+  mask_config?: CLSMaskConfig;
+  is_active?: boolean;
+}
+
+export interface CLSPolicyUpdatePayload {
+  column_name?: string;
+  subject_type?: GovernanceSubjectType;
+  subject_id?: string | null;
+  action?: CLSAction;
+  mask_config?: CLSMaskConfig;
+  is_active?: boolean;
+}
+
+export interface EffectiveDomainAccessItem {
+  id: string;
+  code: string;
+  name: string;
+  access: "admin" | "manage" | "read";
+}
+
+export interface EffectiveRLSMatchItem {
+  policy_id: string;
+  name: string;
+  subject_type: GovernanceSubjectType;
+  predicate_json: Record<string, unknown>;
+  priority: number;
+  status: "applied" | "bypassed" | "fail_closed";
+  detail: string;
+}
+
+export interface EffectiveColumnCLSItem {
+  column_name: string;
+  action: CLSAction;
+  matched_policy_ids: string[];
+  mask_config_json: Record<string, unknown>;
+  description: string;
+}
+
+export interface EffectiveAccessPreviewResponse {
+  user_id: string;
+  username: string;
+  display_name: string;
+  is_active: boolean;
+  roles: string[];
+  attributes_json: Record<string, unknown>;
+  accessible_domains: EffectiveDomainAccessItem[];
+  target_domain_accessible: boolean;
+  dataset_id: string | null;
+  dataset_code: string | null;
+  dataset_name: string | null;
+  table_ref: string | null;
+  dialect: string | null;
+  sample_sql: string | null;
+  guarded_sql: string | null;
+  fail_closed_triggered: boolean;
+  applied_rls_policies: string[];
+  applied_cls_columns: string[];
+  matched_rls_policies: EffectiveRLSMatchItem[];
+  column_policies: EffectiveColumnCLSItem[];
+  warnings: string[];
+  guardrail_error_code: string | null;
+  guardrail_error_detail: string | null;
 }

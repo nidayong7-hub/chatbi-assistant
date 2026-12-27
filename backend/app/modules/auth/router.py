@@ -6,7 +6,14 @@ from fastapi import APIRouter, Depends, Request, Response
 
 from app.core.config import Settings, get_settings
 from app.modules.auth.dependencies import get_auth_service, get_current_user_context
-from app.modules.auth.schemas import LoginRequest, LogoutResponse, TokenResponse, UserProfile
+from app.modules.auth.schemas import (
+    ChangePasswordRequest,
+    LoginRequest,
+    LogoutResponse,
+    MyPermissionsResponse,
+    TokenResponse,
+    UserProfile,
+)
 from app.modules.auth.service import AuthService
 from app.modules.query_guard.contracts import UserSecurityContext
 
@@ -81,3 +88,28 @@ async def me(
     service: AuthService = Depends(get_auth_service),
 ) -> UserProfile:
     return await service.get_profile(ctx.user_id)
+
+
+@router.get("/me/permissions", response_model=MyPermissionsResponse)
+async def my_permissions(
+    ctx: UserSecurityContext = Depends(get_current_user_context),
+    service: AuthService = Depends(get_auth_service),
+) -> MyPermissionsResponse:
+    return await service.get_my_permissions(ctx.user_id)
+
+
+@router.post("/change-password", response_model=TokenResponse)
+async def change_password(
+    payload: ChangePasswordRequest,
+    response: Response,
+    ctx: UserSecurityContext = Depends(get_current_user_context),
+    service: AuthService = Depends(get_auth_service),
+    settings: Settings = Depends(get_settings),
+) -> TokenResponse:
+    result = await service.change_password(
+        user_id=ctx.user_id,
+        current_password=payload.current_password,
+        new_password=payload.new_password,
+    )
+    _set_refresh_cookie(response, result.refresh_token, settings)
+    return result.response

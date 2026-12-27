@@ -25,7 +25,9 @@ DATASOURCE_NAME = "公安案件态势库（PG16 只读）"
 DOMAIN_CODE = "case_situation"
 DOMAIN_NAME = "公安案件态势域"
 
-FORBIDDEN_TARGET_DBS = frozenset({"chatbi", "chatbi_sales_biz", "postgres", "template0", "template1"})
+FORBIDDEN_TARGET_DBS = frozenset(
+    {"chatbi", "chatbi_sales_biz", "postgres", "template0", "template1"}
+)
 
 # Exact scale targets
 TARGET_COUNTS: dict[str, int] = {
@@ -116,11 +118,22 @@ CITY_AREA_CODES: dict[str, int] = {
 
 # Business dictionaries (simulated standard labels matching ontology dictionary concepts)
 CASE_TYPES = ["刑事案件", "行政案件"]
-CASE_CATEGORIES_NON_THEFT = ["电信网络诈骗", "网络赌博", "侵犯公民个人信息", "寻衅滋事", "帮助信息网络犯罪"]
+CASE_CATEGORIES_NON_THEFT = [
+    "电信网络诈骗",
+    "网络赌博",
+    "侵犯公民个人信息",
+    "寻衅滋事",
+    "帮助信息网络犯罪",
+]
 CASE_CATEGORIES_THEFT = ["入室盗窃", "扒窃", "盗窃电动车", "盗窃车内财物", "抢夺", "抢劫"]
 CASE_CLASSIFIES = ["侵财类", "涉网类", "治安类", "重点专案"]
 CASE_SOURCES = ["群众报案", "线索核查转案", "情报研判转案", "巡查发现", "上级交办", "跨区域移交"]
-CASE_SOURCE_SYSTEMS = ["警综平台(模拟)", "网安执法系统(模拟)", "情报研判平台(模拟)", "接处警系统(模拟)"]
+CASE_SOURCE_SYSTEMS = [
+    "警综平台(模拟)",
+    "网安执法系统(模拟)",
+    "情报研判平台(模拟)",
+    "接处警系统(模拟)",
+]
 CASE_STATUSES_SOLVED = ["已破案", "已结案", "移送起诉"]
 CASE_STATUSES_UNSOLVED = ["在侦", "立案侦查", "挂起待核"]
 SCOUT_STATUSES_SOLVED = ["侦查终结", "已归档"]
@@ -177,7 +190,15 @@ TASK_TYPES = [
 ]
 TASK_STATUSES = ["待签收", "办理中", "待审核", "已办结", "已超期办结", "已退回"]
 
-DISPOSAL_MEASURES = ["刑事拘留", "取保候审", "行政拘留", "监视居住", "上网追逃", "教育训诫", "待处置"]
+DISPOSAL_MEASURES = [
+    "刑事拘留",
+    "取保候审",
+    "行政拘留",
+    "监视居住",
+    "上网追逃",
+    "教育训诫",
+    "待处置",
+]
 SUSPECT_SOURCES = ["现场抓获", "技术追踪", "线索落地", "串并挖掘", "群众举报", "主动投案"]
 
 ORG_TYPES = ["盗抢团伙", "电诈洗钱团伙", "涉赌推广团伙", "两卡黑产团伙", "窃密盗号团伙"]
@@ -229,72 +250,343 @@ ITEM_NAMES_BY_TYPE: dict[str, list[str]] = {
     "身份伪造物": ["伪造证件", "他人身份证件", "伪造车牌"],
 }
 
-DATA_SOURCES = ["SRC_JZ_SIM", "SRC_WA_SIM", "SRC_TX_SIM", "SRC_CX_SIM", "SRC_ZS_SIM", "SRC_DS_SIM"]
+DATA_SOURCES = [
+    "SRC_JZ_SIM",
+    "SRC_WA_SIM",
+    "SRC_TX_SIM",
+    "SRC_CX_SIM",
+    "SRC_ZS_SIM",
+    "SRC_DS_SIM",
+]
 PERSON_KEY_TYPES = ["涉稳重点", "侵财高危", "涉诈前科", "在逃关注", "重点防控"]
 CRIMINAL_TYPES = ["盗窃", "抢夺", "诈骗", "赌博", "寻衅滋事", "掩饰隐瞒犯罪所得"]
-SURNAMES = ["陈", "林", "黄", "张", "李", "王", "吴", "刘", "周", "赵", "郑", "谢", "杨", "许", "何"]
+SURNAMES = [
+    "陈",
+    "林",
+    "黄",
+    "张",
+    "李",
+    "王",
+    "吴",
+    "刘",
+    "周",
+    "赵",
+    "郑",
+    "谢",
+    "杨",
+    "许",
+    "何",
+]
 OFFICER_NAMES = [f"民警演练{i:02d}" for i in range(1, 25)]
 
 # Anomaly months for realistic trend/spike detection
 ANOMALY_MONTHS = {(2026, 7), (2026, 10)}
 ANOMALY_CITIES = {"深圳市", "广州市", "佛山市"}
 
-# 56-ontology mapping registry (strictly redacted: NO source domainId/ontologyId/treModuleId/abilityId)
+# 56-ontology mapping registry (NO source domainId/ontologyId/treModuleId/abilityId)
 ONTOLOGY_MAPPING_INDEX: list[tuple[int, str, str, str, bool, str, str]] = [
     (1, "REL", "REL_CLUE_CASE", "线索和案件关系", False, "rel_clue_case", "实体化关系表"),
     (2, "REL", "REL_GANG_PERSON", "团伙成员关系", False, "rel_gang_person", "实体化关系表"),
     (3, "ENTITY", "ENTITY_MOBILE", "手机号", False, "entity_mobile", "实体化主表"),
-    (4, "BEH", "BEH_MOBILE_INPUT_METHOD", "手机号输入法行为", False, "beh_mobile_input_method", "实体化行为表"),
-    (5, "ENTITY", "ENTITY_SUSPECT_MOBILE", "嫌疑手机号", False, "entity_suspect_mobile", "子类型扩展表"),
-    (6, "ABSCIF", "ABSCIF_ENTITY_ACCOUNT", "网络账号_接口", True, "entity_account", "合并至统一表(保留溯源字段)"),
+    (
+        4,
+        "BEH",
+        "BEH_MOBILE_INPUT_METHOD",
+        "手机号输入法行为",
+        False,
+        "beh_mobile_input_method",
+        "实体化行为表",
+    ),
+    (
+        5,
+        "ENTITY",
+        "ENTITY_SUSPECT_MOBILE",
+        "嫌疑手机号",
+        False,
+        "entity_suspect_mobile",
+        "子类型扩展表",
+    ),
+    (
+        6,
+        "ABSCIF",
+        "ABSCIF_ENTITY_ACCOUNT",
+        "网络账号_接口",
+        True,
+        "entity_account",
+        "合并至统一表(保留溯源字段)",
+    ),
     (7, "ENTITY", "ENTITY_CLUE", "线索", False, "entity_clue", "实体化主表"),
-    (8, "ABSCIF", "ABSCIF_ENTITY_MOBILE", "手机号_接口", True, "entity_mobile", "合并至统一表(保留溯源字段)"),
-    (9, "BEH", "BEH_LOCATION", "位置轨迹", False, "beh_mobile_location", "抽象父类(由子表承接)"),
-    (10, "ENTITY", "ENTITY_ORGANIZATION", "组织", False, "entity_organization", "实体化主表(缺口补齐)"),
-    (11, "ENTITY", "ENTITY_MATERIAL", "案件材料", False, "entity_material", "实体化主表(补关联案号)"),
-    (12, "ENTITY", "ENTITY_KEY_LOCATION", "重点位置", False, "entity_key_location", "实体化主表"),
-    (13, "ENTITY", "ENTITY_MODEL_CLUE", "建模线索", False, "entity_model_clue", "子类型扩展表"),
-    (14, "BEH", "BEH_INPUT_METHOD", "输入法行为", False, "beh_input_method", "实体化行为表"),
-    (15, "ABSCIF", "ABSCIF_ENTITY_PERSON", "自然人_接口", True, "entity_person", "合并至统一表(保留溯源字段)"),
+    (
+        8,
+        "ABSCIF",
+        "ABSCIF_ENTITY_MOBILE",
+        "手机号_接口",
+        True,
+        "entity_mobile",
+        "合并至统一表(保留溯源字段)",
+    ),
+    (
+        9,
+        "BEH",
+        "BEH_LOCATION",
+        "位置轨迹",
+        False,
+        "beh_mobile_location",
+        "抽象父类(由子表承接)",
+    ),
+    (
+        10,
+        "ENTITY",
+        "ENTITY_ORGANIZATION",
+        "组织",
+        False,
+        "entity_organization",
+        "实体化主表(缺口补齐)",
+    ),
+    (
+        11,
+        "ENTITY",
+        "ENTITY_MATERIAL",
+        "案件材料",
+        False,
+        "entity_material",
+        "实体化主表(补关联案号)",
+    ),
+    (
+        12,
+        "ENTITY",
+        "ENTITY_KEY_LOCATION",
+        "重点位置",
+        False,
+        "entity_key_location",
+        "实体化主表",
+    ),
+    (
+        13,
+        "ENTITY",
+        "ENTITY_MODEL_CLUE",
+        "建模线索",
+        False,
+        "entity_model_clue",
+        "子类型扩展表",
+    ),
+    (
+        14,
+        "BEH",
+        "BEH_INPUT_METHOD",
+        "输入法行为",
+        False,
+        "beh_input_method",
+        "实体化行为表",
+    ),
+    (
+        15,
+        "ABSCIF",
+        "ABSCIF_ENTITY_PERSON",
+        "自然人_接口",
+        True,
+        "entity_person",
+        "合并至统一表(保留溯源字段)",
+    ),
     (16, "BEH", "BEH_HOTEL_ORDER", "宾馆订单", True, "beh_hotel_order", "实体化行为表"),
     (17, "BEH", "BEH_SHOPPING_ORDER", "购物订单", True, "beh_shopping_order", "实体化行为表"),
     (18, "BEH", "BEH_TRAVEL_ORDER", "出行订单", True, "beh_travel_order", "实体化行为表"),
     (19, "REL", "REL_GROUP_ACCOUNT", "网络群组成员关系", True, "rel_group_account", "实体化关系表"),
-    (20, "REL", "REL_PERSON_ACCOUNT", "自然人与网络账号关系", False, "rel_person_account", "实体化关系表"),
-    (21, "ENTITY", "ENTITY_CASE", "案件", False, "entity_case", "实体化主表(含破案扩展口径)"),
+    (
+        20,
+        "REL",
+        "REL_PERSON_ACCOUNT",
+        "自然人与网络账号关系",
+        False,
+        "rel_person_account",
+        "实体化关系表",
+    ),
+    (
+        21,
+        "ENTITY",
+        "ENTITY_CASE",
+        "案件",
+        False,
+        "entity_case",
+        "实体化主表(含破案扩展口径)",
+    ),
     (22, "ENTITY", "ENTITY_ITEM", "物品", False, "entity_item", "实体化主表"),
-    (23, "ABSCIF", "ABSCIF_ENTITY_CRIMINAL_RECORD_PERSON", "前科人员_接口", False, "entity_criminal_record_person", "合并至子类型扩展表"),
+    (
+        23,
+        "ABSCIF",
+        "ABSCIF_ENTITY_CRIMINAL_RECORD_PERSON",
+        "前科人员_接口",
+        False,
+        "entity_criminal_record_person",
+        "合并至子类型扩展表",
+    ),
     (24, "ABSCIF", "ABSCIF", "抽象和分类", False, "N/A", "抽象治理层(不建物理表)"),
-    (25, "ABSCIF", "ABSCIF_ENTITY_CASE_ITEM", "涉案物品", False, "entity_case_item", "合并至涉案物品表"),
+    (
+        25,
+        "ABSCIF",
+        "ABSCIF_ENTITY_CASE_ITEM",
+        "涉案物品",
+        False,
+        "entity_case_item",
+        "合并至涉案物品表",
+    ),
     (26, "REL", "REL_CLUE_TASK", "线索和任务关系", False, "rel_clue_task", "实体化关系表"),
     (27, "ENTITY", "ENTITY_KEYWORD", "关键词", False, "entity_keyword", "实体化主表"),
-    (28, "REL", "REL_SUSPECTPERSON_CASE", "嫌疑人和案件关系", False, "rel_suspectperson_case", "实体化关系表"),
+    (
+        28,
+        "REL",
+        "REL_SUSPECTPERSON_CASE",
+        "嫌疑人和案件关系",
+        False,
+        "rel_suspectperson_case",
+        "实体化关系表",
+    ),
     (29, "ENTITY", "ENTITY_THEFT_CASE", "盗抢案件", False, "entity_theft_case", "子类型扩展表"),
     (30, "ENTITY", "ENTITY_KEY_PERSON", "重点人员", True, "entity_key_person", "子类型扩展表"),
     (31, "ENTITY", "ENTITY_INTELLIGENCE", "情报", False, "entity_intelligence", "实体化主表"),
     (32, "ENTITY", "ENTITY_SUSPECT", "嫌疑人", False, "entity_suspect", "子类型扩展表"),
-    (33, "ENTITY", "ENTITY_PERMANENT_RESIDENT", "常驻人员", True, "entity_permanent_resident", "子类型扩展表"),
-    (34, "ENTITY", "ENTITY_MENTAL_DISORDER_PERSON", "精障人员", True, "entity_mental_disorder_person", "子类型扩展表"),
-    (35, "ENTITY", "ENTITY_ACCOMPLICE_MOBILE", "同伙手机号", False, "entity_accomplice_mobile", "子类型扩展表"),
-    (36, "REL", "REL_CLUE_INTELLIGENCE", "线索和情报关系", False, "rel_clue_intelligence", "实体化关系表"),
-    (37, "BEH", "BEH_MOBILE_LOCATION", "手机号位置轨迹", False, "beh_mobile_location", "实体化行为表"),
+    (
+        33,
+        "ENTITY",
+        "ENTITY_PERMANENT_RESIDENT",
+        "常驻人员",
+        True,
+        "entity_permanent_resident",
+        "子类型扩展表",
+    ),
+    (
+        34,
+        "ENTITY",
+        "ENTITY_MENTAL_DISORDER_PERSON",
+        "精障人员",
+        True,
+        "entity_mental_disorder_person",
+        "子类型扩展表",
+    ),
+    (
+        35,
+        "ENTITY",
+        "ENTITY_ACCOMPLICE_MOBILE",
+        "同伙手机号",
+        False,
+        "entity_accomplice_mobile",
+        "子类型扩展表",
+    ),
+    (
+        36,
+        "REL",
+        "REL_CLUE_INTELLIGENCE",
+        "线索和情报关系",
+        False,
+        "rel_clue_intelligence",
+        "实体化关系表",
+    ),
+    (
+        37,
+        "BEH",
+        "BEH_MOBILE_LOCATION",
+        "手机号位置轨迹",
+        False,
+        "beh_mobile_location",
+        "实体化行为表",
+    ),
     (38, "ENTITY", "ENTITY_PERSON", "自然人", False, "entity_person", "实体化主表"),
     (39, "ENTITY", "ENTITY_KNIFE_BUYER", "购刀人员", True, "entity_knife_buyer", "子类型扩展表"),
-    (40, "REL", "REL_MOBILE_ACTIVE_LOCATION", "手机号常活跃地", False, "rel_mobile_active_location", "实体化关系表"),
+    (
+        40,
+        "REL",
+        "REL_MOBILE_ACTIVE_LOCATION",
+        "手机号常活跃地",
+        False,
+        "rel_mobile_active_location",
+        "实体化关系表",
+    ),
     (41, "BEHAVIOR", "BEHAVIOR", "行为本体", False, "N/A", "抽象顶层父类(不建物理表)"),
-    (42, "ABSCIF", "ABSCIF_REL_CONTACT_MULTI", "通讯联系人多维关系_接口", True, "rel_contact_multi", "补充接口关系表"),
+    (
+        42,
+        "ABSCIF",
+        "ABSCIF_REL_CONTACT_MULTI",
+        "通讯联系人多维关系_接口",
+        True,
+        "rel_contact_multi",
+        "补充接口关系表",
+    ),
     (43, "RELATION", "RELATION", "关系本体", False, "N/A", "抽象顶层父类(不建物理表)"),
     (44, "ENTITY", "ENTITY_CASE_ITEM", "涉案物品", False, "entity_case_item", "实体化主表"),
-    (45, "ENTITY", "ENTITY_CRIMINAL_RECORD_PERSON", "前科人员", True, "entity_criminal_record_person", "子类型扩展表"),
-    (46, "REL", "REL_MOBILE_ACCOUNT", "手机号与网络账号关系", False, "rel_mobile_account", "实体化关系表"),
+    (
+        45,
+        "ENTITY",
+        "ENTITY_CRIMINAL_RECORD_PERSON",
+        "前科人员",
+        True,
+        "entity_criminal_record_person",
+        "子类型扩展表",
+    ),
+    (
+        46,
+        "REL",
+        "REL_MOBILE_ACCOUNT",
+        "手机号与网络账号关系",
+        False,
+        "rel_mobile_account",
+        "实体化关系表",
+    ),
     (47, "ENTITY", "ENTITY", "主体本体", False, "N/A", "抽象顶层父类(不建物理表)"),
-    (48, "BEH", "BEH_ACCOUNT_ACTIVITY", "网络账号活动日志", True, "beh_account_activity", "实体化行为表"),
-    (49, "ABSCIF", "ABSCIF_ENTITY_ITEM", "物品", False, "entity_item", "合并至统一表(保留溯源字段)"),
-    (50, "ENTITY", "ENTITY_ACCOUNT", "网络账号", False, "entity_account", "实体化主表(移除明文密码)"),
+    (
+        48,
+        "BEH",
+        "BEH_ACCOUNT_ACTIVITY",
+        "网络账号活动日志",
+        True,
+        "beh_account_activity",
+        "实体化行为表",
+    ),
+    (
+        49,
+        "ABSCIF",
+        "ABSCIF_ENTITY_ITEM",
+        "物品",
+        False,
+        "entity_item",
+        "合并至统一表(保留溯源字段)",
+    ),
+    (
+        50,
+        "ENTITY",
+        "ENTITY_ACCOUNT",
+        "网络账号",
+        False,
+        "entity_account",
+        "实体化主表(移除明文密码)",
+    ),
     (51, "ENTITY", "ENTITY_GIG_WORKER", "新业态人员", True, "entity_gig_worker", "子类型扩展表"),
-    (52, "REL", "REL_PERSON_MOBILE", "自然人与手机号关系", False, "rel_person_mobile", "实体化关系表"),
+    (
+        52,
+        "REL",
+        "REL_PERSON_MOBILE",
+        "自然人与手机号关系",
+        False,
+        "rel_person_mobile",
+        "实体化关系表",
+    ),
     (53, "ENTITY", "ENTITY_TASK", "任务", False, "entity_task", "实体化主表"),
-    (54, "ABSCIF", "ABSCIF_REL_GROUP_ACCOUNT", "网络群组成员关系_接口", True, "rel_group_account", "合并至统一表(保留溯源字段)"),
-    (55, "REL", "REL_MOBILE_COMPANION", "手机号伴随关系", False, "rel_mobile_companion", "实体化关系表"),
+    (
+        54,
+        "ABSCIF",
+        "ABSCIF_REL_GROUP_ACCOUNT",
+        "网络群组成员关系_接口",
+        True,
+        "rel_group_account",
+        "合并至统一表(保留溯源字段)",
+    ),
+    (
+        55,
+        "REL",
+        "REL_MOBILE_COMPANION",
+        "手机号伴随关系",
+        False,
+        "rel_mobile_companion",
+        "实体化关系表",
+    ),
     (56, "ENTITY", "ENTITY_GROUP", "网络群组", False, "entity_group", "实体化主表"),
 ]

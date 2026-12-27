@@ -28,8 +28,9 @@ datasets:
   - code: vw_case_situation_wide
     name: 案件态势分析宽表
     description: >
-      1行1案（10,000行无放大），预聚合盗抢子表、线索、情报、任务、嫌疑人、团伙、涉案物品与材料状态。
-      主口径支持立案破案、去重破案率、办案时长、地区/时间/来源分布及异常波动分析。
+      1行1案（10,000行无放大），预聚合盗抢子表、线索、情报、任务、嫌疑人、团伙、涉案物品与
+      材料状态。默认范围覆盖全部案件（立案10,000、破案5,861、破案率58.61%），仅在用户明确
+      提及盗抢/盗窃/抢劫/抢夺时才筛选 is_theft_case = true。
     source_schema: public
     source_table: vw_case_situation_wide
     default_time_column: case_time
@@ -89,7 +90,8 @@ datasets:
     metrics:
       - code: case_cnt
         name: 立案数
-        description: 统计周期内按案件编号去重后的立案总数。
+        description: >-
+          统计周期内按案件编号去重后的全部立案总数（默认含盗抢与非盗抢，勿默认筛选盗抢）。
         expression_sql: COUNT(DISTINCT case_number)
         agg_type: count_distinct
         unit: 起
@@ -98,12 +100,14 @@ datasets:
         synonyms: [案件数, 案件量, 立案量, 总案件数]
         metadata:
           time_field: case_time
-          biz_def: 按唯一 case_number 去重统计立案数量。
+          biz_def: 按唯一 case_number 去重统计全量立案数量。
           owner: 案件态势组
           team: 智能问数演练
       - code: solved_case_cnt
         name: 破案数
-        description: 统计周期内已完成破案（is_solved = true）的去重案件数。
+        description: >-
+          统计周期内已完成破案（is_solved = true，覆盖已破案/已结案/移送起诉）的去重案件数，
+          默认覆盖全量案件，勿默认筛选盗抢或仅限 case_status = '已破案'。
         expression_sql: COUNT(DISTINCT CASE WHEN is_solved = true THEN case_number END)
         agg_type: count_distinct
         unit: 起
@@ -113,15 +117,50 @@ datasets:
         metadata:
           time_field: case_time
           biz_def: 模拟扩展字段 is_solved = true 的去重案件数（原始本体无独立破案时间字段）。
+      - code: same_day_solved_case_cnt
+        name: 当日破案数
+        description: >-
+          立案当日即破案（is_solved = true 且 case_duration_days = 0，即 solved_time =
+          case_time）的去重案件数；“当日破案”指立案同日破案，非查询执行当天日期。
+        expression_sql: >
+          COUNT(DISTINCT CASE WHEN is_solved = true AND case_duration_days = 0
+          THEN case_number END)
+        agg_type: count_distinct
+        unit: 起
+        status: certified
+        version: v1.0
+        synonyms: [同日破案数, 当天破案数, 0天破案数, 当日侦破数]
+        metadata:
+          time_field: case_time
+          biz_def: 按 case_duration_days = 0 口径统计立案同日破案案件数。
       - code: investigating_case_cnt
         name: 在侦案件数
-        description: 当前尚未破案（is_solved = false）的去重案件数。
+        description: >-
+          当前尚未破案（is_solved = false，覆盖在侦/立案侦查/挂起待核）的去重案件数，
+          禁止仅筛选 case_status = '在侦'。
         expression_sql: COUNT(DISTINCT CASE WHEN is_solved = false THEN case_number END)
         agg_type: count_distinct
         unit: 起
         status: certified
         version: v1.0
-        synonyms: [未破案件数, 在办案件数, 积案数]
+        synonyms: [未破案件数, 在办案件数]
+      - code: backlog_over_180d_case_cnt
+        name: 超180天在侦积案数
+        description: >-
+          截至固定基准日 2026-12-26 立案已严格超过 180 天且仍未破案（is_solved = false）的
+          去重案件数。未破案件的 case_duration_days 为 NULL，且含多种状态，必须使用
+          (DATE '2026-12-26' - case_time) > 180 计算。
+        expression_sql: >
+          COUNT(DISTINCT CASE WHEN is_solved = false
+          AND (DATE '2026-12-26' - case_time) > 180 THEN case_number END)
+        agg_type: count_distinct
+        unit: 起
+        status: certified
+        version: v1.0
+        synonyms: [超期积案数, 超180天积案数, 超过180天仍在侦案件数, 长期在侦案件数, 积案数]
+        metadata:
+          time_field: case_time
+          biz_def: 严格大于180天（AS_OF_DATE = 2026-12-26）的未破去重案件数。
       - code: theft_case_cnt
         name: 盗抢案件数
         description: 属于盗抢子类型（is_theft_case = true）的去重案件数。
@@ -133,7 +172,8 @@ datasets:
         synonyms: [盗窃抢劫案数, 盗抢案量]
       - code: theft_case_ratio
         name: 盗抢案件占比
-        description: 盗抢案件数占总立案数的比例。
+        description: >-
+          盗抢案件数占全部立案数的比例；分母必须为全量案件（严禁添加 is_theft_case = true 过滤）。
         expression_sql: >
           CASE WHEN COUNT(DISTINCT case_number) = 0 THEN 0
           ELSE COUNT(DISTINCT CASE WHEN is_theft_case = true THEN case_number END)::numeric
@@ -145,7 +185,9 @@ datasets:
         synonyms: [盗抢占比, 盗抢比例]
       - code: dedup_clearance_rate
         name: 去重破案率
-        description: 去重破案数除以去重立案数，防止关联线索/嫌疑人导致的扇出放大。
+        description: >-
+          全量去重破案数除以去重立案数，防止关联线索/嫌疑人导致的扇出放大。
+          默认覆盖全量案件（基线 58.61%），勿默认限定盗抢。
         expression_sql: >
           CASE WHEN COUNT(DISTINCT case_number) = 0 THEN 0
           ELSE COUNT(DISTINCT CASE WHEN is_solved = true THEN case_number END)::numeric
@@ -167,6 +209,17 @@ datasets:
         status: certified
         version: v1.0
         synonyms: [平均破案时长, 平均办案天数, 侦办周期]
+      - code: median_solve_days
+        name: 办案时长中位数
+        description: 已破案件办案时长（case_duration_days）的50分位数（中位数）。
+        expression_sql: >
+          PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY case_duration_days)
+          FILTER (WHERE is_solved = true AND case_duration_days IS NOT NULL)
+        agg_type: custom
+        unit: 天
+        status: certified
+        version: v1.0
+        synonyms: [破案时长中位数, 办案天数中位数, P50办案时长]
       - code: p90_solve_days
         name: 办案时长P90
         description: 已破案件办案时长的90分位数（长尾周期监测）。
@@ -178,6 +231,15 @@ datasets:
         status: certified
         version: v1.0
         synonyms: [P90办案时长, 90分位破案天数]
+      - code: anomaly_case_cnt
+        name: 异常高峰标记案件数
+        description: 标记为异常波动高峰期（is_anomaly_flag = true）的去重案件数。
+        expression_sql: COUNT(DISTINCT CASE WHEN is_anomaly_flag = true THEN case_number END)
+        agg_type: count_distinct
+        unit: 起
+        status: certified
+        version: v1.0
+        synonyms: [异常案件数, 异常波动案件数, 高峰标记案件数]
       - code: clue_linked_case_cnt
         name: 线索关联案件数
         description: 至少关联1条线索的去重案件数。
@@ -266,7 +328,17 @@ datasets:
         column_expr: belong_city
         data_type: string
         value_mode: enum
-        enum_values: [广州市, 深圳市, 佛山市, 东莞市, 珠海市, 惠州市, 中山市, 汕头市, 江门市, 湛江市]
+        enum_values:
+          - 广州市
+          - 深圳市
+          - 佛山市
+          - 东莞市
+          - 珠海市
+          - 惠州市
+          - 中山市
+          - 汕头市
+          - 江门市
+          - 湛江市
         synonyms: [城市, 地区, 地市, 归属地市]
       - code: belong_district
         name: 所属区县
@@ -292,7 +364,18 @@ datasets:
         column_expr: case_category
         data_type: string
         value_mode: enum
-        enum_values: [入室盗窃, 扒窃, 盗窃电动车, 盗窃车内财物, 抢夺, 抢劫, 电信网络诈骗, 网络赌博, 侵犯公民个人信息, 寻衅滋事, 帮助信息网络犯罪]
+        enum_values:
+          - 入室盗窃
+          - 扒窃
+          - 盗窃电动车
+          - 盗窃车内财物
+          - 抢夺
+          - 抢劫
+          - 电信网络诈骗
+          - 网络赌博
+          - 侵犯公民个人信息
+          - 寻衅滋事
+          - 帮助信息网络犯罪
         synonyms: [案由, 案件类别, 罪名分类]
       - code: case_source
         name: 案件来源
@@ -300,11 +383,18 @@ datasets:
         column_expr: case_source
         data_type: string
         value_mode: enum
-        enum_values: [群众报案, 线索核查转案, 情报研判转案, 巡查发现, 上级交办, 跨区域移交]
+        enum_values:
+          - 群众报案
+          - 线索核查转案
+          - 情报研判转案
+          - 巡查发现
+          - 上级交办
+          - 跨区域移交
         synonyms: [来源, 受理来源, 案源]
       - code: case_status
         name: 案件状态
-        description: 当前侦办处置状态。
+        description: >-
+          当前侦办处置状态（已破：已破案/已结案/移送起诉；未破：在侦/立案侦查/挂起待核）。
         column_expr: case_status
         data_type: string
         value_mode: enum
@@ -320,7 +410,7 @@ datasets:
         synonyms: [领域, 警种领域]
       - code: is_theft_case
         name: 是否盗抢案件
-        description: 布尔标记，是否属于盗抢子类型。
+        description: 布尔标记，是否属于盗抢子类型（仅用户明确询问盗抢时才筛选）。
         column_expr: is_theft_case
         data_type: boolean
         value_mode: enum
@@ -328,12 +418,34 @@ datasets:
         synonyms: [盗抢标记]
       - code: is_solved
         name: 是否破案
-        description: 布尔标记，模拟扩展破案口径。
+        description: 布尔标记，模拟扩展破案口径（true含已破案/已结案/移送起诉）。
         column_expr: is_solved
         data_type: boolean
         value_mode: enum
         enum_values: ["true", "false"]
         synonyms: [破案标记]
+      - code: is_anomaly_flag
+        name: 是否异常波动标记
+        description: 布尔标记，是否处于模拟注入的高发异常波动高峰期。
+        column_expr: is_anomaly_flag
+        data_type: boolean
+        value_mode: enum
+        enum_values: ["true", "false"]
+        synonyms: [异常标记, 高峰标记]
+      - code: has_linked_clue
+        name: 是否关联线索
+        description: 布尔标记，该案件是否至少关联1条线索。
+        column_expr: has_linked_clue
+        data_type: boolean
+        value_mode: enum
+        enum_values: ["true", "false"]
+      - code: has_complete_material
+        name: 是否材料完整
+        description: 布尔标记，该案件是否至少有1份完整上报材料。
+        column_expr: has_complete_material
+        data_type: boolean
+        value_mode: enum
+        enum_values: ["true", "false"]
       - code: case_means
         name: 作案手段
         description: 具体作案手法（开放实体，已启用本地 pg_trgm 检索）。
@@ -363,12 +475,42 @@ datasets:
             COUNT(DISTINCT case_number) AS case_cnt,
             COUNT(DISTINCT CASE WHEN is_solved THEN case_number END) AS solved_case_cnt,
             COUNT(DISTINCT CASE WHEN NOT is_solved THEN case_number END) AS investigating_case_cnt,
-            ROUND(COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric / NULLIF(COUNT(DISTINCT case_number), 0) * 100, 2) AS dedup_clearance_rate_pct,
-            ROUND(AVG(CASE WHEN is_solved THEN case_duration_days END)::numeric, 2) AS avg_solve_days
+            ROUND(
+              COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric
+              / NULLIF(COUNT(DISTINCT case_number), 0) * 100,
+              2
+            ) AS dedup_clearance_rate_pct,
+            ROUND(
+              AVG(CASE WHEN is_solved THEN case_duration_days END)::numeric,
+              2
+            ) AS avg_solve_days
           FROM public.vw_case_situation_wide
           LIMIT 10
         tags: [总体态势, 立案, 破案, 去重破案率, 办案时长]
-        metric_codes: [case_cnt, solved_case_cnt, investigating_case_cnt, dedup_clearance_rate, avg_solve_days]
+        metric_codes:
+          - case_cnt
+          - solved_case_cnt
+          - investigating_case_cnt
+          - dedup_clearance_rate
+          - avg_solve_days
+      - code: gs_case_backlog_and_same_day
+        question: 当日破案案件数与截至2026-12-26超180天在侦积案数是多少？
+        dialect: postgres
+        sql_text: >
+          SELECT
+            COUNT(
+              DISTINCT CASE WHEN is_solved = true AND case_duration_days = 0
+              THEN case_number END
+            ) AS same_day_solved_case_cnt,
+            COUNT(
+              DISTINCT CASE WHEN is_solved = false
+              AND (DATE '2026-12-26' - case_time) > 180
+              THEN case_number END
+            ) AS backlog_over_180d_case_cnt
+          FROM public.vw_case_situation_wide
+          LIMIT 5
+        tags: [当日破案, 积案, 边界值]
+        metric_codes: [same_day_solved_case_cnt, backlog_over_180d_case_cnt]
       - code: gs_case_monthly_trend
         question: 2025至2026年按月统计立案数、盗抢案件数与去重破案率趋势？
         dialect: postgres
@@ -378,13 +520,48 @@ datasets:
             COUNT(DISTINCT case_number) AS case_cnt,
             COUNT(DISTINCT CASE WHEN is_theft_case THEN case_number END) AS theft_case_cnt,
             COUNT(DISTINCT CASE WHEN is_solved THEN case_number END) AS solved_case_cnt,
-            ROUND(COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric / NULLIF(COUNT(DISTINCT case_number), 0) * 100, 2) AS dedup_clearance_rate_pct
+            ROUND(
+              COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric
+              / NULLIF(COUNT(DISTINCT case_number), 0) * 100,
+              2
+            ) AS dedup_clearance_rate_pct
           FROM public.vw_case_situation_wide
           GROUP BY case_month
           ORDER BY case_month ASC
           LIMIT 36
         tags: [时间趋势, 盗抢, 异常月份]
         metric_codes: [case_cnt, theft_case_cnt, dedup_clearance_rate]
+      - code: gs_case_monthly_yoy_mom_template
+        question: 按月展示立案数本期、同比基期、同比增长率、环比基期和环比增长率？
+        dialect: postgres
+        sql_text: >
+          WITH monthly AS (
+            SELECT
+              case_month,
+              COUNT(DISTINCT case_number) AS current_cnt
+            FROM public.vw_case_situation_wide
+            GROUP BY case_month
+          )
+          SELECT
+            case_month,
+            current_cnt,
+            LAG(current_cnt, 12) OVER (ORDER BY case_month) AS yoy_base_cnt,
+            ROUND(
+              (current_cnt - LAG(current_cnt, 12) OVER (ORDER BY case_month))::numeric
+              / NULLIF(LAG(current_cnt, 12) OVER (ORDER BY case_month), 0) * 100,
+              2
+            ) AS yoy_pct,
+            LAG(current_cnt, 1) OVER (ORDER BY case_month) AS mom_base_cnt,
+            ROUND(
+              (current_cnt - LAG(current_cnt, 1) OVER (ORDER BY case_month))::numeric
+              / NULLIF(LAG(current_cnt, 1) OVER (ORDER BY case_month), 0) * 100,
+              2
+            ) AS mom_pct
+          FROM monthly
+          ORDER BY case_month ASC
+          LIMIT 36
+        tags: [同比, 环比, 基期]
+        metric_codes: [case_cnt]
       - code: gs_case_by_city_ranking
         question: 各城市立案数、破案数、去重破案率与盗抢涉案金额排名？
         dialect: postgres
@@ -393,7 +570,11 @@ datasets:
             belong_city,
             COUNT(DISTINCT case_number) AS case_cnt,
             COUNT(DISTINCT CASE WHEN is_solved THEN case_number END) AS solved_case_cnt,
-            ROUND(COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric / NULLIF(COUNT(DISTINCT case_number), 0) * 100, 2) AS dedup_clearance_rate_pct,
+            ROUND(
+              COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric
+              / NULLIF(COUNT(DISTINCT case_number), 0) * 100,
+              2
+            ) AS dedup_clearance_rate_pct,
             ROUND(SUM(theft_loss_amount), 2) AS theft_loss_sum
           FROM public.vw_case_situation_wide
           GROUP BY belong_city
@@ -408,8 +589,15 @@ datasets:
           SELECT
             case_source,
             COUNT(DISTINCT case_number) AS case_cnt,
-            ROUND(COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric / NULLIF(COUNT(DISTINCT case_number), 0) * 100, 2) AS dedup_clearance_rate_pct,
-            ROUND(AVG(CASE WHEN is_solved THEN case_duration_days END)::numeric, 2) AS avg_solve_days
+            ROUND(
+              COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric
+              / NULLIF(COUNT(DISTINCT case_number), 0) * 100,
+              2
+            ) AS dedup_clearance_rate_pct,
+            ROUND(
+              AVG(CASE WHEN is_solved THEN case_duration_days END)::numeric,
+              2
+            ) AS avg_solve_days
           FROM public.vw_case_situation_wide
           GROUP BY case_source
           ORDER BY case_cnt DESC
@@ -425,7 +613,11 @@ datasets:
             belong_city,
             COUNT(DISTINCT case_number) AS case_cnt,
             COUNT(DISTINCT CASE WHEN is_anomaly_flag THEN case_number END) AS anomaly_case_cnt,
-            ROUND(COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric / NULLIF(COUNT(DISTINCT case_number), 0) * 100, 2) AS dedup_clearance_rate_pct
+            ROUND(
+              COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric
+              / NULLIF(COUNT(DISTINCT case_number), 0) * 100,
+              2
+            ) AS dedup_clearance_rate_pct
           FROM public.vw_case_situation_wide
           WHERE is_anomaly_flag = true
           GROUP BY case_month, belong_city
@@ -441,7 +633,10 @@ datasets:
             COUNT(DISTINCT case_number) AS theft_case_cnt,
             ROUND(SUM(theft_loss_amount), 2) AS loss_amount,
             ROUND(SUM(theft_recovered_amount), 2) AS recovered_amount,
-            ROUND(SUM(theft_recovered_amount) / NULLIF(SUM(theft_loss_amount), 0) * 100, 2) AS recovery_rate_pct
+            ROUND(
+              SUM(theft_recovered_amount) / NULLIF(SUM(theft_loss_amount), 0) * 100,
+              2
+            ) AS recovery_rate_pct
           FROM public.vw_case_situation_wide
           WHERE is_theft_case = true
           GROUP BY theft_subtype
@@ -491,7 +686,11 @@ datasets:
           SELECT
             business_domain,
             COUNT(DISTINCT case_number) AS case_cnt,
-            ROUND(COUNT(DISTINCT CASE WHEN has_complete_material THEN case_number END)::numeric / NULLIF(COUNT(DISTINCT case_number), 0) * 100, 2) AS material_complete_rate_pct,
+            ROUND(
+              COUNT(DISTINCT CASE WHEN has_complete_material THEN case_number END)::numeric
+              / NULLIF(COUNT(DISTINCT case_number), 0) * 100,
+              2
+            ) AS material_complete_rate_pct,
             ROUND(AVG(case_item_cnt)::numeric, 2) AS avg_item_cnt
           FROM public.vw_case_situation_wide
           GROUP BY business_domain
@@ -507,8 +706,15 @@ datasets:
             EXTRACT(YEAR FROM case_time)::int AS case_year,
             COUNT(DISTINCT case_number) AS case_cnt,
             COUNT(DISTINCT CASE WHEN is_theft_case THEN case_number END) AS theft_case_cnt,
-            ROUND(COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric / NULLIF(COUNT(DISTINCT case_number), 0) * 100, 2) AS dedup_clearance_rate_pct,
-            ROUND(AVG(CASE WHEN is_solved THEN case_duration_days END)::numeric, 2) AS avg_solve_days
+            ROUND(
+              COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric
+              / NULLIF(COUNT(DISTINCT case_number), 0) * 100,
+              2
+            ) AS dedup_clearance_rate_pct,
+            ROUND(
+              AVG(CASE WHEN is_solved THEN case_duration_days END)::numeric,
+              2
+            ) AS avg_solve_days
           FROM public.vw_case_situation_wide
           GROUP BY 1
           ORDER BY 1 ASC
@@ -518,8 +724,8 @@ datasets:
   - code: vw_case_clue_link_wide
     name: 案件线索关联分析宽表
     description: >
-      关联明细粒度宽表（包含重复线索-案件链接及未挂接孤立线索），专用于校验去重破案率与线索关联率，
-      对比不去重行数与按 case_number/clue_id 去重结果。
+      关联明细粒度宽表（包含重复线索-案件链接及未挂接孤立线索），专用于校验去重破案率、
+      孤立线索数、关联去重案件数与线索关联率，对比不去重行数与按 case_number/clue_id 去重结果。
     source_schema: public
     source_table: vw_case_clue_link_wide
     default_time_column: link_date
@@ -555,9 +761,30 @@ datasets:
       - {name: business_domain, type: text, role: dimension, comment: 业务领域}
       - {name: is_linked_to_case, type: boolean, role: dimension, comment: 是否已关联案件}
     metrics:
+      - code: orphan_clue_cnt
+        name: 孤立线索数
+        description: >-
+          未关联任何案件（is_linked_to_case = false，case_number 为 NULL）的去重线索数。
+          禁止使用 linked_dedup_clue_cnt 叠加反向条件。
+        expression_sql: COUNT(DISTINCT CASE WHEN is_linked_to_case = false THEN clue_id END)
+        agg_type: count_distinct
+        unit: 条
+        status: certified
+        version: v1.0
+        synonyms: [未关联线索数, 未关联任何案件的孤立线索数, 未挂接线索数, 孤立线索]
+      - code: total_clue_cnt
+        name: 全部线索数
+        description: 包含孤立线索与已关联线索在内的全部去重线索总数。
+        expression_sql: COUNT(DISTINCT clue_id)
+        agg_type: count_distinct
+        unit: 条
+        status: certified
+        version: v1.0
+        synonyms: [线索总数, 去重线索总数, 总线索数]
       - code: clue_link_row_cnt
         name: 线索案件关联记录数
-        description: 含重复链接在内的线索-案件关联明细行数（已关联部分）。
+        description: >-
+          含重复链接在内的线索-案件关联明细行数（已关联部分），不可用于替代去重案件数或线索数。
         expression_sql: COUNT(CASE WHEN is_linked_to_case = true THEN 1 END)
         agg_type: count
         unit: 条
@@ -565,15 +792,42 @@ datasets:
         version: v1.0
       - code: linked_dedup_clue_cnt
         name: 去重关联线索数
-        description: 已关联案件的唯一 clue_id 数量。
+        description: >-
+          仅统计已关联案件（is_linked_to_case = true）的唯一 clue_id 数量；
+          不适用于孤立线索，也不适用于统计去重案件数。
         expression_sql: COUNT(DISTINCT CASE WHEN is_linked_to_case = true THEN clue_id END)
         agg_type: count_distinct
         unit: 条
         status: certified
         version: v1.0
+        synonyms: [已关联线索数, 已关联去重线索数]
+      - code: linked_dedup_case_cnt
+        name: 关联去重案件数
+        description: >-
+          已关联线索对应的去重案件数（按 case_number 去重，排除孤立线索）。
+          统计各线索类型关联案件数时必须使用本指标，不得用去重线索数替代。
+        expression_sql: COUNT(DISTINCT CASE WHEN is_linked_to_case = true THEN case_number END)
+        agg_type: count_distinct
+        unit: 起
+        status: certified
+        version: v1.0
+        synonyms: [关联案件数, 线索关联案件数, 去重关联案件数, 有关联线索的案件数]
+      - code: linked_solved_case_cnt
+        name: 线索关联已破案件数
+        description: >-
+          有关联线索且已破案（is_linked_to_case = true AND is_solved = true）的去重案件数
+          （按 case_number 去重，严禁计关联行或去重线索数）。
+        expression_sql: >
+          COUNT(DISTINCT CASE WHEN is_linked_to_case = true AND is_solved = true
+          THEN case_number END)
+        agg_type: count_distinct
+        unit: 起
+        status: certified
+        version: v1.0
+        synonyms: [有关联线索的已破案件数, 关联已破案件数, 已破关联案件数]
       - code: clue_link_rate
         name: 线索关联案件率
-        description: 已关联案件的去重线索数占全部线索数的比例。
+        description: 已关联案件的去重线索数占全部去重线索数（含孤立线索）的比例。
         expression_sql: >
           CASE WHEN COUNT(DISTINCT clue_id) = 0 THEN 0
           ELSE COUNT(DISTINCT CASE WHEN is_linked_to_case = true THEN clue_id END)::numeric
@@ -608,6 +862,43 @@ datasets:
         data_type: string
         value_mode: enum
         enum_values: [基础线索, 涉网线索, 串并线索, 建模线索]
+      - code: is_linked_to_case
+        name: 是否已关联案件
+        column_expr: is_linked_to_case
+        data_type: boolean
+        value_mode: enum
+        enum_values: ["true", "false"]
+        synonyms: [关联标记, 孤立标记]
+      - code: is_solved
+        name: 是否破案
+        column_expr: is_solved
+        data_type: boolean
+        value_mode: enum
+        enum_values: ["true", "false"]
+      - code: is_theft_case
+        name: 是否盗抢案件
+        column_expr: is_theft_case
+        data_type: boolean
+        value_mode: enum
+        enum_values: ["true", "false"]
+      - code: case_status
+        name: 案件状态
+        column_expr: case_status
+        data_type: string
+        value_mode: enum
+        enum_values: [已破案, 已结案, 移送起诉, 在侦, 立案侦查, 挂起待核]
+      - code: case_type
+        name: 案件类型
+        column_expr: case_type
+        data_type: string
+        value_mode: enum
+        enum_values: [刑事案件, 行政案件]
+      - code: business_domain
+        name: 业务领域
+        column_expr: business_domain
+        data_type: string
+        value_mode: enum
+        enum_values: [网安侦查, 刑侦侵财, 情报研判, 治安防控, 大数据建模]
       - code: model_name
         name: 建模模型名称
         column_expr: model_name
@@ -621,7 +912,17 @@ datasets:
         column_expr: belong_city
         data_type: string
         value_mode: enum
-        enum_values: [广州市, 深圳市, 佛山市, 东莞市, 珠海市, 惠州市, 中山市, 汕头市, 江门市, 湛江市]
+        enum_values:
+          - 广州市
+          - 深圳市
+          - 佛山市
+          - 东莞市
+          - 珠海市
+          - 惠州市
+          - 中山市
+          - 汕头市
+          - 江门市
+          - 湛江市
     golden_sqls:
       - code: gs_clue_case_dedup_compare
         question: 对比线索案件关联表的原始记录数、去重案件数与去重破案率 vs 不去重行破案率差异？
@@ -631,8 +932,16 @@ datasets:
             COUNT(*) AS link_rows,
             COUNT(DISTINCT case_number) AS dedup_cases,
             COUNT(DISTINCT CASE WHEN is_solved THEN case_number END) AS dedup_solved_cases,
-            ROUND(COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric / NULLIF(COUNT(DISTINCT case_number), 0) * 100, 2) AS dedup_clearance_pct,
-            ROUND(COUNT(CASE WHEN is_solved THEN 1 END)::numeric / NULLIF(COUNT(*), 0) * 100, 2) AS naive_row_clearance_pct
+            ROUND(
+              COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric
+              / NULLIF(COUNT(DISTINCT case_number), 0) * 100,
+              2
+            ) AS dedup_clearance_pct,
+            ROUND(
+              COUNT(CASE WHEN is_solved THEN 1 END)::numeric
+              / NULLIF(COUNT(*), 0) * 100,
+              2
+            ) AS naive_row_clearance_pct
           FROM public.vw_case_clue_link_wide
           WHERE is_linked_to_case = true
           LIMIT 5
@@ -645,7 +954,11 @@ datasets:
             model_name,
             COUNT(DISTINCT clue_id) AS clue_cnt,
             COUNT(DISTINCT case_number) AS linked_case_cnt,
-            ROUND(COUNT(DISTINCT CASE WHEN model_feedback_flag = '1' THEN clue_id END)::numeric / NULLIF(COUNT(DISTINCT clue_id), 0) * 100, 2) AS feedback_rate_pct
+            ROUND(
+              COUNT(DISTINCT CASE WHEN model_feedback_flag = '1' THEN clue_id END)::numeric
+              / NULLIF(COUNT(DISTINCT clue_id), 0) * 100,
+              2
+            ) AS feedback_rate_pct
           FROM public.vw_case_clue_link_wide
           WHERE is_model_clue = true
           GROUP BY model_name
@@ -666,6 +979,7 @@ datasets:
           ORDER BY orphan_clue_cnt DESC
           LIMIT 30
         tags: [孤立线索, 边界值]
+        metric_codes: [orphan_clue_cnt]
 
   - code: vw_clue_intel_task_wide
     name: 线索情报任务处置宽表
@@ -705,7 +1019,8 @@ datasets:
         description: 转案标记为1的情报占全部情报的比例。
         expression_sql: >
           CASE WHEN COUNT(CASE WHEN record_category = '情报' THEN 1 END) = 0 THEN 0
-          ELSE COUNT(CASE WHEN record_category = '情报' AND transfer_case_flag = '1' THEN 1 END)::numeric
+          ELSE COUNT(CASE WHEN record_category = '情报'
+          AND transfer_case_flag = '1' THEN 1 END)::numeric
           / COUNT(CASE WHEN record_category = '情报' THEN 1 END) END
         agg_type: ratio
         unit: "%"
@@ -716,7 +1031,8 @@ datasets:
         description: 超期标记为1的任务占全部任务的比例。
         expression_sql: >
           CASE WHEN COUNT(CASE WHEN record_category = '任务' THEN 1 END) = 0 THEN 0
-          ELSE COUNT(CASE WHEN record_category = '任务' AND overdue_flag = '1' THEN 1 END)::numeric
+          ELSE COUNT(CASE WHEN record_category = '任务'
+          AND overdue_flag = '1' THEN 1 END)::numeric
           / COUNT(CASE WHEN record_category = '任务' THEN 1 END) END
         agg_type: ratio
         unit: "%"
@@ -727,7 +1043,8 @@ datasets:
         description: 已回复任务占全部任务的比例。
         expression_sql: >
           CASE WHEN COUNT(CASE WHEN record_category = '任务' THEN 1 END) = 0 THEN 0
-          ELSE COUNT(CASE WHEN record_category = '任务' AND reply_flag = '1' THEN 1 END)::numeric
+          ELSE COUNT(CASE WHEN record_category = '任务'
+          AND reply_flag = '1' THEN 1 END)::numeric
           / COUNT(CASE WHEN record_category = '任务' THEN 1 END) END
         agg_type: ratio
         unit: "%"
@@ -753,7 +1070,17 @@ datasets:
         column_expr: belong_city
         data_type: string
         value_mode: enum
-        enum_values: [广州市, 深圳市, 佛山市, 东莞市, 珠海市, 惠州市, 中山市, 汕头市, 江门市, 湛江市]
+        enum_values:
+          - 广州市
+          - 深圳市
+          - 佛山市
+          - 东莞市
+          - 珠海市
+          - 惠州市
+          - 中山市
+          - 汕头市
+          - 江门市
+          - 湛江市
     golden_sqls:
       - code: gs_cit_category_summary
         question: 线索、情报、任务三大类的数量及跨表关联案件总数？
@@ -776,9 +1103,21 @@ datasets:
           SELECT
             belong_city,
             COUNT(*) AS task_cnt,
-            ROUND(SUM(CASE WHEN overdue_flag = '1' THEN 1 ELSE 0 END)::numeric / NULLIF(COUNT(*), 0) * 100, 2) AS overdue_rate_pct,
-            ROUND(SUM(CASE WHEN reply_flag = '1' THEN 1 ELSE 0 END)::numeric / NULLIF(COUNT(*), 0) * 100, 2) AS reply_rate_pct,
-            ROUND(SUM(CASE WHEN case_filed_flag = '1' THEN 1 ELSE 0 END)::numeric / NULLIF(COUNT(*), 0) * 100, 2) AS case_filed_rate_pct
+            ROUND(
+              SUM(CASE WHEN overdue_flag = '1' THEN 1 ELSE 0 END)::numeric
+              / NULLIF(COUNT(*), 0) * 100,
+              2
+            ) AS overdue_rate_pct,
+            ROUND(
+              SUM(CASE WHEN reply_flag = '1' THEN 1 ELSE 0 END)::numeric
+              / NULLIF(COUNT(*), 0) * 100,
+              2
+            ) AS reply_rate_pct,
+            ROUND(
+              SUM(CASE WHEN case_filed_flag = '1' THEN 1 ELSE 0 END)::numeric
+              / NULLIF(COUNT(*), 0) * 100,
+              2
+            ) AS case_filed_rate_pct
           FROM public.vw_clue_intel_task_wide
           WHERE record_category = '任务'
           GROUP BY belong_city
@@ -795,7 +1134,11 @@ datasets:
             COUNT(*) AS intel_cnt,
             SUM(CASE WHEN published_flag = '1' THEN 1 ELSE 0 END) AS published_cnt,
             SUM(CASE WHEN leadership_approve_flag = '1' THEN 1 ELSE 0 END) AS approved_cnt,
-            ROUND(SUM(CASE WHEN transfer_case_flag = '1' THEN 1 ELSE 0 END)::numeric / NULLIF(COUNT(*), 0) * 100, 2) AS transfer_rate_pct
+            ROUND(
+              SUM(CASE WHEN transfer_case_flag = '1' THEN 1 ELSE 0 END)::numeric
+              / NULLIF(COUNT(*), 0) * 100,
+              2
+            ) AS transfer_rate_pct
           FROM public.vw_clue_intel_task_wide
           WHERE record_category = '情报'
           GROUP BY sub_type
@@ -806,7 +1149,8 @@ datasets:
 
   - code: vw_person_gang_profile_wide
     name: 人员团伙画像分析宽表
-    description: 19,200名虚构自然人宽表画像，关联7类人员子类型标签、团伙归属、涉案数、手机号与网络账号数。
+    description: >-
+      19,200名虚构自然人宽表画像，关联7类人员子类型标签、团伙归属、涉案数、手机号与网络账号数。
     source_schema: public
     source_table: vw_person_gang_profile_wide
     allow_track2_sql: true
@@ -866,7 +1210,17 @@ datasets:
         column_expr: belong_city
         data_type: string
         value_mode: enum
-        enum_values: [广州市, 深圳市, 佛山市, 东莞市, 珠海市, 惠州市, 中山市, 汕头市, 江门市, 湛江市]
+        enum_values:
+          - 广州市
+          - 深圳市
+          - 佛山市
+          - 东莞市
+          - 珠海市
+          - 惠州市
+          - 中山市
+          - 汕头市
+          - 江门市
+          - 湛江市
       - code: primary_gang_type
         name: 主团伙类型
         column_expr: primary_gang_type
@@ -881,9 +1235,18 @@ datasets:
           SELECT
             COUNT(DISTINCT cert_number) AS total_persons,
             COUNT(DISTINCT CASE WHEN is_suspect THEN cert_number END) AS suspect_cnt,
-            COUNT(DISTINCT CASE WHEN is_suspect AND is_criminal_record THEN cert_number END) AS criminal_suspect_cnt,
-            COUNT(DISTINCT CASE WHEN is_suspect AND is_key_person THEN cert_number END) AS key_suspect_cnt,
-            COUNT(DISTINCT CASE WHEN is_suspect AND is_knife_buyer THEN cert_number END) AS knife_suspect_cnt,
+            COUNT(
+              DISTINCT CASE WHEN is_suspect AND is_criminal_record
+              THEN cert_number END
+            ) AS criminal_suspect_cnt,
+            COUNT(
+              DISTINCT CASE WHEN is_suspect AND is_key_person
+              THEN cert_number END
+            ) AS key_suspect_cnt,
+            COUNT(
+              DISTINCT CASE WHEN is_suspect AND is_knife_buyer
+              THEN cert_number END
+            ) AS knife_suspect_cnt,
             COUNT(DISTINCT CASE WHEN is_serial_suspect THEN cert_number END) AS serial_suspect_cnt
           FROM public.vw_person_gang_profile_wide
           LIMIT 5
@@ -971,7 +1334,11 @@ datasets:
             COUNT(*) AS order_cnt,
             ROUND(SUM(payment_amount), 2) AS total_amount,
             SUM(CASE WHEN is_suspect_person THEN 1 ELSE 0 END) AS suspect_order_cnt,
-            ROUND(SUM(CASE WHEN is_suspect_person THEN 1 ELSE 0 END)::numeric / NULLIF(COUNT(*), 0) * 100, 2) AS suspect_ratio_pct
+            ROUND(
+              SUM(CASE WHEN is_suspect_person THEN 1 ELSE 0 END)::numeric
+              / NULLIF(COUNT(*), 0) * 100,
+              2
+            ) AS suspect_ratio_pct
           FROM public.vw_behavior_order_wide
           GROUP BY order_category
           ORDER BY order_cnt DESC
@@ -1017,11 +1384,23 @@ datasets:
     metrics:
       - code: relation_cnt
         name: 关系记录总数
+        description: 关系边记录行数（COUNT(*)），不等同于 cumulative_count 累计次数总和。
         expression_sql: COUNT(*)
         agg_type: count
         unit: 条
         status: certified
         version: v1.0
+      - code: cumulative_count_sum
+        name: 累计发现次数总和
+        description: >-
+          关系记录累计发现/伴随次数（cumulative_count）的总和。询问“累计伴随次数总和/
+          累计次数总和”时必须使用本指标，不得用 relation_cnt（关系行数）代替。
+        expression_sql: SUM(cumulative_count)
+        agg_type: sum
+        unit: 次
+        status: certified
+        version: v1.0
+        synonyms: [累计伴随次数总和, 累计伴随次数, 累计次数总和, 累计发现次数, 总伴随次数, 累计次数]
     dimensions:
       - code: rel_date
         name: 关系日期
@@ -1036,7 +1415,18 @@ datasets:
         column_expr: relation_type
         data_type: string
         value_mode: enum
-        enum_values: [线索-案件, 线索-情报, 线索-任务, 嫌疑人-案件, 团伙-成员, 人员-手机号, 人员-网络账号, 手机号-网络账号, 群组-网络账号, 手机号伴随, 手机号常活跃地]
+        enum_values:
+          - 线索-案件
+          - 线索-情报
+          - 线索-任务
+          - 嫌疑人-案件
+          - 团伙-成员
+          - 人员-手机号
+          - 人员-网络账号
+          - 手机号-网络账号
+          - 群组-网络账号
+          - 手机号伴随
+          - 手机号常活跃地
       - code: confidence
         name: 置信度
         column_expr: confidence
@@ -1059,12 +1449,13 @@ datasets:
           LIMIT 20
         tags: [关系网络, 置信度]
       - code: gs_companion_high_conf
-        question: 手机号伴随关系按置信度统计及累计伴随次数？
+        question: 手机号伴随关系按置信度统计关系对数、累计伴随次数总和与均值？
         dialect: postgres
         sql_text: >
           SELECT
             confidence,
             COUNT(*) AS pair_cnt,
+            SUM(cumulative_count) AS cumulative_count_sum,
             ROUND(AVG(cumulative_count)::numeric, 2) AS avg_companion_cnt
           FROM public.vw_entity_relation_wide
           WHERE relation_type = '手机号伴随'
@@ -1072,86 +1463,153 @@ datasets:
           ORDER BY pair_cnt DESC
           LIMIT 10
         tags: [手机号伴随, 关系分析]
+        metric_codes: [relation_cnt, cumulative_count_sum]
 
 business_rules:
   - code: br_case_dedup_clearance
     dataset_code: vw_case_situation_wide
     title: 破案率必须按案件编号去重计算
-    rule_text: 统计立案数、破案数与破案率时，分子分母均必须按 case_number 去重（COUNT(DISTINCT case_number)）；在关联明细视图 vw_case_clue_link_wide 上严禁按关联行数直接相除。
+    rule_text: >-
+      统计立案数、破案数与破案率时，分子分母均必须按 case_number 去重
+      （COUNT(DISTINCT case_number)）；在关联明细视图 vw_case_clue_link_wide 上
+      严禁按关联行数直接相除。
     rule_type: metric_policy
-    sql_expr: COUNT(DISTINCT CASE WHEN is_solved = true THEN case_number END)::numeric / NULLIF(COUNT(DISTINCT case_number), 0)
+    sql_expr: >-
+      COUNT(DISTINCT CASE WHEN is_solved = true THEN case_number END)::numeric
+      / NULLIF(COUNT(DISTINCT case_number), 0)
     triggers: [破案率, 去重破案率, 侦破率, 立案数, 破案数]
     priority: 10
     is_active: true
   - code: br_case_time_window
     dataset_code: vw_case_situation_wide
     title: 固定数据基准日期与两年时间窗
-    rule_text: 全库为固定种子（20261227）生成的近两年模拟数据，覆盖 2025-01-01 至 2026-12-26（基准截止日 AS_OF_DATE = 2026-12-26）。分析“最近一个月/本月”请以 2026-12-26 为参考截止日。
+    rule_text: >-
+      全库为固定种子（20261227）生成的近两年模拟数据，覆盖 2025-01-01 至 2026-12-26
+      （基准截止日 AS_OF_DATE = 2026-12-26）。分析“最近一个月/本月/截至2026-12-26”
+      请以 2026-12-26 为参考截止日，不得误用系统当天日期。
     rule_type: terminology
-    triggers: [最近, 本月, 上月, 近两年, 趋势, 同比, 环比]
+    triggers: [最近, 本月, 上月, 近两年, 趋势, 同比, 环比, 截至]
     priority: 15
     is_active: true
   - code: br_case_solved_gap
     dataset_code: vw_case_situation_wide
-    title: 破案时间与办案时长为本体缺口模拟扩展字段
-    rule_text: 原始案件本体缺少独立的破案时间/结案时间字段。当前库已模拟扩展 solved_time、close_time、is_solved 和 case_duration_days = (solved_time - case_time) 天；同日破案计为 0 天，在侦案件时长为 NULL。
+    title: 破案时间、当日破案与超期积案口径说明
+    rule_text: >-
+      原始案件本体缺少独立破案/结案时间字段，本库扩展了 solved_time、close_time、
+      is_solved 与 case_duration_days = (solved_time - case_time) 天。
+      （1）“当日破案/同日破案”指立案同日破案（is_solved = true AND case_duration_days = 0），
+      不是查询执行当天日期。
+      （2）未破案件（is_solved = false，覆盖在侦/立案侦查/挂起待核）的 case_duration_days
+      为 NULL，统计超180天在侦积案必须使用 is_solved = false AND
+      (DATE '2026-12-26' - case_time) > 180（严格大于180天），严禁用 case_duration_days > 180
+      或仅筛选 case_status = '在侦'。
     rule_type: terminology
-    triggers: [办案时长, 破案时间, 结案时间, 本体缺口]
+    triggers: [办案时长, 破案时间, 结案时间, 本体缺口, 当日破案, 同日破案, 积案, 超180天, 超期未破]
     priority: 20
     is_active: true
   - code: br_case_theft_subset
     dataset_code: vw_case_situation_wide
-    title: 盗抢案件是案件主表的子集
-    rule_text: 案件主表共 10,000 起案件，其中盗抢案件（is_theft_case = true）共 3,500 起，二者不可重复相加。
-    rule_type: default_filter
-    sql_expr: is_theft_case = true
+    title: 盗抢案件是案件主表的子集（禁止默认过滤）
+    rule_text: >-
+      案件主表全量为 10,000 起（已破 5,861 起，去重破案率 58.61%），其中盗抢案件
+      （is_theft_case = true）为子集 3,500 起，二者不可重复相加。严禁在未明确要求盗抢时
+      添加 is_theft_case = true 过滤条件；仅当用户明确提及盗抢/盗窃/抢劫/抢夺时才筛选。
+    rule_type: terminology
     triggers: [盗抢, 盗窃, 抢劫, 抢夺]
     priority: 25
+    is_active: true
+  - code: br_case_yoy_mom_baseline
+    dataset_code: vw_case_situation_wide
+    title: 同比与环比需包含本期、基期数量及增长率
+    rule_text: >-
+      同比/环比分析默认以立案日期 case_time 按月统计。当问题要求给出同比/环比基期数量时，
+      结果应同时包含本期值、基期值（同比为去年同月，环比为上月）及增长率（%）；若当前通道
+      仅输出增长率列而缺少基期数量列，应说明需基期对照计算，不得省略基期数或编造数值。
+    rule_type: metric_policy
+    triggers: [同比, 环比, 基期, 增长率, 增幅]
+    priority: 28
     is_active: true
   - code: br_case_anomaly_months
     dataset_code: vw_case_situation_wide
     title: 2026-07 与 2026-10 注入了高发异常峰值
-    rule_text: 深圳市、广州市、佛山市在 2026-07 与 2026-10 模拟注入了案件高发异常峰值（is_anomaly_flag = true），并伴随短期破案率阶段性下降。
+    rule_text: >-
+      深圳市、广州市、佛山市在 2026-07 与 2026-10 模拟注入了案件高发异常峰值
+      （is_anomaly_flag = true），并伴随短期破案率阶段性下降。
     rule_type: terminology
     triggers: [异常, 峰值, 波动, 激增, 飙升]
     priority: 30
     is_active: true
   - code: br_case_clue_orphan
     dataset_code: vw_case_clue_link_wide
-    title: 线索关联率分母须包含未挂接孤立线索
-    rule_text: 全部 18,000 条线索中存在 6,286 条（34.92%）未挂接任何案件的孤立线索（is_linked_to_case = false，case_number 为 NULL），统计线索关联率时分母应使用 COUNT(DISTINCT clue_id) 且不得过滤掉孤立线索。
+    title: 孤立线索、关联线索与去重案件口径区分
+    rule_text: >-
+      全部 18,000 条线索中有 6,286 条（34.92%）未挂接案件的孤立线索
+      （is_linked_to_case = false，case_number 为 NULL）。统计孤立线索用 orphan_clue_cnt，
+      已关联去重线索用 linked_dedup_clue_cnt，线索关联率分母须用 COUNT(DISTINCT clue_id)
+      保留孤立线索；统计关联去重案件数用 linked_dedup_case_cnt，关联已破案件数用
+      linked_solved_case_cnt，严禁用关联记录行数或去重线索数替代去重案件数。
     rule_type: metric_policy
-    triggers: [线索关联率, 孤立线索, 未关联线索]
+    triggers: [线索关联率, 孤立线索, 未关联线索, 关联案件, 有关联线索, 去重案件]
     priority: 35
     is_active: true
   - code: br_case_serial_similarity
     dataset_code: vw_case_situation_wide
     title: 串并案与相似案件口径说明
-    rule_text: 串并案分析基于共同嫌疑人或共同团伙识别在侦案件；相似案件分析基于相同线索/嫌疑人/团伙关联已办结案件。可通过 primary_gang_name、is_serial_candidate 与 vw_person_gang_profile_wide.is_serial_suspect 快速筛查。
+    rule_text: >-
+      串并案分析基于共同嫌疑人或共同团伙识别在侦案件；相似案件分析基于相同线索/嫌疑人/团伙
+      关联已办结案件。可通过 primary_gang_name、is_serial_candidate 与
+      vw_person_gang_profile_wide.is_serial_suspect 快速筛查。
     rule_type: terminology
     triggers: [串并案, 相似案件, 团伙, 共同嫌疑人]
     priority: 40
     is_active: true
+  - code: br_task_overdue_and_intel_transfer
+    dataset_code: vw_clue_intel_task_wide
+    title: 情报转案率与任务超期率分母限制
+    rule_text: >-
+      在 vw_clue_intel_task_wide 统一视图中，情报转案率仅以 record_category = '情报'
+      为分母，任务超期率/回复率仅以 record_category = '任务' 为分母。
+    rule_type: metric_policy
+    triggers: [情报转案率, 任务超期率, 任务回复率]
+    priority: 45
+    is_active: true
+  - code: br_relation_cumulative_count
+    dataset_code: vw_entity_relation_wide
+    title: 关系累计次数必须对 cumulative_count 求和
+    rule_text: >-
+      询问手机号伴随等关系的“累计伴随次数总和/累计发现次数总和”时，必须使用
+      SUM(cumulative_count)（指标 cumulative_count_sum），严禁以 COUNT(*) 关系行数替代。
+    rule_type: metric_policy
+    triggers: [累计伴随次数, 累计次数, 累计发现次数, 伴随]
+    priority: 48
+    is_active: true
   - code: br_synthetic_data_disclaimer
     title: 全虚构数据与零真实隐私声明
-    rule_text: 证件号均以 99 开头、手机号均以 120 开头、IP 均为 RFC5737 测试网段（198.51.100.x），不存储任何明文密码，全部指标仅供问数功能演示与评测。
+    rule_text: >-
+      证件号均以 99 开头、手机号均以 120 开头、IP 均为 RFC5737 测试网段（198.51.100.x），
+      不存储任何明文密码，全部指标仅供问数功能演示与评测。
     rule_type: terminology
     triggers: [隐私, 证件, 手机号, 真实, 密码]
     priority: 50
     is_active: true
   - code: br_org_material_gap
     title: 组织团伙与案件材料关联补齐说明
-    rule_text: 原始组织本体无直接业务属性、案件材料本体缺少案件编号字段。本库已模拟补齐 gang_id/gang_name/org_type/risk_level 及材料表 case_number（保留约 5% 空值边界）。
+    rule_text: >-
+      原始组织本体无直接业务属性、案件材料本体缺少案件编号字段。本库已模拟补齐
+      gang_id/gang_name/org_type/risk_level 及材料表 case_number（保留约 5% 空值边界）。
     rule_type: terminology
     triggers: [团伙, 组织, 材料, 缺口]
     priority: 60
     is_active: true
-  - code: br_task_overdue_and_intel_transfer
-    dataset_code: vw_clue_intel_task_wide
-    title: 情报转案率与任务超期率分母限制
-    rule_text: 在 vw_clue_intel_task_wide 统一视图中，情报转案率仅以 record_category = '情报' 为分母，任务超期率/回复率仅以 record_category = '任务' 为分母。
-    rule_type: default_filter
-    triggers: [情报转案率, 任务超期率, 任务回复率]
-    priority: 45
+  - code: br_case_ambiguity_and_followup
+    title: 歧义追问与多轮条件继承说明
+    rule_text: >-
+      提问缺少明确指标、维度、筛选对象或时间范围（如仅含代词“那个/这个/两边/前几个/那类”
+      或笼统请求“看情况/只看异常”）时，应先向用户追问澄清，避免猜测排行或直接返回明细；
+      多轮追问（如“其中2025年立案的呢？”）必须完整继承上一轮的过滤条件（如所属城市、
+      是否破案 is_solved = true、案件来源、案件类型等）。
+    rule_type: terminology
+    triggers: [那个, 这个, 两边, 前几个, 只看异常, 对比一下, 帮我看一下, 其中, 这些案件]
+    priority: 65
     is_active: true
 """

@@ -120,22 +120,52 @@ async def compute_baseline(
                       MAX(case_time) AS max_case_time,
                       COUNT(DISTINCT case_number) AS case_cnt,
                       COUNT(DISTINCT CASE WHEN is_solved THEN case_number END) AS solved_case_cnt,
-                      COUNT(DISTINCT CASE WHEN NOT is_solved THEN case_number END) AS investigating_case_cnt,
-                      COUNT(DISTINCT CASE WHEN is_theft_case THEN case_number END) AS theft_case_cnt,
-                      ROUND(COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric
-                        / NULLIF(COUNT(DISTINCT case_number), 0) * 100, 2) AS dedup_clearance_rate_pct,
-                      ROUND(AVG(CASE WHEN is_solved THEN case_duration_days END)::numeric, 2) AS avg_solve_days,
-                      ROUND((PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY case_duration_days)
-                        FILTER (WHERE is_solved))::numeric, 2) AS median_solve_days,
-                      ROUND((PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY case_duration_days)
-                        FILTER (WHERE is_solved))::numeric, 2) AS p90_solve_days,
-                      COUNT(DISTINCT CASE WHEN is_solved AND case_duration_days = 0 THEN case_number END) AS same_day_solved_cnt,
-                      COUNT(DISTINCT CASE WHEN NOT is_solved AND ('2026-12-26'::date - case_time) > 180 THEN case_number END) AS backlog_over_180d_cnt,
-                      COUNT(DISTINCT CASE WHEN has_linked_clue THEN case_number END) AS clue_linked_case_cnt,
-                      COUNT(DISTINCT CASE WHEN is_anomaly_flag THEN case_number END) AS anomaly_case_cnt,
+                      COUNT(DISTINCT CASE WHEN NOT is_solved THEN case_number END)
+                        AS investigating_case_cnt,
+                      COUNT(DISTINCT CASE WHEN is_theft_case THEN case_number END)
+                        AS theft_case_cnt,
+                      ROUND(
+                        COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric
+                        / NULLIF(COUNT(DISTINCT case_number), 0) * 100,
+                        2
+                      ) AS dedup_clearance_rate_pct,
+                      ROUND(
+                        AVG(CASE WHEN is_solved THEN case_duration_days END)::numeric,
+                        2
+                      ) AS avg_solve_days,
+                      ROUND(
+                        (
+                          PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY case_duration_days)
+                          FILTER (WHERE is_solved)
+                        )::numeric,
+                        2
+                      ) AS median_solve_days,
+                      ROUND(
+                        (
+                          PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY case_duration_days)
+                          FILTER (WHERE is_solved)
+                        )::numeric,
+                        2
+                      ) AS p90_solve_days,
+                      COUNT(
+                        DISTINCT CASE WHEN is_solved AND case_duration_days = 0
+                        THEN case_number END
+                      ) AS same_day_solved_cnt,
+                      COUNT(
+                        DISTINCT CASE WHEN NOT is_solved
+                        AND ('2026-12-26'::date - case_time) > 180
+                        THEN case_number END
+                      ) AS backlog_over_180d_cnt,
+                      COUNT(DISTINCT CASE WHEN has_linked_clue THEN case_number END)
+                        AS clue_linked_case_cnt,
+                      COUNT(DISTINCT CASE WHEN is_anomaly_flag THEN case_number END)
+                        AS anomaly_case_cnt,
                       ROUND(SUM(theft_loss_amount), 2) AS theft_loss_sum,
                       ROUND(SUM(theft_recovered_amount), 2) AS theft_recovered_sum,
-                      ROUND(SUM(theft_recovered_amount) / NULLIF(SUM(theft_loss_amount), 0) * 100, 2) AS theft_recovery_rate_pct
+                      ROUND(
+                        SUM(theft_recovered_amount) / NULLIF(SUM(theft_loss_amount), 0) * 100,
+                        2
+                      ) AS theft_recovery_rate_pct
                     FROM public.vw_case_situation_wide
                     """
                 )
@@ -147,9 +177,15 @@ async def compute_baseline(
                   COUNT(DISTINCT case_number) AS case_cnt,
                   COUNT(DISTINCT CASE WHEN is_theft_case THEN case_number END) AS theft_case_cnt,
                   COUNT(DISTINCT CASE WHEN is_solved THEN case_number END) AS solved_case_cnt,
-                  ROUND(COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric
-                    / NULLIF(COUNT(DISTINCT case_number), 0) * 100, 2) AS dedup_clearance_rate_pct,
-                  ROUND(AVG(CASE WHEN is_solved THEN case_duration_days END)::numeric, 2) AS avg_solve_days
+                  ROUND(
+                    COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric
+                    / NULLIF(COUNT(DISTINCT case_number), 0) * 100,
+                    2
+                  ) AS dedup_clearance_rate_pct,
+                  ROUND(
+                    AVG(CASE WHEN is_solved THEN case_duration_days END)::numeric,
+                    2
+                  ) AS avg_solve_days
                 FROM public.vw_case_situation_wide
                 GROUP BY 1 ORDER BY 1
                 """
@@ -161,9 +197,15 @@ async def compute_baseline(
                   COUNT(DISTINCT case_number) AS case_cnt,
                   COUNT(DISTINCT CASE WHEN is_theft_case THEN case_number END) AS theft_case_cnt,
                   COUNT(DISTINCT CASE WHEN is_solved THEN case_number END) AS solved_case_cnt,
-                  ROUND(COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric
-                    / NULLIF(COUNT(DISTINCT case_number), 0) * 100, 2) AS dedup_clearance_rate_pct,
-                  ROUND(AVG(CASE WHEN is_solved THEN case_duration_days END)::numeric, 2) AS avg_solve_days
+                  ROUND(
+                    COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric
+                    / NULLIF(COUNT(DISTINCT case_number), 0) * 100,
+                    2
+                  ) AS dedup_clearance_rate_pct,
+                  ROUND(
+                    AVG(CASE WHEN is_solved THEN case_duration_days END)::numeric,
+                    2
+                  ) AS avg_solve_days
                 FROM public.vw_case_situation_wide
                 GROUP BY 1 ORDER BY case_cnt DESC
                 """
@@ -173,9 +215,15 @@ async def compute_baseline(
                 SELECT
                   case_source,
                   COUNT(DISTINCT case_number) AS case_cnt,
-                  ROUND(COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric
-                    / NULLIF(COUNT(DISTINCT case_number), 0) * 100, 2) AS dedup_clearance_rate_pct,
-                  ROUND(AVG(CASE WHEN is_solved THEN case_duration_days END)::numeric, 2) AS avg_solve_days
+                  ROUND(
+                    COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric
+                    / NULLIF(COUNT(DISTINCT case_number), 0) * 100,
+                    2
+                  ) AS dedup_clearance_rate_pct,
+                  ROUND(
+                    AVG(CASE WHEN is_solved THEN case_duration_days END)::numeric,
+                    2
+                  ) AS avg_solve_days
                 FROM public.vw_case_situation_wide
                 GROUP BY 1 ORDER BY case_cnt DESC
                 """
@@ -185,16 +233,31 @@ async def compute_baseline(
                     """
                     SELECT
                       COUNT(*) FILTER (WHERE is_linked_to_case) AS link_rows,
-                      COUNT(DISTINCT case_number) FILTER (WHERE is_linked_to_case) AS dedup_linked_cases,
+                      COUNT(DISTINCT case_number) FILTER (WHERE is_linked_to_case)
+                        AS dedup_linked_cases,
                       COUNT(DISTINCT clue_id) AS total_clues,
                       COUNT(DISTINCT clue_id) FILTER (WHERE is_linked_to_case) AS linked_clues,
-                      COUNT(DISTINCT clue_id) FILTER (WHERE NOT is_linked_to_case) AS orphan_clues,
-                      ROUND(COUNT(DISTINCT clue_id) FILTER (WHERE is_linked_to_case)::numeric
-                        / NULLIF(COUNT(DISTINCT clue_id), 0) * 100, 2) AS clue_link_rate_pct,
-                      ROUND(COUNT(DISTINCT case_number) FILTER (WHERE is_linked_to_case AND is_solved)::numeric
-                        / NULLIF(COUNT(DISTINCT case_number) FILTER (WHERE is_linked_to_case), 0) * 100, 2) AS dedup_clearance_pct,
-                      ROUND(COUNT(*) FILTER (WHERE is_linked_to_case AND is_solved)::numeric
-                        / NULLIF(COUNT(*) FILTER (WHERE is_linked_to_case), 0) * 100, 2) AS naive_row_clearance_pct
+                      COUNT(DISTINCT clue_id) FILTER (WHERE NOT is_linked_to_case)
+                        AS orphan_clues,
+                      ROUND(
+                        COUNT(DISTINCT clue_id) FILTER (WHERE is_linked_to_case)::numeric
+                        / NULLIF(COUNT(DISTINCT clue_id), 0) * 100,
+                        2
+                      ) AS clue_link_rate_pct,
+                      ROUND(
+                        COUNT(DISTINCT case_number)
+                          FILTER (WHERE is_linked_to_case AND is_solved)::numeric
+                        / NULLIF(
+                          COUNT(DISTINCT case_number) FILTER (WHERE is_linked_to_case),
+                          0
+                        ) * 100,
+                        2
+                      ) AS dedup_clearance_pct,
+                      ROUND(
+                        COUNT(*) FILTER (WHERE is_linked_to_case AND is_solved)::numeric
+                        / NULLIF(COUNT(*) FILTER (WHERE is_linked_to_case), 0) * 100,
+                        2
+                      ) AS naive_row_clearance_pct
                     FROM public.vw_case_clue_link_wide
                     """
                 )
@@ -204,18 +267,47 @@ async def compute_baseline(
                     """
                     SELECT
                       COUNT(*) FILTER (WHERE record_category = '情报') AS intel_cnt,
-                      ROUND(COUNT(*) FILTER (WHERE record_category = '情报' AND transfer_case_flag = '1')::numeric
-                        / NULLIF(COUNT(*) FILTER (WHERE record_category = '情报'), 0) * 100, 2) AS intel_transfer_rate_pct,
+                      ROUND(
+                        COUNT(*)
+                          FILTER (WHERE record_category = '情报' AND transfer_case_flag = '1')
+                          ::numeric
+                        / NULLIF(COUNT(*) FILTER (WHERE record_category = '情报'), 0) * 100,
+                        2
+                      ) AS intel_transfer_rate_pct,
                       COUNT(*) FILTER (WHERE record_category = '任务') AS task_cnt,
-                      ROUND(COUNT(*) FILTER (WHERE record_category = '任务' AND overdue_flag = '1')::numeric
-                        / NULLIF(COUNT(*) FILTER (WHERE record_category = '任务'), 0) * 100, 2) AS task_overdue_rate_pct,
-                      ROUND(COUNT(*) FILTER (WHERE record_category = '任务' AND reply_flag = '1')::numeric
-                        / NULLIF(COUNT(*) FILTER (WHERE record_category = '任务'), 0) * 100, 2) AS task_reply_rate_pct,
-                      ROUND(COUNT(*) FILTER (WHERE record_category = '任务' AND case_filed_flag = '1')::numeric
-                        / NULLIF(COUNT(*) FILTER (WHERE record_category = '任务'), 0) * 100, 2) AS task_case_filed_rate_pct,
-                      COUNT(*) FILTER (WHERE record_category = '线索' AND is_model_clue) AS model_clue_cnt,
-                      ROUND(COUNT(*) FILTER (WHERE record_category = '线索' AND is_model_clue AND feedback_flag = '1')::numeric
-                        / NULLIF(COUNT(*) FILTER (WHERE record_category = '线索' AND is_model_clue), 0) * 100, 2) AS model_feedback_rate_pct
+                      ROUND(
+                        COUNT(*)
+                          FILTER (WHERE record_category = '任务' AND overdue_flag = '1')::numeric
+                        / NULLIF(COUNT(*) FILTER (WHERE record_category = '任务'), 0) * 100,
+                        2
+                      ) AS task_overdue_rate_pct,
+                      ROUND(
+                        COUNT(*)
+                          FILTER (WHERE record_category = '任务' AND reply_flag = '1')::numeric
+                        / NULLIF(COUNT(*) FILTER (WHERE record_category = '任务'), 0) * 100,
+                        2
+                      ) AS task_reply_rate_pct,
+                      ROUND(
+                        COUNT(*)
+                          FILTER (WHERE record_category = '任务' AND case_filed_flag = '1')
+                          ::numeric
+                        / NULLIF(COUNT(*) FILTER (WHERE record_category = '任务'), 0) * 100,
+                        2
+                      ) AS task_case_filed_rate_pct,
+                      COUNT(*) FILTER (WHERE record_category = '线索' AND is_model_clue)
+                        AS model_clue_cnt,
+                      ROUND(
+                        COUNT(*)
+                          FILTER (
+                            WHERE record_category = '线索' AND is_model_clue
+                            AND feedback_flag = '1'
+                          )::numeric
+                        / NULLIF(
+                          COUNT(*) FILTER (WHERE record_category = '线索' AND is_model_clue),
+                          0
+                        ) * 100,
+                        2
+                      ) AS model_feedback_rate_pct
                     FROM public.vw_clue_intel_task_wide
                     """
                 )
@@ -253,9 +345,13 @@ async def compute_baseline(
                 SELECT
                   case_month,
                   COUNT(DISTINCT case_number) AS case_cnt,
-                  COUNT(DISTINCT CASE WHEN is_anomaly_flag THEN case_number END) AS anomaly_case_cnt,
-                  ROUND(COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric
-                    / NULLIF(COUNT(DISTINCT case_number), 0) * 100, 2) AS dedup_clearance_rate_pct
+                  COUNT(DISTINCT CASE WHEN is_anomaly_flag THEN case_number END)
+                    AS anomaly_case_cnt,
+                  ROUND(
+                    COUNT(DISTINCT CASE WHEN is_solved THEN case_number END)::numeric
+                    / NULLIF(COUNT(DISTINCT case_number), 0) * 100,
+                    2
+                  ) AS dedup_clearance_rate_pct
                 FROM public.vw_case_situation_wide
                 GROUP BY case_month
                 ORDER BY case_cnt DESC
@@ -279,12 +375,31 @@ async def compute_baseline(
                 await q_rows(
                     """
                     SELECT
-                      (SELECT COUNT(*) FROM public.entity_case WHERE case_end_time IS NOT NULL AND case_end_time < case_start_time) AS case_end_before_start,
-                      (SELECT COUNT(*) FROM public.entity_case WHERE is_solved AND (solved_time < case_time OR solved_time > '2026-12-26'::date)) AS bad_solved_time,
-                      (SELECT COUNT(*) FROM public.entity_case WHERE is_solved AND case_duration_days <> (solved_time - case_time)) AS bad_duration_days,
-                      (SELECT COUNT(*) FROM public.beh_travel_order WHERE arrival_time <= departure_time) AS bad_travel_time,
-                      (SELECT COUNT(*) FROM public.beh_hotel_order WHERE check_out_time <= check_in_time) AS bad_hotel_time,
-                      (SELECT COUNT(*) FROM public.rel_group_account WHERE leave_time IS NOT NULL AND leave_time < join_time) AS bad_group_time
+                      (
+                        SELECT COUNT(*) FROM public.entity_case
+                        WHERE case_end_time IS NOT NULL AND case_end_time < case_start_time
+                      ) AS case_end_before_start,
+                      (
+                        SELECT COUNT(*) FROM public.entity_case
+                        WHERE is_solved
+                        AND (solved_time < case_time OR solved_time > '2026-12-26'::date)
+                      ) AS bad_solved_time,
+                      (
+                        SELECT COUNT(*) FROM public.entity_case
+                        WHERE is_solved AND case_duration_days <> (solved_time - case_time)
+                      ) AS bad_duration_days,
+                      (
+                        SELECT COUNT(*) FROM public.beh_travel_order
+                        WHERE arrival_time <= departure_time
+                      ) AS bad_travel_time,
+                      (
+                        SELECT COUNT(*) FROM public.beh_hotel_order
+                        WHERE check_out_time <= check_in_time
+                      ) AS bad_hotel_time,
+                      (
+                        SELECT COUNT(*) FROM public.rel_group_account
+                        WHERE leave_time IS NOT NULL AND leave_time < join_time
+                      ) AS bad_group_time
                     """
                 )
             )[0],

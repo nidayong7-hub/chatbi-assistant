@@ -58,7 +58,7 @@ async def ensure_database_and_ro_role(
     ro_role: str = DEFAULT_RO_ROLE,
     ro_password: str,
 ) -> dict[str, Any]:
-    """Create dedicated business DB and dedicated read-only role if absent (zero touch to others)."""
+    """Create dedicated business DB and read-only role if absent (zero touch to others)."""
     _assert_safe_target_db(target_db)
     _assert_safe_role(ro_role)
 
@@ -77,13 +77,13 @@ async def ensure_database_and_ro_role(
         escaped_pw = ro_password.replace("'", "''")
         if not exists_role:
             await conn.execute(
-                f'CREATE ROLE "{ro_role}" LOGIN PASSWORD \'{escaped_pw}\' '
+                f"CREATE ROLE \"{ro_role}\" LOGIN PASSWORD '{escaped_pw}' "
                 "NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS"
             )
             created_role = True
         else:
             await conn.execute(
-                f'ALTER ROLE "{ro_role}" LOGIN PASSWORD \'{escaped_pw}\' '
+                f"ALTER ROLE \"{ro_role}\" LOGIN PASSWORD '{escaped_pw}' "
                 "NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS"
             )
 
@@ -150,14 +150,10 @@ async def load_case_situation_db(
 
             # Strictly read-only privileges for ro_role
             await conn.execute(f'REVOKE ALL ON SCHEMA public FROM "{ro_role}"')
-            await conn.execute('REVOKE CREATE ON SCHEMA public FROM PUBLIC')
+            await conn.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
             await conn.execute(f'GRANT USAGE ON SCHEMA public TO "{ro_role}"')
-            await conn.execute(
-                f'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "{ro_role}"'
-            )
-            await conn.execute(
-                f'GRANT SELECT ON ALL TABLES IN SCHEMA public TO "{ro_role}"'
-            )
+            await conn.execute(f'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "{ro_role}"')
+            await conn.execute(f'GRANT SELECT ON ALL TABLES IN SCHEMA public TO "{ro_role}"')
             await conn.execute(
                 f'ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO "{ro_role}"'
             )

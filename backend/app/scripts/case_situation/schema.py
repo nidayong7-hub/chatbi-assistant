@@ -700,9 +700,12 @@ CREATE TABLE IF NOT EXISTS public.beh_mobile_input_method (
 -- ============================================================
 CREATE INDEX IF NOT EXISTS ix_entity_case_time ON public.entity_case(case_time);
 CREATE INDEX IF NOT EXISTS ix_entity_case_city ON public.entity_case(belong_city, belong_district);
-CREATE INDEX IF NOT EXISTS ix_entity_case_type_status ON public.entity_case(case_type, case_status, is_solved);
-CREATE INDEX IF NOT EXISTS ix_entity_clue_time_city ON public.entity_clue(create_time, belong_city);
-CREATE INDEX IF NOT EXISTS ix_entity_intel_time_city ON public.entity_intelligence(create_time, belong_city);
+CREATE INDEX IF NOT EXISTS ix_entity_case_type_status
+    ON public.entity_case(case_type, case_status, is_solved);
+CREATE INDEX IF NOT EXISTS ix_entity_clue_time_city
+    ON public.entity_clue(create_time, belong_city);
+CREATE INDEX IF NOT EXISTS ix_entity_intel_time_city
+    ON public.entity_intelligence(create_time, belong_city);
 CREATE INDEX IF NOT EXISTS ix_entity_task_time_city ON public.entity_task(create_time, belong_city);
 CREATE INDEX IF NOT EXISTS ix_rel_clue_case_case ON public.rel_clue_case(case_number);
 CREATE INDEX IF NOT EXISTS ix_rel_clue_case_clue ON public.rel_clue_case(clue_id);
@@ -714,9 +717,12 @@ CREATE INDEX IF NOT EXISTS ix_rel_gang_person_cert ON public.rel_gang_person(cer
 CREATE INDEX IF NOT EXISTS ix_rel_gang_person_gang ON public.rel_gang_person(gang_id);
 CREATE INDEX IF NOT EXISTS ix_entity_case_item_case ON public.entity_case_item(case_number);
 CREATE INDEX IF NOT EXISTS ix_entity_material_case ON public.entity_material(case_number);
-CREATE INDEX IF NOT EXISTS ix_beh_travel_time ON public.beh_travel_order(order_time, passenger_cert_number);
-CREATE INDEX IF NOT EXISTS ix_beh_hotel_time ON public.beh_hotel_order(order_time, guest_cert_number);
-CREATE INDEX IF NOT EXISTS ix_beh_shopping_time ON public.beh_shopping_order(order_time, buyer_cert_number);
+CREATE INDEX IF NOT EXISTS ix_beh_travel_time
+    ON public.beh_travel_order(order_time, passenger_cert_number);
+CREATE INDEX IF NOT EXISTS ix_beh_hotel_time
+    ON public.beh_hotel_order(order_time, guest_cert_number);
+CREATE INDEX IF NOT EXISTS ix_beh_shopping_time
+    ON public.beh_shopping_order(order_time, buyer_cert_number);
 
 -- ============================================================
 -- 6. Pre-Joined Analytical Wide VIEWs (Single-Relation Targets)
@@ -748,8 +754,12 @@ suspect_agg AS (
         COUNT(DISTINCT rgp.gang_id) AS gang_cnt,
         MIN(org.gang_name) AS primary_gang_name,
         MIN(org.org_type) AS primary_gang_type,
-        COUNT(DISTINCT CASE WHEN cr.cert_number IS NOT NULL THEN rsc.cert_number END) AS criminal_suspect_cnt,
-        COUNT(DISTINCT CASE WHEN kp.cert_number IS NOT NULL THEN rsc.cert_number END) AS key_person_suspect_cnt,
+        COUNT(
+            DISTINCT CASE WHEN cr.cert_number IS NOT NULL THEN rsc.cert_number END
+        ) AS criminal_suspect_cnt,
+        COUNT(
+            DISTINCT CASE WHEN kp.cert_number IS NOT NULL THEN rsc.cert_number END
+        ) AS key_person_suspect_cnt,
         MIN(rsc.disposal_measure) AS primary_disposal_measure
     FROM public.rel_suspectperson_case rsc
     LEFT JOIN public.rel_gang_person rgp ON rgp.cert_number = rsc.cert_number
@@ -919,9 +929,18 @@ SELECT
     '0'::text AS reply_flag,
     '0'::text AS overdue_flag,
     '0'::text AS case_filed_flag,
-    (SELECT COUNT(DISTINCT rc.case_number)::integer FROM public.rel_clue_case rc WHERE rc.clue_id = cl.clue_id) AS linked_case_cnt,
-    (SELECT COUNT(DISTINCT rci.issue_no)::integer FROM public.rel_clue_intelligence rci WHERE rci.clue_id = cl.clue_id) AS linked_intel_cnt,
-    (SELECT COUNT(DISTINCT rct.task_number)::integer FROM public.rel_clue_task rct WHERE rct.clue_id = cl.clue_id) AS linked_task_cnt
+    (
+        SELECT COUNT(DISTINCT rc.case_number)::integer
+        FROM public.rel_clue_case rc WHERE rc.clue_id = cl.clue_id
+    ) AS linked_case_cnt,
+    (
+        SELECT COUNT(DISTINCT rci.issue_no)::integer
+        FROM public.rel_clue_intelligence rci WHERE rci.clue_id = cl.clue_id
+    ) AS linked_intel_cnt,
+    (
+        SELECT COUNT(DISTINCT rct.task_number)::integer
+        FROM public.rel_clue_task rct WHERE rct.clue_id = cl.clue_id
+    ) AS linked_task_cnt
 FROM public.entity_clue cl
 LEFT JOIN public.entity_model_clue mc ON mc.clue_id = cl.clue_id
 UNION ALL
@@ -929,7 +948,11 @@ SELECT
     '情报' AS record_category,
     i.issue_no AS record_id,
     i.intel_type AS sub_type,
-    CASE WHEN i.transfer_case_flag = '1' THEN '已转案' WHEN i.published_flag = '1' THEN '已出刊' ELSE '研判中' END AS status,
+    CASE
+        WHEN i.transfer_case_flag = '1' THEN '已转案'
+        WHEN i.published_flag = '1' THEN '已出刊'
+        ELSE '研判中'
+    END AS status,
     i.create_time,
     i.belong_city,
     i.belong_district,
@@ -1126,27 +1149,65 @@ LEFT JOIN public.entity_key_person kp ON kp.cert_number = p.cert_number;
 
 -- 6.6 多维关联关系分析宽表 (粒度：100,000行核心关系统一视图)
 CREATE VIEW public.vw_entity_relation_wide AS
-SELECT '线索-案件' AS relation_type, id AS rel_id, '线索' AS src_type, clue_id AS src_id, '案件' AS dst_type, case_number AS dst_id, link_source AS detail_tag, '高' AS confidence, 1 AS cumulative_count, create_time AS rel_date FROM public.rel_clue_case
+SELECT
+    '线索-案件' AS relation_type,
+    id AS rel_id,
+    '线索' AS src_type,
+    clue_id AS src_id,
+    '案件' AS dst_type,
+    case_number AS dst_id,
+    link_source AS detail_tag,
+    '高' AS confidence,
+    1 AS cumulative_count,
+    create_time AS rel_date
+FROM public.rel_clue_case
 UNION ALL
-SELECT '线索-情报', id, '线索', clue_id, '情报', issue_no, '线索研判', '高', 1, create_time FROM public.rel_clue_intelligence
+SELECT
+    '线索-情报', id, '线索', clue_id, '情报', issue_no, '线索研判', '高', 1, create_time
+FROM public.rel_clue_intelligence
 UNION ALL
-SELECT '线索-任务', id, '线索', clue_id, '任务', task_number, '任务下发', '高', 1, create_time FROM public.rel_clue_task
+SELECT
+    '线索-任务', id, '线索', clue_id, '任务', task_number, '任务下发', '高', 1, create_time
+FROM public.rel_clue_task
 UNION ALL
-SELECT '嫌疑人-案件', id, '人员', cert_number, '案件', case_number, disposal_measure, '高', 1, create_time FROM public.rel_suspectperson_case
+SELECT
+    '嫌疑人-案件', id, '人员', cert_number, '案件', case_number,
+    disposal_measure, '高', 1, create_time
+FROM public.rel_suspectperson_case
 UNION ALL
-SELECT '团伙-成员', id, '团伙', gang_id, '人员', cert_number, member_role, '中', 1, join_date FROM public.rel_gang_person
+SELECT
+    '团伙-成员', id, '团伙', gang_id, '人员', cert_number, member_role, '中', 1, join_date
+FROM public.rel_gang_person
 UNION ALL
-SELECT '人员-手机号', id, '人员', cert_number, '手机号', mobile, relationship_type, confidence, cumulative_count, last_data_time FROM public.rel_person_mobile
+SELECT
+    '人员-手机号', id, '人员', cert_number, '手机号', mobile,
+    relationship_type, confidence, cumulative_count, last_data_time
+FROM public.rel_person_mobile
 UNION ALL
-SELECT '人员-网络账号', id, '人员', cert_number, '网络账号', userid, relationship_type, confidence, cumulative_count, last_data_time FROM public.rel_person_account
+SELECT
+    '人员-网络账号', id, '人员', cert_number, '网络账号', userid,
+    relationship_type, confidence, cumulative_count, last_data_time
+FROM public.rel_person_account
 UNION ALL
-SELECT '手机号-网络账号', id, '手机号', mobile, '网络账号', userid, relationship_type, confidence, cumulative_count, last_data_time FROM public.rel_mobile_account
+SELECT
+    '手机号-网络账号', id, '手机号', mobile, '网络账号', userid,
+    relationship_type, confidence, cumulative_count, last_data_time
+FROM public.rel_mobile_account
 UNION ALL
-SELECT '群组-网络账号', id, '群组', group_id, '网络账号', userid, group_member_role, '高', 1, last_data_time::date FROM public.rel_group_account
+SELECT
+    '群组-网络账号', id, '群组', group_id, '网络账号', userid,
+    group_member_role, '高', 1, last_data_time::date
+FROM public.rel_group_account
 UNION ALL
-SELECT '手机号伴随', id, '手机号', mobile, '手机号', companion_mobile, '时空伴随', confidence, cumulative_count, last_data_time FROM public.rel_mobile_companion
+SELECT
+    '手机号伴随', id, '手机号', mobile, '手机号', companion_mobile,
+    '时空伴随', confidence, cumulative_count, last_data_time
+FROM public.rel_mobile_companion
 UNION ALL
-SELECT '手机号常活跃地', id, '手机号', mobile, '重点网格', geo_hash, belong_city, '中', cumulative_count, last_data_time FROM public.rel_mobile_active_location;
+SELECT
+    '手机号常活跃地', id, '手机号', mobile, '重点网格', geo_hash,
+    belong_city, '中', cumulative_count, last_data_time
+FROM public.rel_mobile_active_location;
 """
 
 COMMENTS_DDL = """
@@ -1197,7 +1258,8 @@ COMMENT ON TABLE public.beh_input_method IS '输入法行为表';
 COMMENT ON TABLE public.beh_mobile_input_method IS '手机号输入法行为表';
 
 COMMENT ON VIEW public.vw_case_situation_wide IS '案件态势分析宽表（1行1案，无放大）';
-COMMENT ON VIEW public.vw_case_clue_link_wide IS '案件线索关联分析宽表（含重复链接与孤立线索，供去重口径测试）';
+COMMENT ON VIEW public.vw_case_clue_link_wide IS
+    '案件线索关联分析宽表（含重复链接与孤立线索，供去重口径测试）';
 COMMENT ON VIEW public.vw_clue_intel_task_wide IS '线索情报任务处置宽表（3万统一运营视图）';
 COMMENT ON VIEW public.vw_person_gang_profile_wide IS '人员团伙画像分析宽表（1人1行）';
 COMMENT ON VIEW public.vw_behavior_order_wide IS '出行住宿购物行为宽表（10万统一订单视图）';
@@ -1318,7 +1380,8 @@ COMMENT ON COLUMN public.vw_clue_intel_task_wide.feedback_flag IS '是否反馈(
 COMMENT ON COLUMN public.vw_clue_intel_task_wide.transfer_case_flag IS '情报是否转案(1是0否)';
 COMMENT ON COLUMN public.vw_clue_intel_task_wide.published_flag IS '情报是否出刊(1是0否)';
 COMMENT ON COLUMN public.vw_clue_intel_task_wide.cluster_initiated_flag IS '情报是否发集群(1是0否)';
-COMMENT ON COLUMN public.vw_clue_intel_task_wide.leadership_approve_flag IS '是否有领导批示(1是0否)';
+COMMENT ON COLUMN public.vw_clue_intel_task_wide.leadership_approve_flag IS
+    '是否有领导批示(1是0否)';
 COMMENT ON COLUMN public.vw_clue_intel_task_wide.reply_flag IS '任务是否回复(1是0否)';
 COMMENT ON COLUMN public.vw_clue_intel_task_wide.overdue_flag IS '任务是否超期(1是0否)';
 COMMENT ON COLUMN public.vw_clue_intel_task_wide.case_filed_flag IS '任务/情报是否立案(1是0否)';

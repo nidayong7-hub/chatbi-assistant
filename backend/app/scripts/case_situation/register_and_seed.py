@@ -1,7 +1,7 @@
-"""Register read-only PG16 datasource, import semantic layer, sync pg_trgm dims, & verify SQL.
+"""Register read-only PG16 datasource, import semantic layer, sync pg_trgm dims, verify SQL.
 
 Safety rules:
-- Never modifies `chatbi_sales_biz`, `chatbi_ro`, `sales` / `omni_retail` domains, or existing users.
+- Never modifies `chatbi_sales_biz`, `chatbi_ro`, `sales`/`omni_retail` domains, or existing users.
 - Encrypts read-only role credentials using server `CREDENTIALS_MASTER_KEY` (AES-256-GCM).
 - Validates the datasource with live `PostgresConnector.test_connection()` -> `ok_readonly`.
 - Validates every Golden SQL via `SqlGlotQueryGuardrail` and executes against the RO connection.
@@ -58,6 +58,21 @@ async def register_readonly_datasource(
     if existing is None:
         ds_id = uuid.uuid4()
         enc_creds, key_ver = encrypt_credentials(settings, ds_id, {"password": ro_password})
+        meta_payload: dict[str, Any] = {
+            "host": host,
+            "port": port,
+            "database": database,
+            "schema": "public",
+            "username": ro_user,
+            "ssl": False,
+            "ssl_mode": None,
+            "ssl_ca": None,
+            "default_table": "vw_case_situation_wide",
+            "egress_dlp_level": "L2",
+            "no_egress": False,
+        }
+        if owner_id is not None:
+            meta_payload["owner_id"] = str(owner_id)
         ds = DataSource(
             id=ds_id,
             name=DATASOURCE_NAME,
@@ -66,19 +81,7 @@ async def register_readonly_datasource(
                 "本机 chatbi-postgres 独立公安案件态势模拟业务库，严格只读账号 chatbi_case_ro，"
                 "含 44 张本体表与 6 张预聚合分析宽表视图（近两年固定种子全虚构数据）。"
             ),
-            connection_meta_json={
-                "host": host,
-                "port": port,
-                "database": database,
-                "schema": "public",
-                "username": ro_user,
-                "ssl": False,
-                "ssl_mode": None,
-                "ssl_ca": None,
-                "default_table": "vw_case_situation_wide",
-                "egress_dlp_level": "L2",
-                "no_egress": False,
-            },
+            connection_meta_json=meta_payload,
             credentials_encrypted=enc_creds,
             encryption_key_version=key_ver,
             is_read_only=True,
@@ -107,6 +110,8 @@ async def register_readonly_datasource(
                 "no_egress": False,
             }
         )
+        if owner_id is not None:
+            meta["owner_id"] = str(owner_id)
         ds.connection_meta_json = meta
         ds.credentials_encrypted = enc_creds
         ds.encryption_key_version = key_ver
@@ -214,16 +219,18 @@ async def seed_and_verify_case_situation(
     failures: list[dict[str, Any]] = []
     for dset in datasets:
         goldens = list(
-            (
-                await session.execute(
-                    select(GoldenSQL).where(GoldenSQL.dataset_id == dset.id)
-                )
-            )
+            (await session.execute(select(GoldenSQL).where(GoldenSQL.dataset_id == dset.id)))
             .scalars()
             .all()
         )
-        table_ref = f"{dset.source_schema}.{dset.source_table}" if dset.source_schema else dset.source_table
-        allowed_cols = [str(c["name"]) for c in (dset.columns_json or []) if isinstance(c, dict) and c.get("name")]
+        table_ref = (
+            f"{dset.source_schema}.{dset.source_table}" if dset.source_schema else dset.source_table
+        )
+        allowed_cols = [
+            str(c["name"])
+            for c in (dset.columns_json or [])
+            if isinstance(c, dict) and c.get("name")
+        ]
         guard_cfg = DatasetGuardConfig(
             dataset_id=dset.id,
             datasource_id=ds.id,
@@ -270,10 +277,14 @@ async def seed_and_verify_case_situation(
 
     # Dimension summary
     all_dims = (
-        await session.execute(
-            select(Dimension).where(Dimension.dataset_id.in_([d.id for d in datasets]))
+        (
+            await session.execute(
+                select(Dimension).where(Dimension.dataset_id.in_([d.id for d in datasets]))
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     dim_modes: dict[str, int] = {}
     for dm in all_dims:
         dim_modes[dm.value_mode] = dim_modes.get(dm.value_mode, 0) + 1

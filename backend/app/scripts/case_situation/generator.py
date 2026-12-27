@@ -171,9 +171,9 @@ def generate_all(
         lon, lat = CITY_DISTRICTS[city][2]
         key_locs.append(
             (
-                f"LOC-{i+1:05d}",
+                f"LOC-{i + 1:05d}",
                 _synthetic_geohash(rng, city_idx, i),
-                f"{city}{dist}重点网格{i+1:03d}",
+                f"{city}{dist}重点网格{i + 1:03d}",
                 rng.choice(loc_types),
                 city,
                 dist,
@@ -181,8 +181,8 @@ def generate_all(
                 round(lon + rng.uniform(-0.18, 0.18), 6),
                 2,  # GCJ-02 simulated
                 rng.choice(DATA_SOURCES),
-                f"RES-LOC-{i%12:02d}",
-                f"ORIG-LOC-{i+1:06d}",
+                f"RES-LOC-{i % 12:02d}",
+                f"ORIG-LOC-{i + 1:06d}",
             )
         )
     ds.add_table(
@@ -206,22 +206,40 @@ def generate_all(
 
     n_kw = cfg["entity_keyword"]
     kw_seeds = [
-        "开锁", "转账", "跑分", "引流", "返利", "赌球", "两卡", "代收", "暗语", "回收",
-        "接码", "变现", "换卡", "踩点", "望风", "夜行", "刀具", "冷钱包", "中转", "虚拟号",
+        "开锁",
+        "转账",
+        "跑分",
+        "引流",
+        "返利",
+        "赌球",
+        "两卡",
+        "代收",
+        "暗语",
+        "回收",
+        "接码",
+        "变现",
+        "换卡",
+        "踩点",
+        "望风",
+        "夜行",
+        "刀具",
+        "冷钱包",
+        "中转",
+        "虚拟号",
     ]
     kw_rows: list[tuple[Any, ...]] = []
     for i in range(n_kw):
-        kw = f"{kw_seeds[i % len(kw_seeds)]}_词{i+1:03d}"
+        kw = f"{kw_seeds[i % len(kw_seeds)]}_词{i + 1:03d}"
         kw_rows.append(
             (
-                f"KW-{i+1:05d}",
+                f"KW-{i + 1:05d}",
                 kw,
                 rng.choice(BUSINESS_DOMAINS),
                 rng.choice(["线索", "网络账号", "输入法行为", "购物订单"]),
                 rng.choice(RISK_LEVELS),
                 rng.choice(DATA_SOURCES),
-                f"RES-KW-{i%8:02d}",
-                f"ORIG-KW-{i+1:05d}",
+                f"RES-KW-{i % 8:02d}",
+                f"ORIG-KW-{i + 1:05d}",
             )
         )
     ds.add_table(
@@ -249,21 +267,21 @@ def generate_all(
     gang_types: dict[str, str] = {}
     gang_active_from: dict[str, date] = {}
     for i in range(n_org):
-        gid = f"GANG-{i+1:04d}"
+        gid = f"GANG-{i + 1:04d}"
         # First 10 gangs are prominent high-risk serial gangs concentrated in key cities
         if i < 10:
             city = ["深圳市", "广州市", "佛山市", "东莞市"][i % 4]
             otype = "盗抢团伙" if i < 6 else "电诈洗钱团伙"
             rlevel = "高危"
             status = "活跃" if i < 6 else "打掉收网"
-            gname = f"{city[:2]}重点{otype[:2]}团伙{i+1:02d}"
+            gname = f"{city[:2]}重点{otype[:2]}团伙{i + 1:02d}"
             act_from = date(2025, 1 + (i % 6), 1 + (i % 15))
         else:
             city = _pick_city(rng)
             otype = rng.choice(ORG_TYPES)
             rlevel = rng.choices(RISK_LEVELS, weights=[0.25, 0.45, 0.30], k=1)[0]
             status = rng.choices(GANG_STATUSES, weights=[0.45, 0.35, 0.20], k=1)[0]
-            gname = f"{city[:2]}{otype[:2]}虚构团伙{i+1:04d}"
+            gname = f"{city[:2]}{otype[:2]}虚构团伙{i + 1:04d}"
             act_from = rand_date_uniform()
         disbanded = (
             _clamp_date(act_from + timedelta(days=rng.randint(30, 320)))
@@ -277,7 +295,7 @@ def generate_all(
         gang_active_from[gid] = act_from
         org_rows.append(
             (
-                f"ORG-{i+1:05d}",
+                f"ORG-{i + 1:05d}",
                 gid,
                 gname,
                 otype,
@@ -320,7 +338,7 @@ def generate_all(
     mobiles: list[str] = []
     mob_city: dict[str, str] = {}
     for i in range(n_mob):
-        m = f"120{i+1:08d}"
+        m = f"120{i + 1:08d}"
         isp = rng.choice(ISP_TYPES)
         city = _pick_city(rng)
         mobiles.append(m)
@@ -328,7 +346,7 @@ def generate_all(
         dt = _to_dt(rand_date_uniform(), rng.randint(0, 23), rng.randint(0, 59))
         mob_rows.append(
             (
-                f"MOB-{i+1:06d}",
+                f"MOB-{i + 1:06d}",
                 m,
                 f"+86{m}",
                 isp,
@@ -337,8 +355,8 @@ def generate_all(
                 CITY_AREA_CODES[city],
                 city,
                 rng.choice(DATA_SOURCES),
-                f"RES-MOB-{i%20:02d}",
-                f"ORIG-MOB-{i+1:07d}",
+                f"RES-MOB-{i % 20:02d}",
+                f"ORIG-MOB-{i + 1:07d}",
                 dt,
             )
         )
@@ -365,7 +383,16 @@ def generate_all(
     # 4. entity_person (19,200, fake ID prefix 99)
     # ------------------------------------------------------------
     n_person = cfg["entity_person"]
-    occupations = ["自由职业", "物流配送", "餐饮服务", "建筑务工", "个体商户", "技术运维", "无业", "网约车司机"]
+    occupations = [
+        "自由职业",
+        "物流配送",
+        "餐饮服务",
+        "建筑务工",
+        "个体商户",
+        "技术运维",
+        "无业",
+        "网约车司机",
+    ]
     labels = ["高危涉财", "跨城流动", "异常通联", "常驻关注", "常规人员", None]
     person_rows: list[tuple[Any, ...]] = []
     cert_numbers: list[str] = []
@@ -376,12 +403,12 @@ def generate_all(
         birth_month = rng.randint(1, 12)
         birth_day = rng.randint(1, 28)
         bday = date(birth_year, birth_month, birth_day)
-        cert = f"990101{birth_year:04d}{birth_month:02d}{birth_day:02d}{i+1:04d}"
+        cert = f"990101{birth_year:04d}{birth_month:02d}{birth_day:02d}{i + 1:04d}"
         if i >= 9999:
-            cert = f"990102{birth_year:04d}{birth_month:02d}{birth_day:02d}{i-9998:04d}"
+            cert = f"990102{birth_year:04d}{birth_month:02d}{birth_day:02d}{i - 9998:04d}"
         city = _pick_city(rng)
         dist = _pick_district(rng, city)
-        rname = f"{SURNAMES[i % len(SURNAMES)]}演{i+1:05d}"
+        rname = f"{SURNAMES[i % len(SURNAMES)]}演{i + 1:05d}"
         m_ref = mobiles[i] if i < n_mob else None
         first_dt = _to_dt(rand_date_uniform(), rng.randint(0, 23), rng.randint(0, 59))
         last_dt = _to_dt(_clamp_date(first_dt.date() + timedelta(days=rng.randint(0, 240))), 18, 0)
@@ -390,11 +417,11 @@ def generate_all(
         person_name[cert] = rname
         person_rows.append(
             (
-                f"PER-{i+1:06d}",
+                f"PER-{i + 1:06d}",
                 "111",
                 cert,
                 rname,
-                f"绰{i+1:04d}" if i % 5 == 0 else None,
+                f"绰{i + 1:04d}" if i % 5 == 0 else None,
                 1 if rng.random() < 0.72 else 2,
                 bday,
                 str(CITY_AREA_CODES[city]),
@@ -412,8 +439,8 @@ def generate_all(
                 mobiles[(i + 7) % n_mob] if i % 3 == 0 else m_ref,
                 "全虚构人员档案",
                 rng.choice(DATA_SOURCES),
-                f"RES-PER-{i%25:02d}",
-                f"ORIG-PER-{i+1:07d}",
+                f"RES-PER-{i % 25:02d}",
+                f"ORIG-PER-{i + 1:07d}",
                 first_dt,
                 last_dt,
             )
@@ -460,7 +487,7 @@ def generate_all(
         "entity_suspect",
         ["id", "cert_number", "risk_score", "create_time"],
         [
-            (f"SUS-{i+1:06d}", c, rng.randint(45, 99), rand_date_uniform())
+            (f"SUS-{i + 1:06d}", c, rng.randint(45, 99), rand_date_uniform())
             for i, c in enumerate(suspect_certs)
         ],
     )
@@ -471,7 +498,7 @@ def generate_all(
         ["id", "cert_number", "key_person_type", "data_time"],
         [
             (
-                f"KEY-{i+1:06d}",
+                f"KEY-{i + 1:06d}",
                 c,
                 rng.choice(PERSON_KEY_TYPES),
                 _to_dt(rand_date_uniform(), 9, 0),
@@ -487,7 +514,7 @@ def generate_all(
         ["id", "cert_number", "criminal_type", "criminal_record", "data_time"],
         [
             (
-                f"CRM-{i+1:06d}",
+                f"CRM-{i + 1:06d}",
                 c,
                 rng.choice(CRIMINAL_TYPES),
                 f"模拟前科记录{rng.randint(1, 3)}次（已执行完毕）",
@@ -503,7 +530,7 @@ def generate_all(
         "entity_permanent_resident",
         ["id", "cert_number", "belong_city", "data_time"],
         [
-            (f"RES-{i+1:06d}", c, person_city[c], _to_dt(rand_date_uniform(), 8, 0))
+            (f"RES-{i + 1:06d}", c, person_city[c], _to_dt(rand_date_uniform(), 8, 0))
             for i, c in enumerate(res_certs)
         ],
     )
@@ -514,7 +541,12 @@ def generate_all(
         "entity_mental_disorder_person",
         ["id", "cert_number", "condition_desc", "data_time"],
         [
-            (f"MDP-{i+1:06d}", c, rng.choice(["轻度模拟记录", "中度关注记录", "稳定期随访"]), _to_dt(rand_date_uniform(), 11, 0))
+            (
+                f"MDP-{i + 1:06d}",
+                c,
+                rng.choice(["轻度模拟记录", "中度关注记录", "稳定期随访"]),
+                _to_dt(rand_date_uniform(), 11, 0),
+            )
             for i, c in enumerate(md_certs)
         ],
     )
@@ -526,7 +558,7 @@ def generate_all(
         ["id", "cert_number", "purchase_count", "last_purchase_date", "data_time"],
         [
             (
-                f"KNB-{i+1:06d}",
+                f"KNB-{i + 1:06d}",
                 c,
                 rng.randint(1, 5),
                 rand_date_uniform(),
@@ -543,9 +575,11 @@ def generate_all(
         ["id", "cert_number", "platform_role", "data_time"],
         [
             (
-                f"GIG-{i+1:06d}",
+                f"GIG-{i + 1:06d}",
                 c,
-                rng.choice(["外卖骑手(模拟)", "网约车司机(模拟)", "同城闪送(模拟)", "灵工配送(模拟)"]),
+                rng.choice(
+                    ["外卖骑手(模拟)", "网约车司机(模拟)", "同城闪送(模拟)", "灵工配送(模拟)"]
+                ),
                 _to_dt(rand_date_uniform(), 15, 0),
             )
             for i, c in enumerate(gw_certs)
@@ -557,14 +591,14 @@ def generate_all(
     ds.add_table(
         "entity_suspect_mobile",
         ["id", "mobile", "mark_date"],
-        [(f"SMOB-{i+1:06d}", m, rand_date_uniform()) for i, m in enumerate(sus_mobs)],
+        [(f"SMOB-{i + 1:06d}", m, rand_date_uniform()) for i, m in enumerate(sus_mobs)],
     )
     acc_mob_start = min(n_mob - cfg["entity_accomplice_mobile"], 3000)
     acc_mobs = mobiles[acc_mob_start : acc_mob_start + cfg["entity_accomplice_mobile"]]
     ds.add_table(
         "entity_accomplice_mobile",
         ["id", "mobile", "mark_date"],
-        [(f"AMOB-{i+1:06d}", m, rand_date_uniform()) for i, m in enumerate(acc_mobs)],
+        [(f"AMOB-{i + 1:06d}", m, rand_date_uniform()) for i, m in enumerate(acc_mobs)],
     )
 
     # ------------------------------------------------------------
@@ -576,26 +610,28 @@ def generate_all(
     account_app: dict[str, int] = {}
     account_uname: dict[str, str] = {}
     for i in range(n_acc):
-        uid = f"ACC-{i+1:06d}"
-        uname = f"sim_user_{i+1:06d}"
+        uid = f"ACC-{i + 1:06d}"
+        uname = f"sim_user_{i + 1:06d}"
         app_t = rng.choice(APP_TYPES)
         account_ids.append(uid)
         account_app[uid] = app_t
         account_uname[uid] = uname
-        reg_dt = _to_dt(rand_date_uniform() - timedelta(days=rng.randint(0, 365)), rng.randint(0, 23), 0)
+        reg_dt = _to_dt(
+            rand_date_uniform() - timedelta(days=rng.randint(0, 365)), rng.randint(0, 23), 0
+        )
         bind_m = mobiles[i % n_mob] if i % 4 != 0 else None
         acc_rows.append(
             (
-                f"ACCR-{i+1:06d}",
+                f"ACCR-{i + 1:06d}",
                 app_t,
                 APP_NAMES[app_t],
                 f"sim-{app_t}.example.test",
                 uid,
                 uname,
-                f"PUID-{i+1:06d}",
+                f"PUID-{i + 1:06d}",
                 bind_m,
                 f"{uname}@example.test" if i % 3 == 0 else None,
-                f"模拟昵称{i+1:05d}",
+                f"模拟昵称{i + 1:05d}",
                 person_name[cert_numbers[i % n_person]] if i % 2 == 0 else None,
                 reg_dt,
                 rng.choices(ACCOUNT_CATEGORIES, weights=[0.40, 0.22, 0.14, 0.12, 0.12], k=1)[0],
@@ -606,8 +642,8 @@ def generate_all(
                 rng.choices(ACCOUNT_STATUSES, weights=[0.74, 0.12, 0.06, 0.08], k=1)[0],
                 bind_m,
                 rng.choice(DATA_SOURCES),
-                f"RES-ACC-{i%20:02d}",
-                f"ORIG-ACC-{i+1:07d}",
+                f"RES-ACC-{i % 20:02d}",
+                f"ORIG-ACC-{i + 1:07d}",
                 _to_dt(rand_date_uniform(), 12, 0),
             )
         )
@@ -646,19 +682,19 @@ def generate_all(
     group_ids: list[str] = []
     group_app: dict[str, int] = {}
     for i in range(n_grp):
-        gid = f"GRP-{i+1:05d}"
+        gid = f"GRP-{i + 1:05d}"
         app_t = rng.choice([1001, 1002, 1003])
         group_ids.append(gid)
         group_app[gid] = app_t
         grp_rows.append(
             (
-                f"GRPR-{i+1:05d}",
+                f"GRPR-{i + 1:05d}",
                 app_t,
                 APP_NAMES[app_t],
                 gid,
-                f"PGRP-{i+1:05d}",
-                f"模拟群组{i+1:05d}",
-                f"全虚构社交群组记录（编号{i+1:05d}）",
+                f"PGRP-{i + 1:05d}",
+                f"模拟群组{i + 1:05d}",
+                f"全虚构社交群组记录（编号{i + 1:05d}）",
                 rng.choice(GROUP_TYPES),
                 rng.choice(["民间自建", "商业运营", "隐蔽联络", "同城社区"]),
                 rng.randint(8, 500),
@@ -691,20 +727,20 @@ def generate_all(
     item_numbers: list[str] = []
     item_meta: dict[str, tuple[str, str]] = {}
     for i in range(n_item):
-        inum = f"ITM-{i+1:06d}"
+        inum = f"ITM-{i + 1:06d}"
         itype = rng.choice(ITEM_TYPES)
-        iname = f"{rng.choice(ITEM_NAMES_BY_TYPE[itype])}_{i%100:02d}"
+        iname = f"{rng.choice(ITEM_NAMES_BY_TYPE[itype])}_{i % 100:02d}"
         item_numbers.append(inum)
         item_meta[inum] = (iname, itype)
         item_rows.append(
             (
-                f"ITMR-{i+1:06d}",
+                f"ITMR-{i + 1:06d}",
                 inum,
                 iname,
                 itype,
                 rng.choice(DATA_SOURCES),
-                f"RES-ITM-{i%10:02d}",
-                f"ORIG-ITM-{i+1:06d}",
+                f"RES-ITM-{i % 10:02d}",
+                f"ORIG-ITM-{i + 1:06d}",
                 _to_dt(rand_date_uniform(), 16, 0),
             )
         )
@@ -757,14 +793,18 @@ def generate_all(
 
         if is_theft:
             ctype = "刑事案件" if rng.random() < 0.78 else "行政案件"
-            ccat = rng.choices(CASE_CATEGORIES_THEFT, weights=[0.22, 0.16, 0.28, 0.18, 0.08, 0.08], k=1)[0]
+            ccat = rng.choices(
+                CASE_CATEGORIES_THEFT, weights=[0.22, 0.16, 0.28, 0.18, 0.08, 0.08], k=1
+            )[0]
             ccls = "侵财类"
             bdomain = "刑侦侵财"
             means = rng.choice(CASE_MEANS_THEFT)
             est_loss = round(rng.uniform(400, 68000), 2)
         else:
             ctype = "刑事案件" if rng.random() < 0.68 else "行政案件"
-            ccat = rng.choices(CASE_CATEGORIES_NON_THEFT, weights=[0.42, 0.20, 0.14, 0.12, 0.12], k=1)[0]
+            ccat = rng.choices(
+                CASE_CATEGORIES_NON_THEFT, weights=[0.42, 0.20, 0.14, 0.12, 0.12], k=1
+            )[0]
             ccls = rng.choice(CASE_CLASSIFIES)
             bdomain = "网安侦查" if ccat != "寻衅滋事" else "治安防控"
             means = rng.choice(CASE_MEANS_OTHER)
@@ -788,10 +828,12 @@ def generate_all(
         else:
             is_solved = rng.random() < base_p
 
-        # Temporal consistency: case_start <= case_end <= case_time <= solved_time <= close_time <= AS_OF_DATE
+        # Temporal order: case_start <= case_end <= case_time <= solved_time <= close_time
         start_offset = rng.randint(0, 14)
         case_start_d = _clamp_date(c_time - timedelta(days=start_offset))
-        case_end_d = _clamp_date(case_start_d + timedelta(days=rng.randint(0, max(0, (c_time - case_start_d).days))))
+        case_end_d = _clamp_date(
+            case_start_d + timedelta(days=rng.randint(0, max(0, (c_time - case_start_d).days)))
+        )
         case_start_dt = _to_dt(case_start_d, rng.randint(0, 22), rng.randint(0, 59))
         case_end_dt = _to_dt(case_end_d, 23, 30) if i % 11 != 0 else None  # some NULL end times
 
@@ -816,7 +858,7 @@ def generate_all(
             c_status = rng.choices(CASE_STATUSES_UNSOLVED, weights=[0.58, 0.30, 0.12], k=1)[0]
             s_status = rng.choice(SCOUT_STATUSES_UNSOLVED)
 
-        cnum = f"A{c_time.year}{CITY_AREA_CODES[city]//100:04d}{i+1:05d}"
+        cnum = f"A{c_time.year}{CITY_AREA_CODES[city] // 100:04d}{i + 1:05d}"
         case_numbers.append(cnum)
         case_info[cnum] = (c_time, is_solved, city, ccat)
         source = rng.choices(CASE_SOURCES, weights=[0.30, 0.24, 0.16, 0.12, 0.10, 0.08], k=1)[0]
@@ -825,7 +867,7 @@ def generate_all(
 
         case_rows.append(
             (
-                f"CASE-{i+1:06d}",
+                f"CASE-{i + 1:06d}",
                 cnum,
                 f"{city[:2]}{dist}{ccat}案({cnum[-5:]})",
                 ctype,
@@ -847,9 +889,9 @@ def generate_all(
                 s_status,
                 means,
                 _to_dt(c_time, rng.randint(8, 20), rng.randint(0, 59)),
-                f"POL-{major_idx+1:03d}",
+                f"POL-{major_idx + 1:03d}",
                 OFFICER_NAMES[major_idx],
-                f"POL-{minor_idx+1:03d}",
+                f"POL-{minor_idx + 1:03d}",
                 OFFICER_NAMES[minor_idx],
                 city,
                 dist,
@@ -863,7 +905,7 @@ def generate_all(
             rec_ratio = rng.uniform(0.25, 0.95) if is_solved else rng.uniform(0.0, 0.15)
             theft_rows.append(
                 (
-                    f"THF-{i+1:06d}",
+                    f"THF-{i + 1:06d}",
                     cnum,
                     ccat,
                     rng.choice(THEFT_LOCATION_TYPES),
@@ -935,7 +977,7 @@ def generate_all(
     clue_ids: list[str] = []
     clue_dates: dict[str, date] = {}
     for i in range(n_clue):
-        cid = f"CLU-{i+1:06d}"
+        cid = f"CLU-{i + 1:06d}"
         is_mc = i < n_mclue
         cd = rand_date()
         if i == 0:
@@ -952,14 +994,14 @@ def generate_all(
         elif vtype == "群组号":
             cval = group_ids[i % n_grp]
         else:
-            cval = f"SIM-{vtype}-{i+1:06d}"
+            cval = f"SIM-{vtype}-{i + 1:06d}"
         ctype = "建模线索" if is_mc else rng.choice(CLUE_TYPES[:3])
         cstatus = rng.choices(CLUE_STATUSES, weights=[0.12, 0.18, 0.30, 0.16, 0.16, 0.08], k=1)[0]
         clue_ids.append(cid)
         clue_dates[cid] = cd
         clue_rows.append(
             (
-                f"CLUR-{i+1:06d}",
+                f"CLUR-{i + 1:06d}",
                 cid,
                 vtype,
                 cval,
@@ -975,7 +1017,7 @@ def generate_all(
         if is_mc:
             mclue_rows.append(
                 (
-                    f"MCLU-{i+1:06d}",
+                    f"MCLU-{i + 1:06d}",
                     cid,
                     rng.choice(BUSINESS_DOMAINS),
                     "1" if rng.random() < 0.72 else "0",
@@ -1011,7 +1053,7 @@ def generate_all(
     intel_dates: dict[str, date] = {}
     for i in range(n_intel):
         d = rand_date()
-        ino = f"INT-{d.year}-{i+1:05d}"
+        ino = f"INT-{d.year}-{i + 1:05d}"
         city = _pick_city(rng)
         dist = _pick_district(rng, city)
         pub = "1" if rng.random() < 0.68 else "0"
@@ -1022,7 +1064,7 @@ def generate_all(
         intel_dates[ino] = d
         intel_rows.append(
             (
-                f"INTR-{i+1:06d}",
+                f"INTR-{i + 1:06d}",
                 ino,
                 pub,
                 clu,
@@ -1059,7 +1101,7 @@ def generate_all(
     task_dates: dict[str, date] = {}
     for i in range(n_task):
         d = rand_date()
-        tnum = f"TSK-{d.year}-{i+1:05d}"
+        tnum = f"TSK-{d.year}-{i + 1:05d}"
         city = _pick_city(rng)
         dist = _pick_district(rng, city)
         overdue = "1" if rng.random() < 0.16 else "0"
@@ -1076,10 +1118,10 @@ def generate_all(
         task_dates[tnum] = d
         task_rows.append(
             (
-                f"TSKR-{i+1:06d}",
+                f"TSKR-{i + 1:06d}",
                 tnum,
                 rng.choice(TASK_TYPES),
-                f"{city[:2]}{rng.choice(TASK_TYPES)}任务{i+1:05d}",
+                f"{city[:2]}{rng.choice(TASK_TYPES)}任务{i + 1:05d}",
                 f"全虚构演练协查任务，归属{city}{dist}。",
                 tstatus,
                 replied,
@@ -1089,10 +1131,10 @@ def generate_all(
                 turn_d,
                 city,
                 dist,
-                f"POL-{(i % len(OFFICER_NAMES))+1:03d}",
+                f"POL-{(i % len(OFFICER_NAMES)) + 1:03d}",
                 creator,
-                f"POL-{((i+5) % len(OFFICER_NAMES))+1:03d}",
-                f"DEPT-{CITY_AREA_CODES[city]//100}",
+                f"POL-{((i + 5) % len(OFFICER_NAMES)) + 1:03d}",
+                f"DEPT-{CITY_AREA_CODES[city] // 100}",
             )
         )
     ds.add_table(
@@ -1129,15 +1171,15 @@ def generate_all(
         iname, itype = item_meta[inum]
         ci_rows.append(
             (
-                f"CITM-{i+1:06d}",
+                f"CITM-{i + 1:06d}",
                 cnum,
                 inum,
                 iname,
                 itype,
                 rng.choice(["作案工具", "涉案财物", "电子证物"]),
                 rng.choice(DATA_SOURCES),
-                f"RES-CITM-{i%10:02d}",
-                f"ORIG-CITM-{i+1:06d}",
+                f"RES-CITM-{i % 10:02d}",
+                f"ORIG-CITM-{i + 1:06d}",
                 _to_dt(case_info[cnum][0], 14, 0),
             )
         )
@@ -1161,19 +1203,20 @@ def generate_all(
     mat_rows: list[tuple[Any, ...]] = []
     for i in range(cfg["entity_material"]):
         # ~95% linked to a case, ~5% NULL case_number edge case
+        mat_cnum: str | None
         if i % 20 == 0:
-            cnum = None
+            mat_cnum = None
             city = _pick_city(rng)
             md = rand_date()
         else:
-            cnum = case_numbers[i % n_case]
-            city = case_info[cnum][2]
-            md = _clamp_date(case_info[cnum][0] + timedelta(days=rng.randint(0, 15)))
+            mat_cnum = case_numbers[i % n_case]
+            city = case_info[mat_cnum][2]
+            md = _clamp_date(case_info[mat_cnum][0] + timedelta(days=rng.randint(0, 15)))
         dist = _pick_district(rng, city)
         mat_rows.append(
             (
-                f"MAT-{i+1:06d}",
-                cnum,
+                f"MAT-{i + 1:06d}",
+                mat_cnum,
                 city,
                 dist,
                 rng.choice(BUSINESS_DOMAINS),
@@ -1220,7 +1263,7 @@ def generate_all(
         ld = _clamp_date(max(clue_dates[cid], case_info[cnum][0]))
         rcc_rows.append(
             (
-                f"RCC-{i+1:06d}",
+                f"RCC-{i + 1:06d}",
                 cid,
                 cnum,
                 rng.choice(["研判关联", "建模推送", "民警手工串并", "系统自动匹配"]),
@@ -1239,7 +1282,7 @@ def generate_all(
         cid = rng.choice(clue_ids)
         ino = issue_nos[i % n_intel]
         ld = _clamp_date(max(clue_dates[cid], intel_dates[ino]))
-        rci_rows.append((f"RCI-{i+1:06d}", cid, ino, ld))
+        rci_rows.append((f"RCI-{i + 1:06d}", cid, ino, ld))
     ds.add_table(
         "rel_clue_intelligence",
         ["id", "clue_id", "issue_no", "create_time"],
@@ -1252,7 +1295,7 @@ def generate_all(
         cid = rng.choice(clue_ids)
         tnum = task_numbers[i % n_task]
         ld = _clamp_date(max(clue_dates[cid], task_dates[tnum]))
-        rct_rows.append((f"RCT-{i+1:06d}", cid, tnum, ld))
+        rct_rows.append((f"RCT-{i + 1:06d}", cid, tnum, ld))
     ds.add_table(
         "rel_clue_task",
         ["id", "clue_id", "task_number", "create_time"],
@@ -1270,17 +1313,23 @@ def generate_all(
         else:
             gid = rng.choice(gang_ids)
             cert = rng.choice(suspect_certs)
-        role = "骨干头目" if len(gang_members[gid]) == 0 else rng.choices(["核心成员", "一般成员", "外围协助"], weights=[0.20, 0.55, 0.25], k=1)[0]
+        role = (
+            "骨干头目"
+            if len(gang_members[gid]) == 0
+            else rng.choices(["核心成员", "一般成员", "外围协助"], weights=[0.20, 0.55, 0.25], k=1)[
+                0
+            ]
+        )
         gang_members[gid].append(cert)
         jdate = _clamp_date(gang_active_from[gid] + timedelta(days=rng.randint(0, 90)))
-        rgp_rows.append((f"RGP-{i+1:06d}", gid, "111", cert, role, jdate))
+        rgp_rows.append((f"RGP-{i + 1:06d}", gid, "111", cert, role, jdate))
     ds.add_table(
         "rel_gang_person",
         ["id", "gang_id", "cert_type", "cert_number", "member_role", "join_date"],
         rgp_rows,
     )
 
-    # 11.5 rel_suspectperson_case (15,000) — serial gangs linked to clusters of cases + multi-suspect cases
+    # 11.5 rel_suspectperson_case (15,000) — serial gangs + multi-suspect cases
     rsc_rows: list[tuple[Any, ...]] = []
     n_rsc = cfg["rel_suspectperson_case"]
     for i in range(n_rsc):
@@ -1307,7 +1356,7 @@ def generate_all(
         )
         rsc_rows.append(
             (
-                f"RSC-{i+1:06d}",
+                f"RSC-{i + 1:06d}",
                 "111",
                 cert,
                 cnum,
@@ -1318,7 +1367,15 @@ def generate_all(
         )
     ds.add_table(
         "rel_suspectperson_case",
-        ["id", "cert_type", "cert_number", "case_number", "disposal_measure", "suspect_source", "create_time"],
+        [
+            "id",
+            "cert_type",
+            "cert_number",
+            "case_number",
+            "disposal_measure",
+            "suspect_source",
+            "create_time",
+        ],
         rsc_rows,
     )
 
@@ -1331,11 +1388,13 @@ def generate_all(
         ld = _clamp_date(fd + timedelta(days=rng.randint(1, 200)))
         rpm_rows.append(
             (
-                f"RPM-{i+1:06d}",
+                f"RPM-{i + 1:06d}",
                 "111",
                 cert,
                 mob,
-                rng.choices(["实名办理", "长期使用", "疑似借用"], weights=[0.68, 0.24, 0.08], k=1)[0],
+                rng.choices(["实名办理", "长期使用", "疑似借用"], weights=[0.68, 0.24, 0.08], k=1)[
+                    0
+                ],
                 fd,
                 ld,
                 rng.randint(1, 180),
@@ -1373,13 +1432,15 @@ def generate_all(
         ld = _clamp_date(fd + timedelta(days=rng.randint(1, 220)))
         rpa_rows.append(
             (
-                f"RPA-{i+1:06d}",
+                f"RPA-{i + 1:06d}",
                 "111",
                 cert,
                 account_app[uid],
                 uid,
                 account_uname[uid],
-                rng.choices(["实名注册", "常用登录", "疑似代管"], weights=[0.62, 0.28, 0.10], k=1)[0],
+                rng.choices(["实名注册", "常用登录", "疑似代管"], weights=[0.62, 0.28, 0.10], k=1)[
+                    0
+                ],
                 fd,
                 ld,
                 rng.randint(2, 240),
@@ -1419,7 +1480,7 @@ def generate_all(
         ld = _clamp_date(fd + timedelta(days=rng.randint(1, 180)))
         rma_rows.append(
             (
-                f"RMA-{i+1:06d}",
+                f"RMA-{i + 1:06d}",
                 mob,
                 account_app[uid],
                 uid,
@@ -1469,20 +1530,24 @@ def generate_all(
         last_dt = lt or _to_dt(_clamp_date(jt.date() + timedelta(days=rng.randint(0, 120))), 22, 0)
         rga_rows.append(
             (
-                f"RGA-{i+1:06d}",
+                f"RGA-{i + 1:06d}",
                 group_app[gid],
                 gid,
                 uid,
                 account_uname[uid],
-                "群主" if i < n_grp and i % 10 == 0 else rng.choices(GROUP_ROLES[1:], weights=[0.18, 0.82], k=1)[0],
-                f"群昵称{i%999:03d}",
+                (
+                    "群主"
+                    if i < n_grp and i % 10 == 0
+                    else rng.choices(GROUP_ROLES[1:], weights=[0.18, 0.82], k=1)[0]
+                ),
+                f"群昵称{i % 999:03d}",
                 jt,
                 lt,
                 mstatus,
                 "群成员接口(模拟)",
                 rng.choice(DATA_SOURCES),
-                f"RES-RGA-{i%10:02d}",
-                f"ORIG-RGA-{i+1:06d}",
+                f"RES-RGA-{i % 10:02d}",
+                f"ORIG-RGA-{i + 1:06d}",
                 last_dt,
             )
         )
@@ -1519,7 +1584,7 @@ def generate_all(
         ld = _clamp_date(fd + timedelta(days=rng.randint(1, 90)))
         rmc_rows.append(
             (
-                f"RMC-{i+1:06d}",
+                f"RMC-{i + 1:06d}",
                 m1,
                 m2,
                 fd,
@@ -1555,7 +1620,7 @@ def generate_all(
         ld = _clamp_date(fd + timedelta(days=rng.randint(7, 240)))
         rmal_rows.append(
             (
-                f"RMAL-{i+1:06d}",
+                f"RMAL-{i + 1:06d}",
                 mob,
                 _synthetic_geohash(rng, cidx, i),
                 city,
@@ -1597,23 +1662,23 @@ def generate_all(
         city = person_city[cert]
         rcm_rows.append(
             (
-                f"RCM-{i+1:06d}",
+                f"RCM-{i + 1:06d}",
                 person_name[cert],
                 "111",
                 cert,
                 mob,
                 city,
-                f"{city}{_pick_district(rng, city)}虚构联络地址{i%120+1}号",
+                f"{city}{_pick_district(rng, city)}虚构联络地址{i % 120 + 1}号",
                 rng.choice(["常住地", "工作地", "临时住宿"]),
                 account_app[uid],
                 uid,
                 account_uname[uid],
-                f"SIM_WIFI_{i%50:02d}",
-                f"02:00:00:{(i>>8)&255:02x}:{i&255:02x}:01",
+                f"SIM_WIFI_{i % 50:02d}",
+                f"02:00:00:{(i >> 8) & 255:02x}:{i & 255:02x}:01",
                 _to_dt(rand_date_uniform(), 13, 0),
                 rng.choice(DATA_SOURCES),
-                f"RES-RCM-{i%10:02d}",
-                f"ORIG-RCM-{i+1:06d}",
+                f"RES-RCM-{i % 10:02d}",
+                f"ORIG-RCM-{i + 1:06d}",
             )
         )
     ds.add_table(
@@ -1656,8 +1721,8 @@ def generate_all(
         amt = round(rng.uniform(45, 1680) if tt != 2 else rng.uniform(320, 2800), 2)
         travel_rows.append(
             (
-                f"TRV-{i+1:06d}",
-                f"ORD-TRV-{i+1:07d}",
+                f"TRV-{i + 1:06d}",
+                f"ORD-TRV-{i + 1:07d}",
                 od,
                 rng.choices(ORDER_STATUSES, weights=[0.78, 0.10, 0.06, 0.06], k=1)[0],
                 c1,
@@ -1668,7 +1733,7 @@ def generate_all(
                 arr_dt,
                 tt,
                 TRAVEL_TYPE_NAMES[tt],
-                f"{'G' if tt==1 else 'CA' if tt==2 else 'BUS'}{rng.randint(100, 9899)}",
+                f"{'G' if tt == 1 else 'CA' if tt == 2 else 'BUS'}{rng.randint(100, 9899)}",
                 "111",
                 cert,
                 mobiles[i % n_mob],
@@ -1676,8 +1741,8 @@ def generate_all(
                 account_ids[i % n_acc] if i % 3 != 0 else None,
                 amt,
                 "SRC_CX_SIM",
-                f"RES-TRV-{i%10:02d}",
-                f"ORIG-TRV-{i+1:07d}",
+                f"RES-TRV-{i % 10:02d}",
+                f"ORIG-TRV-{i + 1:07d}",
             )
         )
     ds.add_table(
@@ -1722,8 +1787,8 @@ def generate_all(
         amt = round(nights * rng.uniform(120, 680), 2)
         hotel_rows.append(
             (
-                f"HTL-{i+1:06d}",
-                f"ORD-HTL-{i+1:07d}",
+                f"HTL-{i + 1:06d}",
+                f"ORD-HTL-{i + 1:07d}",
                 od,
                 rng.choices(ORDER_STATUSES[:3], weights=[0.82, 0.11, 0.07], k=1)[0],
                 ci_dt,
@@ -1733,14 +1798,14 @@ def generate_all(
                 person_name[cert],
                 mobiles[i % n_mob],
                 hcity,
-                f"{rng.choice(hotel_prefixes)}酒店({hcity[:2]}{i%20+1}店)",
+                f"{rng.choice(hotel_prefixes)}酒店({hcity[:2]}{i % 20 + 1}店)",
                 f"{hcity}{_pick_district(rng, hcity)}虚构大道{rng.randint(1, 99)}号",
                 f"{rng.randint(2, 18)}{rng.randint(1, 22):02d}",
                 account_ids[i % n_acc] if i % 4 != 0 else None,
                 amt,
                 "SRC_ZS_SIM",
-                f"RES-HTL-{i%10:02d}",
-                f"ORIG-HTL-{i+1:07d}",
+                f"RES-HTL-{i % 10:02d}",
+                f"ORIG-HTL-{i + 1:07d}",
             )
         )
     ds.add_table(
@@ -1783,7 +1848,9 @@ def generate_all(
             qty = rng.randint(1, 4)
             is_knife = ("刀" in pname) or (cert in knife_buyer_set and rng.random() < 0.05)
 
-        ostatus = rng.choices(["已完成", "已取消", "已退款", "配送中"], weights=[0.79, 0.08, 0.07, 0.06], k=1)[0]
+        ostatus = rng.choices(
+            ["已完成", "已取消", "已退款", "配送中"], weights=[0.79, 0.08, 0.07, 0.06], k=1
+        )[0]
         if i % 3500 == 0 and ostatus == "已退款":
             amt = 0.0  # boundary zero-amount edge case
         elif i % 1400 == 0:
@@ -1798,8 +1865,8 @@ def generate_all(
         dcity = person_city[cert]
         shop_rows.append(
             (
-                f"SHP-{i+1:06d}",
-                f"ORD-SHP-{i+1:07d}",
+                f"SHP-{i + 1:06d}",
+                f"ORD-SHP-{i + 1:07d}",
                 od,
                 ostatus,
                 pname,
@@ -1813,12 +1880,12 @@ def generate_all(
                 mobiles[i % n_mob],
                 dcity,
                 f"{dcity}{_pick_district(rng, dcity)}虚构收货点{rng.randint(1, 180)}号",
-                f"SF{i+1:010d}" if del_dt else None,
+                f"SF{i + 1:010d}" if del_dt else None,
                 del_dt,
                 is_knife,
                 "SRC_DS_SIM",
-                f"RES-SHP-{i%10:02d}",
-                f"ORIG-SHP-{i+1:07d}",
+                f"RES-SHP-{i % 10:02d}",
+                f"ORIG-SHP-{i + 1:07d}",
             )
         )
     ds.add_table(
@@ -1860,7 +1927,7 @@ def generate_all(
         isp = rng.choice(ISP_TYPES)
         act_rows.append(
             (
-                f"ACT-{i+1:06d}",
+                f"ACT-{i + 1:06d}",
                 account_app[uid],
                 uid,
                 account_uname[uid],
@@ -1876,8 +1943,8 @@ def generate_all(
                 rng.choice(["安卓终端", "iOS终端", "PC桌面"]),
                 rng.choice([1, 2, 3]),
                 rng.choice(DATA_SOURCES),
-                f"RES-ACT-{i%10:02d}",
-                f"ORIG-ACT-{i+1:06d}",
+                f"RES-ACT-{i % 10:02d}",
+                f"ORIG-ACT-{i + 1:06d}",
             )
         )
     ds.add_table(
@@ -1912,18 +1979,18 @@ def generate_all(
         lon, lat = CITY_DISTRICTS[city][2]
         mloc_rows.append(
             (
-                f"MLOC-{i+1:06d}",
+                f"MLOC-{i + 1:06d}",
                 mob,
                 city,
-                f"{city}{_pick_district(rng, city)}虚构基站覆盖区{i%40+1}",
+                f"{city}{_pick_district(rng, city)}虚构基站覆盖区{i % 40 + 1}",
                 round(lon + rng.uniform(-0.15, 0.15), 6),
                 round(lat + rng.uniform(-0.15, 0.15), 6),
                 2,
                 rng.choice(["基站定位", "WIFI指纹", "GPS上报"]),
                 _to_dt(rand_date(), rng.randint(0, 23), rng.randint(0, 59)),
                 "SRC_TX_SIM",
-                f"RES-MLOC-{i%10:02d}",
-                f"ORIG-MLOC-{i+1:06d}",
+                f"RES-MLOC-{i % 10:02d}",
+                f"ORIG-MLOC-{i + 1:06d}",
             )
         )
     ds.add_table(
@@ -1969,7 +2036,7 @@ def generate_all(
         ],
         [
             (
-                f"IME-{i+1:06d}",
+                f"IME-{i + 1:06d}",
                 account_ids[i % n_acc] if i % 5 != 0 else None,
                 1009,
                 rng.choice([1, 2, 3]),
@@ -1977,8 +2044,8 @@ def generate_all(
                 rng.choice(ime_contents),
                 _to_dt(rand_date(), rng.randint(0, 23), rng.randint(0, 59)),
                 "SRC_WA_SIM",
-                f"RES-IME-{i%6:02d}",
-                f"ORIG-IME-{i+1:06d}",
+                f"RES-IME-{i % 6:02d}",
+                f"ORIG-IME-{i + 1:06d}",
             )
             for i in range(cfg["beh_input_method"])
         ],
@@ -2000,7 +2067,7 @@ def generate_all(
         ],
         [
             (
-                f"MIME-{i+1:06d}",
+                f"MIME-{i + 1:06d}",
                 mobiles[i % n_mob],
                 1009,
                 rng.choice([1, 2, 3]),
@@ -2008,8 +2075,8 @@ def generate_all(
                 rng.choice(ime_contents),
                 _to_dt(rand_date(), rng.randint(0, 23), rng.randint(0, 59)),
                 "SRC_WA_SIM",
-                f"RES-MIME-{i%6:02d}",
-                f"ORIG-MIME-{i+1:06d}",
+                f"RES-MIME-{i % 6:02d}",
+                f"ORIG-MIME-{i + 1:06d}",
             )
             for i in range(cfg["beh_mobile_input_method"])
         ],

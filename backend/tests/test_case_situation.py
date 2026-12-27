@@ -170,6 +170,36 @@ def test_semantic_yaml_parses_cleanly() -> None:
     assert sum(len(d.golden_sqls) for d in bundle.datasets) >= 20
     assert len(bundle.business_rules) >= 10
 
+    # Ensure theft filter is NEVER applied globally as a default_filter
+    for rule in bundle.business_rules:
+        assert rule.rule_type != "default_filter", f"Unexpected default_filter: {rule.code}"
+        if rule.sql_expr:
+            assert "is_theft_case" not in rule.sql_expr, f"Global theft sql_expr in {rule.code}"
+
+    ds_map = {d.code: d for d in bundle.datasets}
+    case_metrics = {m.code: m for m in ds_map["vw_case_situation_wide"].metrics}
+    for code in (
+        "same_day_solved_case_cnt",
+        "backlog_over_180d_case_cnt",
+        "median_solve_days",
+        "anomaly_case_cnt",
+    ):
+        assert code in case_metrics and case_metrics[code].status == "certified"
+    assert "积案数" not in case_metrics["investigating_case_cnt"].synonyms
+
+    clue_metrics = {m.code: m for m in ds_map["vw_case_clue_link_wide"].metrics}
+    for code in (
+        "orphan_clue_cnt",
+        "total_clue_cnt",
+        "linked_dedup_case_cnt",
+        "linked_solved_case_cnt",
+    ):
+        assert code in clue_metrics and clue_metrics[code].status == "certified"
+
+    rel_metrics = {m.code: m for m in ds_map["vw_entity_relation_wide"].metrics}
+    assert "cumulative_count_sum" in rel_metrics
+    assert rel_metrics["cumulative_count_sum"].status == "certified"
+
 
 def test_no_source_internal_ids_leaked_in_repo_files() -> None:
     repo_root = pathlib.Path(__file__).resolve().parents[2]

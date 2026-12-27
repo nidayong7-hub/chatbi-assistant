@@ -7,6 +7,7 @@ import json
 import re
 from typing import Any
 
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import BadRequestError
@@ -34,6 +35,13 @@ async def require_trial(
     receipt = await session.get(MetricTrial, (ds.id, code))
     if not receipt or receipt.fingerprint != fingerprint(ds, config):
         raise BadRequestError("认证前须使用当前配置成功试跑", code="PYTHON_TRIAL_REQUIRED")
+
+
+async def revoke_trial(session: AsyncSession, ds: Dataset, code: str) -> None:
+    # Trials can precede creation, so receipts have no metric FK to cascade on deletion.
+    await session.execute(
+        delete(MetricTrial).where(MetricTrial.dataset_id == ds.id, MetricTrial.code == code)
+    )
 
 
 def snapshot(m: Metric) -> None:

@@ -11,7 +11,12 @@ from sqlalchemy.exc import IntegrityError
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
 from app.db.models.semantic import BusinessRule, Dataset, Dimension, Domain, GoldenSQL, Metric
 from app.modules.python_metrics.config import PythonConfig
-from app.modules.python_metrics.governance import check_columns, require_trial, snapshot
+from app.modules.python_metrics.governance import (
+    check_columns,
+    require_trial,
+    revoke_trial,
+    snapshot,
+)
 from app.modules.query_guard.contracts import UserSecurityContext
 from app.modules.semantic.authz import (
     allowed_domain_filter,
@@ -442,6 +447,7 @@ class SemanticService:
             raise NotFoundError("Metric not found", code="METRIC_NOT_FOUND")
         ds = await self._require_dataset(m.dataset_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
+        await revoke_trial(self._repo.session, ds, m.code)
         await self._repo.delete(m)
         await self._repo.commit()
 

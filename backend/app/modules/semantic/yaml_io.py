@@ -6,7 +6,6 @@ import uuid
 
 import yaml
 from pydantic import ValidationError
-from sqlalchemy import delete
 
 from app.core.errors import BadRequestError, ConflictError, NotFoundError, ValidationDomainError
 from app.db.models.semantic import (
@@ -16,10 +15,9 @@ from app.db.models.semantic import (
     Domain,
     GoldenSQL,
     Metric,
-    MetricTrial,
 )
 from app.modules.python_metrics.config import PythonConfig
-from app.modules.python_metrics.governance import check_columns, snapshot
+from app.modules.python_metrics.governance import check_columns, revoke_trial, snapshot
 from app.modules.semantic.repository import SemanticRepository
 from app.modules.semantic.schemas import (
     SemanticYamlBundle,
@@ -289,11 +287,7 @@ async def import_yaml_bundle(
         for m_item in ds_item.metrics:
             config = m_item.python_config.model_dump() if m_item.python_config else None
             if config and dataset is not None and not dry_run:
-                await repo.session.execute(
-                    delete(MetricTrial).where(
-                        MetricTrial.dataset_id == dataset.id, MetricTrial.code == m_item.code
-                    )
-                )
+                await revoke_trial(repo.session, dataset, m_item.code)
             metric = (
                 await repo.get_metric_by_dataset_code(dataset.id, m_item.code)
                 if dataset is not None

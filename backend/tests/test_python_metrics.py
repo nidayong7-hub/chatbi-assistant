@@ -111,6 +111,31 @@ async def sales(test_app, client, db_session, test_settings, seeded_users):
     conn.close()
 
 
+async def test_delete_revokes_only_the_deleted_metrics_trial(sales, client):
+    ds, _, _, admin, _ = sales
+    common = dict(dataset_id=str(ds.id), python_config=CONFIG)
+    for code in ("py_avg", "py_other"):
+        trial = {**common, "code": code, "mode": "mock", "rows": [{"gmv_amount": 5}]}
+        assert (await client.post(PATH + "/trial", headers=admin, json=trial)).status_code == 200
+
+    create = {
+        **common,
+        "compute_mode": "python",
+        "code": "py_avg",
+        "name": "均额",
+        "status": "certified",
+    }
+    created = await client.post(PATH, headers=admin, json=create)
+    assert created.status_code == 201
+    removed = await client.delete(PATH + "/" + created.json()["id"], headers=admin)
+    assert removed.status_code == 200
+    recreated = await client.post(PATH, headers=admin, json=create)
+    assert recreated.status_code == 400
+    assert recreated.json()["code"] == "PYTHON_TRIAL_REQUIRED"
+    other = await client.post(PATH, headers=admin, json={**create, "code": "py_other"})
+    assert other.status_code == 201
+
+
 async def test_governance_and_trials(sales, client, db_session):
     ds, _, connector, admin, viewer = sales
     common = dict(dataset_id=str(ds.id), code="py_avg", python_config=CONFIG)

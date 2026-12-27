@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlglot import exp
 
@@ -17,6 +17,7 @@ from app.db.models.datasources import DataSource, UploadedFile
 from app.db.models.governance import CLSPolicy, RLSPolicy
 from app.db.models.semantic import BusinessRule, Dataset, Domain, GoldenSQL, Metric
 from app.db.models.semantic import Dimension as SemanticDimension
+from app.modules.datasources.service import can_access_datasource
 from app.modules.query_guard.contracts import (
     CLSAction,
     CLSRule,
@@ -267,6 +268,11 @@ async def resolve_dataset_bundle(
     datasource = await session.get(DataSource, dataset.datasource_id)
     if datasource is None:
         raise NotFoundError("Target datasource not found", code="DATASOURCE_NOT_FOUND")
+    if not can_access_datasource(datasource, user_ctx):
+        raise ForbiddenError(
+            "You do not have access to this dataset's datasource",
+            code="DATASOURCE_FORBIDDEN",
+        )
     if require_datasource_ready:
         ensure_datasource_ready(datasource)
         await _ensure_uploaded_file_valid(session, datasource)
@@ -302,6 +308,10 @@ async def resolve_dataset_bundle(
                 .where(
                     BusinessRule.domain_id == domain.id,
                     BusinessRule.is_active.is_(True),
+                    or_(
+                        BusinessRule.dataset_id.is_(None),
+                        BusinessRule.dataset_id == dataset.id,
+                    ),
                 )
                 .order_by(BusinessRule.priority.asc())
             )

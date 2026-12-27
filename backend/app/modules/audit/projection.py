@@ -96,6 +96,7 @@ def _project_step(step: QueryTraceStep, *, include_dev: bool) -> AuditTraceStepS
 
     safe_attrs = redact_value(step.attributes_json or {})
     attrs_dict: dict[str, Any] = safe_attrs if isinstance(safe_attrs, dict) else {}
+    is_private_sql = attrs_dict.get("private_sql") is True
 
     return AuditTraceStepSchema(
         id=str(step.id),
@@ -129,8 +130,16 @@ def _project_step(step: QueryTraceStep, *, include_dev: bool) -> AuditTraceStepS
         if step.output_payload_json is not None
         else None,
         output_format=step.output_format,
-        before_sql=redact_text(step.before_sql) if step.before_sql else None,
-        after_sql=redact_text(step.after_sql) if step.after_sql else None,
+        before_sql=(
+            "[已隐藏本地筛选条件]"
+            if is_private_sql and step.before_sql
+            else (redact_text(step.before_sql) if step.before_sql else None)
+        ),
+        after_sql=(
+            "[已隐藏本地筛选条件]"
+            if is_private_sql and step.after_sql
+            else (redact_text(step.after_sql) if step.after_sql else None)
+        ),
         error_code=step.error_code,
         error_message=redact_text(step.error_message) if step.error_message else None,
         attributes=attrs_dict,

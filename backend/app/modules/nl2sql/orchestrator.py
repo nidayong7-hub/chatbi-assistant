@@ -25,6 +25,7 @@ from app.modules.llm_gateway.gateway import GatewayResult, LLMGateway
 from app.modules.llm_gateway.providers import LLMProviderError
 from app.modules.nl2sql.cold_start import resolve_cold_start
 from app.modules.nl2sql.compiler import SpecCompileError, compile_semantic_spec
+from app.modules.nl2sql.context_builder import build_planner_context
 from app.modules.nl2sql.contracts import (
     AsyncJobEvent,
     CaliberBadge,
@@ -67,6 +68,7 @@ from app.modules.nl2sql.prompts import (
 )
 from app.modules.nl2sql.summarizer import generate_local_summary, recommend_chart_spec
 from app.modules.nl2sql.switch import alternatives
+from app.modules.nl2sql.table_selector import load_authorized_datasources, select_candidate_table
 from app.modules.nl2sql.value_linker import link_filter_values, local_literals, mask_literals
 from app.modules.query_guard import (
     QueryGuardError,
@@ -76,7 +78,7 @@ from app.modules.query_guard import (
 from app.modules.semantic.authz import allowed_domain_filter
 from app.modules.semantic.dimensions import normalize as normalize_term
 from app.modules.semantic.retrieval import hybrid_search
-from app.modules.semantic.schemas import SemanticSearchHit, SemanticSearchRequest
+from app.modules.semantic.schemas import SearchEntityType, SemanticSearchHit, SemanticSearchRequest
 
 logger = logging.getLogger("app.nl2sql.orchestrator")
 
@@ -540,6 +542,7 @@ class NL2SQLOrchestrator:
         self,
         trace_id: uuid.UUID,
         *,
+        parent_step_id: uuid.UUID | None = None,
         span_kind: str,
         name: str,
         stage: str,
@@ -559,6 +562,7 @@ class NL2SQLOrchestrator:
         order = await self._next_step_order(trace_id)
         step = QueryTraceStep(
             query_trace_id=trace_id,
+            parent_step_id=parent_step_id,
             span_kind=span_kind,
             step_order=order,
             name=name,
@@ -585,12 +589,15 @@ class NL2SQLOrchestrator:
         gw_result: GatewayResult,
         *,
         start_offset_ms: int,
+        parent_step_id: uuid.UUID | None = None,
     ) -> QueryTraceStep | None:
         if gw_result.trace_step_id is None:
             return None
         step = await self._session.get(QueryTraceStep, gw_result.trace_step_id)
         if step is None:
             return None
+        if parent_step_id is not None:
+            step.parent_step_id = parent_step_id
         step.start_offset_ms = start_offset_ms
         step.ttft_ms = gw_result.response.ttft_ms or max(1, gw_result.response.latency_ms // 3)
         step.cost_usd = estimate_cost_usd(
@@ -609,108 +616,42 @@ class NL2SQLOrchestrator:
         )
         return int(res.scalar() or 0)
 
-    async def _find_candidate_dataset_from_hits(
-        self,
-        *,
-        hits: list[SemanticSearchHit],
-        user_ctx: UserSecurityContext,
-        domain_obj: Domain | None,
-        anchored_table: str | None,
-        dataset_ref: str | None,
-        datasource_id: uuid.UUID | None,
-        allow_unique_default: bool,
-        default_dataset_id: uuid.UUID | None = None,
-    ) -> ResolvedDatasetBundle | None:
-        # Priority 1: explicit anchored_table or dataset_ref
-        if anchored_table or dataset_ref:
-            try:
-                return await resolve_dataset_bundle(
-                    self._session,
-                    user_ctx=user_ctx,
-                    datasource_id=datasource_id,
-                    dataset_ref=anchored_table or dataset_ref,
-                    domain_id=domain_obj.id if domain_obj else None,
-                    require_datasource_ready=False,
-                )
-            except AppError as exc:
-                if not anchored_table or exc.code != "DATASET_NOT_FOUND":
-                    raise
-                return None
-
-        if default_dataset_id is not None:
-            return await resolve_dataset_bundle(
-                self._session,
-                user_ctx=user_ctx,
-                dataset_id=default_dataset_id,
-                datasource_id=datasource_id,
-                require_datasource_ready=False,
-            )
-
-        # Priority 2: best dataset_id referenced by retrieval hits
-        seen_ids: set[uuid.UUID] = set()
-        for h in hits:
-            if h.dataset_id is not None and h.dataset_id not in seen_ids:
-                seen_ids.add(h.dataset_id)
-                try:
-                    return await resolve_dataset_bundle(
-                        self._session,
-                        user_ctx=user_ctx,
-                        datasource_id=datasource_id,
-                        dataset_id=h.dataset_id,
-                        require_datasource_ready=False,
-                    )
-                except AppError:
-                    continue
-
-        # Explicit track hints and follow-ups can use a unique authorized default.
-        # A fresh, unmatched question must not silently bind to an arbitrary dataset.
-        if allow_unique_default:
-            stmt = select(Dataset.id).where(Dataset.is_active.is_(True))
-            if datasource_id:
-                stmt = stmt.where(Dataset.datasource_id == datasource_id)
-            if domain_obj:
-                stmt = stmt.where(Dataset.domain_id == domain_obj.id)
-            if not user_ctx.has_role("admin"):
-                stmt = stmt.where(Dataset.domain_id.in_(user_ctx.allowed_domain_ids))
-            ids = list(await self._session.scalars(stmt.limit(2)))
-            if len(ids) == 1:
-                return await resolve_dataset_bundle(
-                    self._session,
-                    user_ctx=user_ctx,
-                    dataset_id=ids[0],
-                    require_datasource_ready=False,
-                )
-        return None
-
-    async def _find_dataset_by_open_entity(
+    async def _find_open_entity_dataset_ids(
         self,
         *,
         question: str,
         user_ctx: UserSecurityContext,
         domain_obj: Domain | None,
         datasource_id: uuid.UUID | None,
-    ) -> ResolvedDatasetBundle | None:
-        """Resolve a unique authorized dataset from the local open-entity index."""
+        allowed_datasource_ids: set[uuid.UUID] | None = None,
+    ) -> set[uuid.UUID]:
+        """Return authorized dataset IDs matching the local open-entity index."""
         stmt = (
             select(Dimension, Dataset.id)
             .join(Dataset, Dataset.id == Dimension.dataset_id)
+            .join(Domain, Domain.id == Dataset.domain_id)
             .where(
                 Dataset.is_active.is_(True),
+                Domain.is_active.is_(True),
                 Dimension.is_active.is_(True),
                 Dimension.value_mode == "open_entity",
             )
         )
         if datasource_id is not None:
             stmt = stmt.where(Dataset.datasource_id == datasource_id)
+        if allowed_datasource_ids is not None:
+            if not allowed_datasource_ids:
+                return set()
+            stmt = stmt.where(Dataset.datasource_id.in_(allowed_datasource_ids))
         if domain_obj is not None:
             stmt = stmt.where(Dataset.domain_id == domain_obj.id)
         if not user_ctx.has_role("admin"):
             if not user_ctx.allowed_domain_ids:
-                return None
+                return set()
             stmt = stmt.where(Dataset.domain_id.in_(user_ctx.allowed_domain_ids))
         rows = list((await self._session.execute(stmt)).all())
         if not rows:
-            return None
+            return set()
 
         dim_to_ds: dict[uuid.UUID, uuid.UUID] = {dim.id: ds_id for dim, ds_id in rows}
         matched_ds_ids: set[uuid.UUID] = {
@@ -731,15 +672,7 @@ class NL2SQLOrchestrator:
                         matched_ds_ids.add(ds_id)
                 if matched_ds_ids:
                     break
-        if len(matched_ds_ids) != 1:
-            return None
-        return await resolve_dataset_bundle(
-            self._session,
-            user_ctx=user_ctx,
-            dataset_id=next(iter(matched_ds_ids)),
-            datasource_id=datasource_id,
-            require_datasource_ready=False,
-        )
+        return matched_ds_ids
 
     async def stream_ask(
         self,
@@ -753,6 +686,7 @@ class NL2SQLOrchestrator:
         anchored_table: str | None = None,
         dataset_ref: str | None = None,
         dataset_id: uuid.UUID | None = None,
+        dataset_id_is_session: bool = False,
         track_hint: str | None = None,
         history: list[dict[str, str]] | None = None,
         clarification_selected: bool = False,
@@ -783,6 +717,44 @@ class NL2SQLOrchestrator:
         trace_id_str = str(trace.id)
         step_num = 0
         calls_used = 0
+        root_step = await self._add_step(
+            trace.id,
+            span_kind="CHAIN",
+            name="NL2SQL 问数编排",
+            stage="pipeline",
+            status="ok",
+            start_offset_ms=0,
+            duration_ms=0,
+            summary="端到端双轨问数执行链路",
+            input_payload={
+                "has_history": bool(history),
+                "domain_scope": domain_code or (str(domain_id) if domain_id else None),
+                "datasource_scope": str(datasource_id) if datasource_id else None,
+                "has_explicit_anchor": bool(anchored_table or dataset_ref),
+                "has_dataset_id": dataset_id is not None,
+                "dataset_id_is_session": dataset_id_is_session,
+                "track_hint": track_hint,
+            }
+            if include_dev
+            else None,
+            attributes={"include_dev": include_dev},
+        )
+
+        def _finalize_root(
+            status: str,
+            *,
+            summary: str | None = None,
+            output_payload: dict[str, Any] | None = None,
+            error_code: str | None = None,
+        ) -> None:
+            root_step.duration_ms = max(1, _offset())
+            root_step.status = status
+            if summary:
+                root_step.summary = summary
+            if error_code:
+                root_step.error_code = error_code
+            if include_dev and output_payload is not None:
+                root_step.output_payload_json = output_payload
 
         async def call_llm(
             *, response_model: type[_Model], messages: list[dict[str, Any]], **kwargs: Any
@@ -817,6 +789,7 @@ class NL2SQLOrchestrator:
             )
             step = await self._add_step(
                 trace.id,
+                parent_step_id=root_step.id,
                 span_kind="CHAIN",
                 name="双轨路由降级说明",
                 stage="route_fallback",
@@ -824,6 +797,10 @@ class NL2SQLOrchestrator:
                 start_offset_ms=_offset(),
                 duration_ms=1,
                 summary=summary,
+                input_payload={"from_track": attrs["from_track"], "reason": reason}
+                if include_dev
+                else None,
+                output_payload=attrs if include_dev else None,
                 attributes=attrs,
             )
             return _step_event(
@@ -857,11 +834,24 @@ class NL2SQLOrchestrator:
 
             rewritten_question = question.strip()
             # Resolve access and egress policy before any external rewrite.
-            # STAGE 1: Hybrid Semantic Retrieval (retrieve)
+            # STAGE 1: Per-type Hybrid Semantic Retrieval + Multi-Candidate Selection
             # --------------------------------------------------------------
             yield StageEvent(stage="retrieve", message="权限裁剪与混合语义检索")
             step_num += 1
             s2_start = _offset()
+            per_type_limits: dict[SearchEntityType, int] = {
+                "dataset": 12,
+                "metric": 20,
+                "dimension": 20,
+                "business_rule": 15,
+                "golden_sql": 12,
+            }
+            allowed_ds_ids, ds_filter_stats = await load_authorized_datasources(
+                self._session,
+                user_ctx=user_ctx,
+                datasource_id=datasource_id,
+            )
+            search_filter_stats: dict[str, int] = {}
             search_req = SemanticSearchRequest(
                 query=rewritten_question[:500],
                 domain_id=domain_obj.id if domain_obj else None,
@@ -873,84 +863,111 @@ class NL2SQLOrchestrator:
                 self._session,
                 search_req,
                 allowed_domain_ids=allowed_domain_filter(user_ctx),
+                datasource_id=datasource_id,
+                allowed_datasource_ids=allowed_ds_ids,
+                per_type_limits=per_type_limits,
+                filter_stats=search_filter_stats,
             )
             hits = search_resp.hits
-            if datasource_id:
-                scoped_ids = set(
-                    await self._session.scalars(
-                        select(Dataset.id).where(Dataset.datasource_id == datasource_id)
-                    )
-                )
-                hits = [hit for hit in hits if hit.dataset_id in scoped_ids]
             metric_hits = [h for h in hits if h.entity_type == "metric"]
             dim_hits = [h for h in hits if h.entity_type == "dimension"]
             rule_hits = [h for h in hits if h.entity_type == "business_rule"]
             golden_hits = [h for h in hits if h.entity_type == "golden_sql"]
+            dataset_hits = [h for h in hits if h.entity_type == "dataset"]
 
-            # Detect competing top datasets BEFORE resolving a single bundle
-            competing_datasets = False
-            if (
-                not anchored_table
-                and not dataset_ref
-                and dataset_id is None
-                and not clarification_selected
-            ):
-                ds_only_hits: list[SemanticSearchHit] = []
-                seen_ds: set[uuid.UUID] = set()
-                for h in hits:
-                    if h.entity_type == "dataset" and h.id not in seen_ds:
-                        seen_ds.add(h.id)
-                        ds_only_hits.append(h)
-                if (
-                    len(ds_only_hits) >= 2
-                    and abs(ds_only_hits[0].score - ds_only_hits[1].score) <= 0.05
-                ):
-                    competing_datasets = True
-
-            bundle = (
-                None
-                if competing_datasets
-                else await self._find_candidate_dataset_from_hits(
-                    hits=hits,
-                    user_ctx=user_ctx,
-                    domain_obj=domain_obj,
-                    anchored_table=anchored_table,
-                    dataset_ref=dataset_ref,
-                    datasource_id=datasource_id,
-                    allow_unique_default=bool(
-                        track_hint
-                        or (history and not datasource_id)
-                        or (domain_obj and domain_obj.no_egress)
-                    ),
-                    default_dataset_id=dataset_id,
-                )
-            )
-            if bundle is None and not competing_datasets and not anchored_table and not dataset_ref:
-                bundle = await self._find_dataset_by_open_entity(
+            open_entity_ds_ids: set[uuid.UUID] = set()
+            if not anchored_table and not dataset_ref and dataset_id is None:
+                open_entity_ds_ids = await self._find_open_entity_dataset_ids(
                     question=rewritten_question,
                     user_ctx=user_ctx,
                     domain_obj=domain_obj,
                     datasource_id=datasource_id,
+                    allowed_datasource_ids=allowed_ds_ids,
                 )
+
+            selection = await select_candidate_table(
+                self._session,
+                question=rewritten_question,
+                hits=hits,
+                open_entity_dataset_ids=open_entity_ds_ids,
+                user_ctx=user_ctx,
+                domain_obj=domain_obj,
+                datasource_id=datasource_id,
+                allowed_datasource_ids=allowed_ds_ids,
+                anchored_table=anchored_table,
+                dataset_ref=dataset_ref,
+                default_dataset_id=dataset_id,
+                dataset_id_is_session=dataset_id_is_session,
+                allow_unique_default=bool(
+                    track_hint
+                    or (history and not datasource_id)
+                    or (domain_obj and domain_obj.no_egress)
+                ),
+                clarification_selected=clarification_selected,
+                ds_filter_stats=ds_filter_stats,
+            )
+            bundle = selection.selected_bundle
             s2_dur = max(1, _offset() - s2_start)
+
+            per_type_counts = {
+                "dataset": len(dataset_hits),
+                "metric": len(metric_hits),
+                "dimension": len(dim_hits),
+                "business_rule": len(rule_hits),
+                "golden_sql": len(golden_hits),
+            }
+            visible_tables = list(
+                dict.fromkeys(
+                    [
+                        *(c.code for c in selection.candidates[:8]),
+                        *(
+                            [bundle.dataset.code]
+                            if bundle is not None and bundle.dataset.code
+                            else []
+                        ),
+                    ]
+                )
+            )
             ret_step = await self._add_step(
                 trace.id,
+                parent_step_id=root_step.id,
                 span_kind="RETRIEVER",
-                name="混合语义检索（Metric/Dim/Rule/GoldenSQL）",
+                name="混合语义检索（分类型召回与归集）",
                 stage="retrieve",
                 status="ok",
                 start_offset_ms=s2_start,
                 duration_ms=s2_dur,
                 summary=(
                     f"backend={search_resp.backend} · hits={len(hits)} "
-                    f"(M={len(metric_hits)}, D={len(dim_hits)}, "
+                    f"(T={len(dataset_hits)}, M={len(metric_hits)}, D={len(dim_hits)}, "
                     f"R={len(rule_hits)}, G={len(golden_hits)})"
                 ),
+                input_payload={
+                    "query_length": len(rewritten_question),
+                    "domain_id": str(domain_obj.id) if domain_obj else None,
+                    "datasource_id": str(datasource_id) if datasource_id else None,
+                    "per_type_limits": dict(per_type_limits),
+                    "open_entity_candidate_count": len(open_entity_ds_ids),
+                }
+                if include_dev
+                else None,
                 output_payload={
                     "backend": search_resp.backend,
+                    "per_type_counts": per_type_counts,
+                    "visible_tables": visible_tables,
+                    "filtered_out_summary": selection.filtered_out_summary,
                     "matches": [
-                        {"type": h.entity_type, "code": h.code, "name": h.name, "score": h.score}
-                        for h in hits[:8]
+                        {
+                            "type": h.entity_type,
+                            "code": h.code,
+                            "name": "[敏感维度]"
+                            if (h.entity_type == "dimension" and h.metadata.get("is_sensitive"))
+                            else h.name,
+                            "score": h.score,
+                            "match_source": h.match_source,
+                            "match_reason": h.metadata.get("match_reason"),
+                        }
+                        for h in hits[:16]
                     ],
                 }
                 if include_dev
@@ -958,6 +975,8 @@ class NL2SQLOrchestrator:
                 attributes={
                     "backend": search_resp.backend,
                     "total_hits": len(hits),
+                    "per_type_counts": per_type_counts,
+                    "candidate_count": len(selection.candidates),
                 },
             )
             yield _step_event(
@@ -970,19 +989,71 @@ class NL2SQLOrchestrator:
                 dur_ms=s2_dur,
                 status="ok",
                 summary=(
-                    f"命中 {len(hits)} 条授权语义资产"
+                    f"命中 {len(hits)} 条授权语义资产（候选表 {len(selection.candidates)} 张）"
                     if include_dev
                     else "已完成授权语义口径检索与范围裁剪。"
                 ),
                 include_dev=include_dev,
             )
 
+            # Nested table selection decision & candidate breakdown span
+            step_num += 1
+            sel_trace = selection.to_trace_dict()
+            sel_step = await self._add_step(
+                trace.id,
+                parent_step_id=ret_step.id,
+                span_kind="CHAIN",
+                name="多候选综合评分与选表决策",
+                stage="table_selection",
+                status="ok",
+                start_offset_ms=s2_start,
+                duration_ms=max(1, s2_dur),
+                summary=(
+                    f"branch={selection.branch} · "
+                    f"selected={bundle.dataset.code if bundle else 'none'} · "
+                    f"candidates={len(selection.candidates)}"
+                ),
+                input_payload={
+                    "has_anchored_table": bool(anchored_table),
+                    "has_dataset_ref": bool(dataset_ref),
+                    "has_dataset_id": dataset_id is not None,
+                    "dataset_id_is_session": dataset_id_is_session,
+                    "signals": selection.signals.to_dict(),
+                    "weights": dict(selection.weights),
+                }
+                if include_dev
+                else None,
+                output_payload=sel_trace if include_dev else None,
+                attributes={
+                    "branch": selection.branch,
+                    "candidate_count": len(selection.candidates),
+                    "clarification_reason": selection.clarification_reason,
+                },
+            )
+            yield _step_event(
+                step_id=sel_step.id,
+                num=step_num,
+                span_kind="CHAIN",
+                name="候选评分与选表",
+                category="retrieval",
+                start_ms=s2_start,
+                dur_ms=max(1, s2_dur),
+                status="ok",
+                summary=(
+                    f"分支 {selection.branch}，候选 {len(selection.candidates)} 张"
+                    if include_dev
+                    else "已完成目标数据范围筛选。"
+                ),
+                include_dev=include_dev,
+            )
+
             # --------------------------------------------------------------
-            # Ambiguity Clarification Gate
+            # Ambiguity Clarification Gate & Cold-Start Fallback
             # --------------------------------------------------------------
             resolution = Resolution()
             literals = local_literals(bundle.dimensions, question) if bundle else {}
             if bundle:
+                ent_start = _offset()
                 resolution = await resolve_entities(
                     self._session, bundle, question, history or [], bindings or []
                 )
@@ -992,11 +1063,50 @@ class NL2SQLOrchestrator:
                         match = re.search(pattern, question, re.I)
                         if match and match[0] not in literals.values():
                             literals[f"__LOCAL_{len(literals)}__"] = match[0]
+                if resolution.choices or resolution.notes or resolution.card is not None:
+                    step_num += 1
+                    await self._add_step(
+                        trace.id,
+                        parent_step_id=ret_step.id,
+                        span_kind="CHAIN",
+                        name="本地实体消歧与预处理",
+                        stage="entity_resolve",
+                        status="ok",
+                        start_offset_ms=ent_start,
+                        duration_ms=max(1, _offset() - ent_start),
+                        summary=(
+                            f"choices={len(resolution.choices)} · "
+                            f"masked_literals={len(literals)} · "
+                            f"needs_clarify={resolution.card is not None}"
+                        ),
+                        input_payload={
+                            "dataset": bundle.dataset.code,
+                            "bindings_count": len(bindings or []),
+                            "history_turns": len(history or []),
+                        }
+                        if include_dev
+                        else None,
+                        output_payload={
+                            "choice_dimensions": [c.dim.code for c in resolution.choices],
+                            "masked_literal_count": len(literals),
+                            "needs_clarification": resolution.card is not None,
+                            "notes_count": len(resolution.notes),
+                        }
+                        if include_dev
+                        else None,
+                        attributes={"masked_literal_count": len(literals)},
+                    )
             trace.question = mask_literals(question, literals)
-            clarification = None
-            if bundle is None and not competing_datasets:
+            if include_dev and isinstance(ret_step.input_payload_json, dict):
+                ret_step.input_payload_json = {
+                    **ret_step.input_payload_json,
+                    "query_masked": trace.question[:500],
+                }
+            clarification = selection.clarification
+            if bundle is None and clarification is None:
                 if track_hint == "track1_spec":
                     raise BadRequestError("未匹配已建模数据集。", code="DATASET_NOT_FOUND")
+                cold_start_t0 = _offset()
                 cold_result = await resolve_cold_start(
                     self._session,
                     datasource_id=datasource_id,
@@ -1006,11 +1116,52 @@ class NL2SQLOrchestrator:
                     anchored_table=anchored_table,
                     connector_resolver=self._connector_resolver,
                 )
+                step_num += 1
+                await self._add_step(
+                    trace.id,
+                    parent_step_id=ret_step.id,
+                    span_kind="CHAIN",
+                    name="冷启动物理表解析",
+                    stage="cold_start",
+                    status="ok",
+                    start_offset_ms=cold_start_t0,
+                    duration_ms=max(1, _offset() - cold_start_t0),
+                    summary=(
+                        "冷启动返回候选澄清"
+                        if isinstance(cold_result, ClarificationEvent)
+                        else f"冷启动选定未建模表 {cold_result.dataset.source_table}"
+                    ),
+                    input_payload={
+                        "datasource_id": str(datasource_id) if datasource_id else None,
+                        "anchored_table": anchored_table,
+                    }
+                    if include_dev
+                    else None,
+                    output_payload={
+                        "outcome": (
+                            "clarification"
+                            if isinstance(cold_result, ClarificationEvent)
+                            else "selected"
+                        ),
+                        "selected_table": (
+                            None
+                            if isinstance(cold_result, ClarificationEvent)
+                            else cold_result.dataset.source_table
+                        ),
+                        "option_count": (
+                            len(cold_result.options)
+                            if isinstance(cold_result, ClarificationEvent)
+                            else 0
+                        ),
+                    }
+                    if include_dev
+                    else None,
+                )
                 if isinstance(cold_result, ClarificationEvent):
                     clarification = cold_result
                 else:
                     bundle = cold_result
-            else:
+            elif clarification is None:
                 clarification = resolution.card or _detect_clarification(
                     question=rewritten_question,
                     hits=hits,
@@ -1021,6 +1172,15 @@ class NL2SQLOrchestrator:
                 trace.execution_status = "clarification_required"
                 trace.guard_status = "skipped"
                 trace.duration_ms = _offset()
+                _finalize_root(
+                    "ok",
+                    summary="触发澄清卡片等待用户确认",
+                    output_payload={
+                        "status": "clarification_required",
+                        "selection_branch": selection.branch,
+                        "option_count": len(clarification.options),
+                    },
+                )
                 final_meta["status"] = "clarification_required"
                 final_meta["clarification"] = clarification.model_dump(mode="json")
                 await self._session.commit()
@@ -1115,7 +1275,9 @@ class NL2SQLOrchestrator:
                         request_id=req_id,
                     )
                     rewritten_question = rw_out.rewritten_question.strip() or rewritten_question
-                    rw_step = await self._enrich_llm_step(rw_gw, start_offset_ms=s1_start)
+                    rw_step = await self._enrich_llm_step(
+                        rw_gw, start_offset_ms=s1_start, parent_step_id=root_step.id
+                    )
                     used_rewrite_llm = True
                     yield _step_event(
                         step_id=rw_step.id if rw_step else uuid.uuid4(),
@@ -1141,6 +1303,7 @@ class NL2SQLOrchestrator:
                 s1_dur = max(1, _offset() - s1_start)
                 rw_local = await self._add_step(
                     trace.id,
+                    parent_step_id=root_step.id,
                     span_kind="CHAIN",
                     name="问题意图预处理（本地规则）",
                     stage="rewrite",
@@ -1191,7 +1354,73 @@ class NL2SQLOrchestrator:
             fallback_reason = None
             private_sql = False
             plan_step: QueryTraceStep | None = None
+            resolution_dim_codes = {c.dim.code for c in resolution.choices}
             if track == "track1_spec" or not can_use_llm:
+                t1_ctx = build_planner_context(
+                    mode="track1",
+                    question=rewritten_question,
+                    dataset=bundle.dataset,
+                    metrics=bundle.metrics,
+                    dimensions=bundle.dimensions,
+                    rules=bundle.business_rules,
+                    golden_sqls=bundle.golden_sqls,
+                    restricted_columns=restricted,
+                    metric_hits=metric_hits,
+                    dim_hits=dim_hits,
+                    rule_hits=rule_hits,
+                    golden_hits=golden_hits,
+                    resolution_dim_codes=resolution_dim_codes,
+                    dialect=bundle.dialect,
+                )
+                ctx_step_t0 = _offset()
+                step_num += 1
+                ctx_counts = t1_ctx.summary_counts
+                ctx_summary = (
+                    f"M={ctx_counts['metric']['included']}/{ctx_counts['metric']['before']} · "
+                    f"D={ctx_counts['dimension']['included']}/"
+                    f"{ctx_counts['dimension']['before']} · "
+                    f"C={ctx_counts['column']['included']}/{ctx_counts['column']['before']} · "
+                    f"G={ctx_counts['golden_sql']['included']}/"
+                    f"{ctx_counts['golden_sql']['before']}"
+                )
+                ctx_step = await self._add_step(
+                    trace.id,
+                    parent_step_id=root_step.id,
+                    span_kind="CHAIN",
+                    name="规划上下文筛排与提示词组装（Track 1）",
+                    stage="context_assembly",
+                    status="ok",
+                    start_offset_ms=ctx_step_t0,
+                    duration_ms=max(1, _offset() - ctx_step_t0),
+                    summary=ctx_summary,
+                    input_payload=t1_ctx.to_trace_input(
+                        question_len=len(rewritten_question),
+                        no_egress=bundle.no_egress,
+                        dlp_level=dlp_level,
+                    )
+                    if include_dev
+                    else None,
+                    output_payload=t1_ctx.to_trace_output() if include_dev else None,
+                    attributes={"mode": "track1", "summary_counts": t1_ctx.summary_counts},
+                )
+                yield _step_event(
+                    step_id=ctx_step.id,
+                    num=step_num,
+                    span_kind="CHAIN",
+                    name="提示词上下文组装",
+                    category="prep",
+                    start_ms=ctx_step_t0,
+                    dur_ms=ctx_step.duration_ms,
+                    status="ok",
+                    summary=(
+                        "已完成规划上下文筛排与标准问答校验。"
+                        if include_dev
+                        else "已完成问题意图理解与上下文准备。"
+                    ),
+                    include_dev=include_dev,
+                )
+                step_num += 1
+                s3_start = _offset()
                 if can_use_llm and self._llm is not None:
                     msgs = build_track1_spec_messages(
                         question=rewritten_question,
@@ -1201,6 +1430,7 @@ class NL2SQLOrchestrator:
                         restricted_columns=restricted,
                         rules=bundle.business_rules,
                         golden_sqls=bundle.golden_sqls,
+                        planner_context=t1_ctx,
                     )
                     try:
                         plan, gw_res = await call_llm(
@@ -1229,7 +1459,9 @@ class NL2SQLOrchestrator:
                             )
                         else:
                             compiled_spec = plan.root
-                        plan_step = await self._enrich_llm_step(gw_res, start_offset_ms=s3_start)
+                        plan_step = await self._enrich_llm_step(
+                            gw_res, start_offset_ms=s3_start, parent_step_id=root_step.id
+                        )
                         yield _step_event(
                             step_id=plan_step.id if plan_step else uuid.uuid4(),
                             num=step_num,
@@ -1297,6 +1529,7 @@ class NL2SQLOrchestrator:
                         final_meta["clarification"] = clar_evt.model_dump(mode="json")
                         await self._add_step(
                             trace.id,
+                            parent_step_id=root_step.id,
                             span_kind="CHAIN",
                             name="本地规则回退拦截未解析条件",
                             stage="plan",
@@ -1306,6 +1539,7 @@ class NL2SQLOrchestrator:
                             summary=f"未静默丢弃条件：{reason_text}",
                             attributes={"unsupported_reasons": unsupported_reasons},
                         )
+                        _finalize_root("ok", summary="本地模式拦截未解析条件并触发澄清")
                         await self._session.commit()
                         if on_complete is not None:
                             await on_complete(final_meta)
@@ -1317,6 +1551,7 @@ class NL2SQLOrchestrator:
                     s3_dur = max(1, _offset() - s3_start)
                     local_plan_step = await self._add_step(
                         trace.id,
+                        parent_step_id=root_step.id,
                         span_kind="CHAIN",
                         name="Track 1 本地规则规划（0 次 LLM）",
                         stage="plan",
@@ -1386,6 +1621,7 @@ class NL2SQLOrchestrator:
                             )
                         link_step = await self._add_step(
                             trace.id,
+                            parent_step_id=root_step.id,
                             span_kind="CHAIN",
                             name="本地筛选值对齐",
                             stage="value_linking",
@@ -1393,7 +1629,20 @@ class NL2SQLOrchestrator:
                             start_offset_ms=link_start,
                             duration_ms=max(1, _offset() - link_start),
                             summary="仅在本地按维度字典对齐筛选值。",
-                            attributes={"filters": len(compiled_spec.filters), "aligned": changes},
+                            input_payload={"filter_count": len(compiled_spec.filters)}
+                            if include_dev
+                            else None,
+                            output_payload={
+                                "aligned_count": changes,
+                                "private_sql": private_sql,
+                            }
+                            if include_dev
+                            else None,
+                            attributes={
+                                "filters": len(compiled_spec.filters),
+                                "aligned": changes,
+                                "private_sql": private_sql,
+                            },
                         )
                         yield _step_event(
                             step_id=link_step.id,
@@ -1445,6 +1694,7 @@ class NL2SQLOrchestrator:
                         comp_dur = max(1, _offset() - comp_start)
                         comp_step = await self._add_step(
                             trace.id,
+                            parent_step_id=root_step.id,
                             span_kind="CHAIN",
                             name="SemanticQuerySpec 确定性编译 SQL",
                             stage="compile",
@@ -1453,7 +1703,28 @@ class NL2SQLOrchestrator:
                             duration_ms=comp_dur,
                             summary=f"编译目标方言 {bundle.dialect}",
                             after_sql=None if private_sql else raw_sql,
-                            attributes={"applied_rules": compiled.applied_rule_codes},
+                            input_payload={
+                                "dataset": compiled_spec.dataset,
+                                "metrics": list(compiled_spec.metrics),
+                                "dimensions": list(compiled_spec.dimensions),
+                                "filter_count": len(compiled_spec.filters),
+                                "has_time_range": compiled_spec.time_range is not None,
+                                "dialect": bundle.dialect,
+                            }
+                            if include_dev
+                            else None,
+                            output_payload={
+                                "applied_rules": compiled.applied_rule_codes,
+                                "resolved_metrics": compiled.resolved_metrics,
+                                "resolved_dimensions": compiled.resolved_dimensions,
+                                "private_sql": private_sql,
+                            }
+                            if include_dev
+                            else None,
+                            attributes={
+                                "applied_rules": compiled.applied_rule_codes,
+                                "private_sql": private_sql,
+                            },
                         )
                         yield _step_event(
                             step_id=comp_step.id,
@@ -1494,6 +1765,70 @@ class NL2SQLOrchestrator:
                     raise ForbiddenError(
                         "受保护的筛选值仅支持本地语义编译。", code="LOCAL_VALUES_REQUIRED"
                     )
+                t2_ctx = build_planner_context(
+                    mode="track2",
+                    question=rewritten_question,
+                    dataset=bundle.dataset,
+                    metrics=bundle.metrics,
+                    dimensions=bundle.dimensions,
+                    rules=bundle.business_rules,
+                    golden_sqls=bundle.golden_sqls,
+                    restricted_columns=restricted,
+                    metric_hits=metric_hits,
+                    dim_hits=dim_hits,
+                    rule_hits=rule_hits,
+                    golden_hits=golden_hits,
+                    dialect=bundle.dialect,
+                )
+                ctx_step_t0 = _offset()
+                step_num += 1
+                ctx_counts = t2_ctx.summary_counts
+                ctx_summary = (
+                    f"M={ctx_counts['metric']['included']}/{ctx_counts['metric']['before']} · "
+                    f"D={ctx_counts['dimension']['included']}/"
+                    f"{ctx_counts['dimension']['before']} · "
+                    f"C={ctx_counts['column']['included']}/{ctx_counts['column']['before']} · "
+                    f"G={ctx_counts['golden_sql']['included']}/"
+                    f"{ctx_counts['golden_sql']['before']}"
+                )
+                ctx_step = await self._add_step(
+                    trace.id,
+                    parent_step_id=root_step.id,
+                    span_kind="CHAIN",
+                    name="规划上下文筛排与提示词组装（Track 2）",
+                    stage="context_assembly",
+                    status="ok",
+                    start_offset_ms=ctx_step_t0,
+                    duration_ms=max(1, _offset() - ctx_step_t0),
+                    summary=ctx_summary,
+                    input_payload=t2_ctx.to_trace_input(
+                        question_len=len(rewritten_question),
+                        no_egress=bundle.no_egress,
+                        dlp_level=dlp_level,
+                    )
+                    if include_dev
+                    else None,
+                    output_payload=t2_ctx.to_trace_output() if include_dev else None,
+                    attributes={"mode": "track2", "summary_counts": t2_ctx.summary_counts},
+                )
+                yield _step_event(
+                    step_id=ctx_step.id,
+                    num=step_num,
+                    span_kind="CHAIN",
+                    name="提示词上下文组装",
+                    category="prep",
+                    start_ms=ctx_step_t0,
+                    dur_ms=ctx_step.duration_ms,
+                    status="ok",
+                    summary=(
+                        "已完成 Track 2 上下文筛排与标准 SQL 安全校验。"
+                        if include_dev
+                        else "已完成问题意图理解与上下文准备。"
+                    ),
+                    include_dev=include_dev,
+                )
+                step_num += 1
+                s3_start = _offset()
                 msgs = build_track2_sql_messages(
                     question=rewritten_question,
                     dataset=bundle.dataset,
@@ -1503,6 +1838,7 @@ class NL2SQLOrchestrator:
                     restricted_columns=restricted,
                     rules=bundle.business_rules,
                     golden_sqls=bundle.golden_sqls,
+                    planner_context=t2_ctx,
                 )
                 t2_out, gw_res = await call_llm(
                     response_model=Track2SQLOutput,
@@ -1520,7 +1856,9 @@ class NL2SQLOrchestrator:
                 )
                 raw_sql = t2_out.sql.strip()
                 explanation = t2_out.explanation
-                plan_step = await self._enrich_llm_step(gw_res, start_offset_ms=s3_start)
+                plan_step = await self._enrich_llm_step(
+                    gw_res, start_offset_ms=s3_start, parent_step_id=root_step.id
+                )
                 yield _step_event(
                     step_id=plan_step.id if plan_step else uuid.uuid4(),
                     num=step_num,
@@ -1605,6 +1943,7 @@ class NL2SQLOrchestrator:
                     gr_dur = max(1, _offset() - gr_start)
                     gr_step = await self._add_step(
                         trace.id,
+                        parent_step_id=root_step.id,
                         span_kind="GUARDRAIL",
                         name="sqlglot AST 安全校验与 RLS/CLS 改写",
                         stage="guardrail",
@@ -1622,6 +1961,7 @@ class NL2SQLOrchestrator:
                             "rls_policies": guarded_result.applied_rls_policies,
                             "cls_columns": guarded_result.applied_cls_columns,
                             "enforced_limit": guarded_result.enforced_limit,
+                            "private_sql": private_sql,
                         },
                     )
                     yield _step_event(
@@ -1663,6 +2003,7 @@ class NL2SQLOrchestrator:
                         trace.duration_ms = _offset()
                         blk_step = await self._add_step(
                             trace.id,
+                            parent_step_id=root_step.id,
                             span_kind="GUARDRAIL",
                             name="sqlglot AST 安全拦截",
                             stage="guardrail",
@@ -1673,6 +2014,12 @@ class NL2SQLOrchestrator:
                             before_sql=trace_sql(current_sql),
                             error_code=gr_exc.reason_code,
                             error_message="Query blocked by AST security guardrail",
+                            attributes={"private_sql": private_sql},
+                        )
+                        _finalize_root(
+                            "blocked",
+                            summary=f"AST 安全拦截 ({gr_exc.reason_code})",
+                            error_code=gr_exc.reason_code,
                         )
                         yield _step_event(
                             step_id=blk_step.id,
@@ -1729,11 +2076,14 @@ class NL2SQLOrchestrator:
                         step_name=f"受控 SQL 自修复 #{repair_attempts}（DLP 脱敏）",
                         request_id=req_id,
                     )
-                    await self._enrich_llm_step(rep_gw, start_offset_ms=rep_start)
+                    await self._enrich_llm_step(
+                        rep_gw, start_offset_ms=rep_start, parent_step_id=root_step.id
+                    )
                     old_sql = current_sql
                     current_sql = rep_out.sql.strip()
                     rep_step = await self._add_step(
                         trace.id,
+                        parent_step_id=root_step.id,
                         span_kind="CHAIN",
                         name=f"AST 自修复决策 #{repair_attempts}",
                         stage="repair",
@@ -1744,7 +2094,11 @@ class NL2SQLOrchestrator:
                         before_sql=old_sql,
                         after_sql=trace_sql(current_sql),
                         error_code=gr_exc.reason_code,
-                        attributes={"is_repair": True, "repair_succeeded": True},
+                        attributes={
+                            "is_repair": True,
+                            "repair_succeeded": True,
+                            "private_sql": private_sql,
+                        },
                     )
                     step_num += 1
                     yield _step_event(
@@ -1783,6 +2137,7 @@ class NL2SQLOrchestrator:
                         for span in spans:
                             step_num += 1
                             span.query_trace_id = trace.id
+                            span.parent_step_id = root_step.id
                             span.step_order = await self._next_step_order(trace.id)
                             self._session.add(span)
                             await self._session.flush()
@@ -1801,6 +2156,7 @@ class NL2SQLOrchestrator:
                         )
                     await self._add_step(
                         trace.id,
+                        parent_step_id=root_step.id,
                         span_kind="DB",
                         stage="execute",
                         name="执行受控单表计算计划",
@@ -1824,6 +2180,7 @@ class NL2SQLOrchestrator:
                         trace.duration_ms = _offset()
                         await self._add_step(
                             trace.id,
+                            parent_step_id=root_step.id,
                             span_kind="DB",
                             name="提交异步大查询作业",
                             stage="execute",
@@ -1833,6 +2190,14 @@ class NL2SQLOrchestrator:
                             summary=f"预估扫描较大，已转异步作业 {handle.job_id}",
                             after_sql=trace_sql(guarded_result.guarded_sql),
                             attributes={"job_id": handle.job_id},
+                        )
+                        _finalize_root(
+                            "ok",
+                            summary=f"已转异步作业 {handle.job_id}",
+                            output_payload={
+                                "status": "async_submitted",
+                                "job_id": handle.job_id,
+                            },
                         )
                         final_meta["status"] = "async_submitted"
                         final_meta["job_id"] = handle.job_id
@@ -1860,6 +2225,7 @@ class NL2SQLOrchestrator:
                     db_dur = max(1, _offset() - db_start)
                     db_step = await self._add_step(
                         trace.id,
+                        parent_step_id=root_step.id,
                         span_kind="DB",
                         name="只读数据源执行查询",
                         stage="execute",
@@ -1868,7 +2234,11 @@ class NL2SQLOrchestrator:
                         duration_ms=db_dur,
                         summary=f"返回 {qres.row_count} 行（truncated={qres.truncated}）",
                         after_sql=trace_sql(guarded_result.guarded_sql),
-                        attributes={"row_count": qres.row_count, "truncated": qres.truncated},
+                        attributes={
+                            "row_count": qres.row_count,
+                            "truncated": qres.truncated,
+                            "private_sql": private_sql,
+                        },
                     )
                     yield _step_event(
                         step_id=db_step.id,
@@ -1941,11 +2311,14 @@ class NL2SQLOrchestrator:
                             yield DoneEvent(query_trace_id=trace_id_str, status="failed")
                             return
 
-                        await self._enrich_llm_step(rep_gw, start_offset_ms=rep_start)
+                        await self._enrich_llm_step(
+                            rep_gw, start_offset_ms=rep_start, parent_step_id=root_step.id
+                        )
                         old_sql = current_sql
                         current_sql = rep_out.sql.strip()
                         rep_step = await self._add_step(
                             trace.id,
+                            parent_step_id=root_step.id,
                             span_kind="CHAIN",
                             name=f"DB 错误自修复决策 #{repair_attempts}",
                             stage="repair",
@@ -1957,7 +2330,11 @@ class NL2SQLOrchestrator:
                             after_sql=trace_sql(current_sql),
                             error_code=safe_code,
                             error_message=safe_hint,
-                            attributes={"is_repair": True, "repair_succeeded": True},
+                            attributes={
+                                "is_repair": True,
+                                "repair_succeeded": True,
+                                "private_sql": private_sql,
+                            },
                         )
                         step_num += 1
                         yield _step_event(
@@ -1980,6 +2357,7 @@ class NL2SQLOrchestrator:
                     trace.duration_ms = _offset()
                     err_step = await self._add_step(
                         trace.id,
+                        parent_step_id=root_step.id,
                         span_kind="DB",
                         name="只读数据源执行失败",
                         stage="execute",
@@ -1990,7 +2368,9 @@ class NL2SQLOrchestrator:
                         after_sql=trace_sql(guarded_result.guarded_sql),
                         error_code=safe_code,
                         error_message=safe_hint,
+                        attributes={"private_sql": private_sql},
                     )
+                    _finalize_root("error", summary=safe_code, error_code=safe_code)
                     yield _step_event(
                         step_id=err_step.id,
                         num=step_num,
@@ -2046,6 +2426,7 @@ class NL2SQLOrchestrator:
             sum_dur = max(1, _offset() - sum_start)
             sum_step = await self._add_step(
                 trace.id,
+                parent_step_id=root_step.id,
                 span_kind="CHAIN",
                 name="本地规则模板摘要与图表推荐（0 行明细出网）",
                 stage="summary",
@@ -2053,6 +2434,14 @@ class NL2SQLOrchestrator:
                 start_offset_ms=sum_start,
                 duration_ms=sum_dur,
                 summary=f"chart={chart_spec.chart_type} · dlp_redactions={dlp_total}",
+                output_payload={
+                    "chart_type": chart_spec.chart_type,
+                    "row_count": qres.row_count,
+                    "truncated": qres.truncated,
+                    "dlp_redaction_count": dlp_total,
+                }
+                if include_dev
+                else None,
                 attributes={
                     "chart_type": chart_spec.chart_type,
                     "dlp_redaction_count": dlp_total,
@@ -2076,6 +2465,18 @@ class NL2SQLOrchestrator:
             trace.execution_status = "completed"
             trace.row_count = qres.row_count
             trace.duration_ms = _offset()
+            _finalize_root(
+                "ok",
+                summary=f"track={track} · rows={qres.row_count} · llm_calls={trace.llm_call_count}",
+                output_payload={
+                    "status": "completed",
+                    "track": track,
+                    "selection_branch": selection.branch,
+                    "selected_dataset": bundle.dataset.code,
+                    "row_count": qres.row_count,
+                    "llm_call_count": trace.llm_call_count,
+                },
+            )
 
             switches = (
                 alternatives(resolution, compiled_spec, user_ctx.user_id, bundle.dataset.id)
@@ -2139,6 +2540,7 @@ class NL2SQLOrchestrator:
             trace.error_code = exc.code
             trace.error_message = redact_text(exc.detail)
             trace.duration_ms = _offset()
+            _finalize_root("blocked", summary=exc.code, error_code=exc.code)
             await self._session.commit()
             yield ErrorEvent(
                 code=exc.code,
@@ -2154,10 +2556,12 @@ class NL2SQLOrchestrator:
             if isinstance(exc, ForbiddenError):
                 trace.execution_status = "blocked"
                 trace.guard_status = "blocked"
+                _finalize_root("blocked", summary=exc.code, error_code=exc.code)
             else:
                 trace.execution_status = "failed"
                 if trace.guard_status == "pending":
                     trace.guard_status = "skipped"
+                _finalize_root("error", summary=exc.code, error_code=exc.code)
             trace.error_code = exc.code
             trace.error_message = redact_text(exc.detail)
             trace.duration_ms = _offset()
@@ -2174,6 +2578,9 @@ class NL2SQLOrchestrator:
             trace.error_code = "NL2SQL_INTERNAL_ERROR"
             trace.error_message = type(exc).__name__
             trace.duration_ms = _offset()
+            _finalize_root(
+                "error", summary="NL2SQL_INTERNAL_ERROR", error_code="NL2SQL_INTERNAL_ERROR"
+            )
             await self._session.commit()
             yield ErrorEvent(
                 code="NL2SQL_INTERNAL_ERROR",

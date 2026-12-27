@@ -228,6 +228,11 @@ async def _stream_ask_response(
                     else chat_sess.dataset_id
                 )
             ),
+            dataset_id_is_session=(
+                payload.dataset_id is None
+                and not (payload.anchored_table or payload.dataset_ref or payload.datasource_id)
+                and chat_sess.dataset_id is not None
+            ),
             track_hint=track_hint,
             history=history,
             clarification_selected=payload.clarification_selected,

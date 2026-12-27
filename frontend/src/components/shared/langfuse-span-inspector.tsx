@@ -9,7 +9,325 @@ import {
   SqlDiffView,
 } from "@/components/shared/sql-viewer";
 import { cn } from "@/lib/utils";
-import type { AgentTrace, SpanKind, TraceSpan } from "@/types/contracts";
+import type {
+  AgentTrace,
+  SpanKind,
+  TraceSpan,
+  TraceSpanContextMeta,
+  TraceSpanSelectionMeta,
+} from "@/types/contracts";
+
+const SCORE_DIM_LABELS: Record<string, string> = {
+  metric: "指标",
+  dimension_filter: "维度/筛选",
+  time: "时间",
+  granularity: "粒度",
+  semantic: "业务语义",
+  authority: "权威性",
+};
+
+const ASSET_TYPE_LABELS: Record<string, string> = {
+  metric: "指标",
+  dimension: "维度",
+  column: "字段",
+  business_rule: "业务规则",
+  golden_sql: "标准问答",
+};
+
+const FILTER_REASON_LABELS: Record<string, string> = {
+  unauthorized_domain: "无域权限",
+  inactive_domain: "域已停用",
+  inactive_dataset: "表已停用",
+  domain_mismatch: "非当前域",
+  datasource_mismatch: "非当前数据源",
+  inactive_datasource: "数据源停用",
+  inaccessible_datasource: "数据源无权",
+};
+
+function PayloadBlock({
+  title,
+  value,
+  onCopy,
+}: {
+  title: string;
+  value: unknown;
+  onCopy: (text: string, msg?: string) => void;
+}) {
+  if (value === undefined || value === null) return null;
+  const text =
+    typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  return (
+    <div>
+      <div className="mb-1 flex items-center justify-between text-[11.5px] font-bold text-cb-text-2">
+        <span>{title}</span>
+        <Button
+          variant="outline"
+          size="xs"
+          onClick={() => onCopy(text, `已复制 ${title}`)}
+        >
+          <Copy className="h-3 w-3" />
+          复制
+        </Button>
+      </div>
+      <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-900 px-3 py-2 font-mono text-[11px] leading-[1.5] text-slate-200">
+        {text}
+      </pre>
+    </div>
+  );
+}
+
+function SelectionDecisionPanel({ meta }: { meta: TraceSpanSelectionMeta }) {
+  const filteredEntries = Object.entries(meta.filteredOutSummary ?? {});
+  return (
+    <div className="flex flex-col gap-2.5">
+      <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-[11.5px] text-sky-950">
+        <strong>选表分支：</strong>
+        <span className="rounded border border-sky-300 bg-white px-1.5 py-[1px] font-mono text-[10.5px] font-bold text-sky-800">
+          {meta.branch}
+        </span>
+        <span className="text-sky-800">
+          · 入选：
+          <strong className="font-mono">
+            {meta.selectedDataset
+              ? `${meta.selectedDataset.name} (${meta.selectedDataset.code})`
+              : "未直接选定（澄清/冷启动）"}
+          </strong>
+        </span>
+        <span className="text-sky-700">· 评估候选 {meta.candidateCount} 张</span>
+      </div>
+
+      {meta.clarificationReason && (
+        <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-[11.5px] font-medium text-amber-900">
+          ⚠ 触发澄清/降级原因：{meta.clarificationReason}
+        </div>
+      )}
+
+      {filteredEntries.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-cb-text-3">
+          <span className="font-semibold text-cb-text-2">前置过滤汇总：</span>
+          {filteredEntries.map(([k, count]) => (
+            <span
+              key={k}
+              className="rounded border border-slate-200 bg-slate-50 px-1.5 py-[1px] font-mono text-[10.5px] text-slate-700"
+            >
+              {FILTER_REASON_LABELS[k] ?? k}: {count}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {meta.candidates.length > 0 && (
+        <div className="space-y-2">
+          <div className="text-[11.5px] font-bold text-cb-text-2">
+            候选表分项评分与依据（缺失证据记 0，不虚增分数）
+          </div>
+          {meta.candidates.map((c, idx) => {
+            const isSelected = c.status === "selected";
+            const isTied = c.status === "tied_candidate";
+            return (
+              <div
+                key={`${c.code}-${idx}`}
+                className={cn(
+                  "rounded-lg border p-2.5 text-[11.5px]",
+                  isSelected
+                    ? "border-emerald-300 bg-emerald-50/50"
+                    : isTied
+                    ? "border-amber-300 bg-amber-50/50"
+                    : "border-cb-border bg-cb-surface"
+                )}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span
+                      className={cn(
+                        "rounded border px-1.5 py-[1px] text-[10px] font-bold",
+                        isSelected
+                          ? "border-emerald-400 bg-emerald-100 text-emerald-800"
+                          : isTied
+                          ? "border-amber-400 bg-amber-100 text-amber-800"
+                          : "border-slate-300 bg-slate-100 text-slate-600"
+                      )}
+                    >
+                      {isSelected ? "已入选" : isTied ? "并列待澄清" : "已淘汰"}
+                    </span>
+                    <strong className="truncate text-cb-text">{c.name}</strong>
+                    <span className="font-mono text-[10.5px] text-cb-text-3">
+                      ({c.code})
+                    </span>
+                  </div>
+                  <span className="tabular font-mono text-[12px] font-bold text-slate-800">
+                    总分 {c.totalScore.toFixed(3)}
+                  </span>
+                </div>
+
+                {/* 6-Dimension Score Bars */}
+                <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 sm:grid-cols-3">
+                  {Object.entries(SCORE_DIM_LABELS).map(([key, label]) => {
+                    const val = c.scores[key] ?? 0;
+                    const weight = meta.weights[key];
+                    return (
+                      <div
+                        key={key}
+                        className="flex items-center gap-1.5"
+                        title={
+                          weight !== undefined
+                            ? `${label}（权重 ${(weight * 100).toFixed(0)}%）`
+                            : label
+                        }
+                      >
+                        <span className="w-[56px] shrink-0 text-[10.5px] text-cb-text-3">
+                          {label}
+                        </span>
+                        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-200">
+                          <div
+                            className={cn(
+                              "h-full rounded-full",
+                              val > 0 ? "bg-sky-600" : "bg-transparent"
+                            )}
+                            style={{
+                              width: `${Math.min(100, Math.round(val * 100))}%`,
+                            }}
+                          />
+                        </div>
+                        <span className="tabular w-[30px] shrink-0 text-right font-mono text-[10px] text-cb-text-2">
+                          {val.toFixed(2)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {c.evidenceTypes.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap gap-1">
+                    {c.evidenceTypes.map((et) => (
+                      <span
+                        key={et}
+                        className="rounded border border-sky-200 bg-white px-1.5 py-[0.5px] font-mono text-[9.5px] text-sky-700"
+                      >
+                        {et}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {c.reasons.length > 0 && (
+                  <div className="mt-1.5 text-[11px] text-emerald-800">
+                    依据：{c.reasons.join("；")}
+                  </div>
+                )}
+                {c.eliminationReasons.length > 0 && (
+                  <div className="mt-1 text-[11px] text-rose-700">
+                    排除/扣分：{c.eliminationReasons.join("；")}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ContextAssemblyPanel({ meta }: { meta: TraceSpanContextMeta }) {
+  const countEntries = Object.entries(meta.summaryCounts);
+  const includedEntries = Object.entries(meta.included).filter(
+    ([, items]) => items.length > 0
+  );
+  const excludedEntries = Object.entries(meta.excluded).filter(
+    ([, items]) => items.length > 0
+  );
+
+  return (
+    <div className="flex flex-col gap-2.5">
+      <div className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-[11.5px] text-indigo-950">
+        <strong>提示词上下文筛排：</strong>模式{" "}
+        <code className="font-mono font-bold">{meta.mode}</code>
+        （先校验合规与结构化契约，再按相关性截取）
+      </div>
+
+      {countEntries.length > 0 && (
+        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-5">
+          {countEntries.map(([k, v]) => (
+            <div
+              key={k}
+              className="rounded-md border border-cb-border bg-cb-surface px-2 py-1.5 text-[11px]"
+            >
+              <div className="text-[10px] text-cb-text-4">
+                {ASSET_TYPE_LABELS[k] ?? k}
+              </div>
+              <div className="tabular mt-0.5 font-mono text-[11.5px] font-bold text-cb-text">
+                {v.included}
+                <span className="font-normal text-cb-text-3">/{v.before}</span>
+              </div>
+              <div className="text-[9.5px] text-cb-text-3">
+                排除 {v.excluded}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {includedEntries.length > 0 && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50/40 p-2.5">
+          <div className="mb-1.5 text-[11px] font-bold text-emerald-900">
+            ✓ 入选资产与保留依据
+          </div>
+          <div className="space-y-1.5 text-[11px]">
+            {includedEntries.map(([type, items]) => (
+              <div key={type}>
+                <div className="mb-0.5 font-semibold text-emerald-800">
+                  {ASSET_TYPE_LABELS[type] ?? type} ({items.length})
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {items.map((it, i) => (
+                    <span
+                      key={`${it.code}-${i}`}
+                      className="rounded border border-emerald-200 bg-white px-1.5 py-[1px] text-[10.5px] text-emerald-900"
+                      title={it.reason}
+                    >
+                      <span className="font-mono font-semibold">{it.code}</span>
+                      <span className="ml-1 text-emerald-700">· {it.reason}</span>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {excludedEntries.length > 0 && (
+        <div className="rounded-lg border border-rose-200 bg-rose-50/40 p-2.5">
+          <div className="mb-1.5 text-[11px] font-bold text-rose-900">
+            ✕ 排除/跳过资产与原因
+          </div>
+          <div className="space-y-1.5 text-[11px]">
+            {excludedEntries.map(([type, items]) => (
+              <div key={type}>
+                <div className="mb-0.5 font-semibold text-rose-800">
+                  {ASSET_TYPE_LABELS[type] ?? type} ({items.length})
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {items.map((it, i) => (
+                    <span
+                      key={`${it.code}-${i}`}
+                      className="rounded border border-rose-200 bg-white px-1.5 py-[1px] text-[10.5px] text-rose-900"
+                      title={`${it.name}: ${it.reason}`}
+                    >
+                      <span className="font-mono font-semibold">{it.code}</span>
+                      <span className="ml-1 text-rose-700">· {it.reason}</span>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export const SPAN_TYPE_META: Record<
   SpanKind,
@@ -111,6 +429,7 @@ export function LangfuseSpanInspector({
     span_id: span.id,
     parent_step_id: span.parent_step_id ?? span.parentId,
     span_kind: span.type,
+    stage: span.stage,
     name: span.name,
     status: span.status,
     start_offset_ms: span.start,
@@ -129,6 +448,12 @@ export function LangfuseSpanInspector({
           dlp_masks: span.dlpMasks ?? [],
         }
       : { llm_invoked: false }),
+    ...(span.inputPayload !== undefined
+      ? { input_payload: span.inputPayload }
+      : {}),
+    ...(span.outputPayload !== undefined
+      ? { output_payload: span.outputPayload }
+      : {}),
     attributes: span.rawAttrs ?? {},
   };
 
@@ -366,6 +691,16 @@ export function LangfuseSpanInspector({
                   after={span.sqlDiff.after}
                 />
               )}
+              <PayloadBlock
+                title="Input · 校验输入"
+                value={span.inputPayload}
+                onCopy={onCopy}
+              />
+              <PayloadBlock
+                title="Output · 校验输出"
+                value={span.outputPayload}
+                onCopy={onCopy}
+              />
             </>
           ) : span.type === "DB" ? (
             <>
@@ -441,13 +776,23 @@ export function LangfuseSpanInspector({
                   </pre>
                 </div>
               )}
+              <PayloadBlock
+                title="Input · 执行参数"
+                value={span.inputPayload}
+                onCopy={onCopy}
+              />
+              <PayloadBlock
+                title="Output · 执行结果摘要"
+                value={span.outputPayload}
+                onCopy={onCopy}
+              />
             </>
           ) : span.type === "RETRIEVER" ? (
             <>
               <div className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-[11.5px] text-sky-950">
                 <strong>⌕ 权限裁剪与语义检索（0 LLM）：</strong>引擎{" "}
                 <code className="font-mono">
-                  {span.retrieverMeta?.engine ?? "pgvector"}
+                  {span.retrieverMeta?.engine ?? "unknown"}
                 </code>{" "}
                 · 内网本地执行。
               </div>
@@ -455,6 +800,20 @@ export function LangfuseSpanInspector({
                 <strong className="text-cb-text">检索结论：</strong>
                 {span.summary}
               </p>
+              {span.retrieverMeta?.perTypeCounts && (
+                <div className="flex flex-wrap gap-1.5">
+                  {Object.entries(span.retrieverMeta.perTypeCounts).map(
+                    ([k, v]) => (
+                      <span
+                        key={k}
+                        className="rounded border border-sky-200 bg-white px-2 py-[2px] font-mono text-[10.5px] font-semibold text-sky-800"
+                      >
+                        {k}: {v}
+                      </span>
+                    )
+                  )}
+                </div>
+              )}
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 <div className="rounded-md border border-cb-border bg-cb-surface px-2.5 py-2">
                   <div className="text-[10.5px] text-cb-text-4">
@@ -470,12 +829,22 @@ export function LangfuseSpanInspector({
                 </div>
                 <div className="rounded-md border border-cb-border bg-cb-surface px-2.5 py-2">
                   <div className="text-[10.5px] text-cb-text-4">
-                    🛡 已裁剪无权表 ({span.retrieverMeta?.prunedTables.length ?? 0})
+                    🛡 已裁剪/过滤汇总
                   </div>
                   <div className="mt-1 space-y-0.5 font-mono text-[11px] font-semibold text-cb-rose">
                     {(span.retrieverMeta?.prunedTables ?? []).length > 0
                       ? span.retrieverMeta!.prunedTables.map((t) => (
                           <div key={t}>{t}</div>
+                        ))
+                      : span.retrieverMeta?.filteredOutSummary &&
+                        Object.keys(span.retrieverMeta.filteredOutSummary)
+                          .length > 0
+                      ? Object.entries(
+                          span.retrieverMeta.filteredOutSummary
+                        ).map(([k, v]) => (
+                          <div key={k}>
+                            {FILTER_REASON_LABELS[k] ?? k}: {v}
+                          </div>
                         ))
                       : "无（全部已授权）"}
                   </div>
@@ -524,6 +893,16 @@ export function LangfuseSpanInspector({
                   </pre>
                 </div>
               )}
+              <PayloadBlock
+                title="Input · 检索输入（已脱敏）"
+                value={span.inputPayload}
+                onCopy={onCopy}
+              />
+              <PayloadBlock
+                title="Output · 检索输出（已脱敏）"
+                value={span.outputPayload}
+                onCopy={onCopy}
+              />
             </>
           ) : (
             <>
@@ -537,6 +916,22 @@ export function LangfuseSpanInspector({
                 <strong className="text-cb-text">阶段摘要：</strong>
                 {span.summary}
               </p>
+              {span.selectionMeta && (
+                <SelectionDecisionPanel meta={span.selectionMeta} />
+              )}
+              {span.contextMeta && (
+                <ContextAssemblyPanel meta={span.contextMeta} />
+              )}
+              <PayloadBlock
+                title="Input · 步骤输入（已脱敏）"
+                value={span.inputPayload}
+                onCopy={onCopy}
+              />
+              <PayloadBlock
+                title="Output · 步骤输出（已脱敏）"
+                value={span.outputPayload}
+                onCopy={onCopy}
+              />
               {childSpans.length > 0 && (
                 <div>
                   <div className="mb-1.5 text-[11.5px] font-bold text-cb-text-2">

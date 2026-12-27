@@ -443,6 +443,7 @@ class ExplorerService:
                     if domain
                     else ("文件沙箱" if ds.engine_type.lower() == "duckdb" else "默认域"),
                     domainKey=_domain_key_for(domain.code if domain else None, ds.engine_type),
+                    domainCode=domain.code if domain else None,
                     certified=dataset is not None,
                     guardrail=guardrail_desc,
                     columns=columns,

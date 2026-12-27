@@ -289,6 +289,7 @@ export interface ExplorerTable {
   rowsEst: string;
   domain: string;
   domainKey: DomainKey;
+  domainCode?: string | null;
   certified: boolean;
   guardrail: string;
   columns: ExplorerColumn[];

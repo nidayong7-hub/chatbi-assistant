@@ -351,12 +351,18 @@ export interface TraceSpanRetrieverMatch {
   note?: string;
   entityType?: string;
   code?: string;
+  datasetCode?: string | null;
+  tableName?: string | null;
+  rawScore?: number;
+  rank?: number;
   matchSource?: string;
   matchReason?: string;
   channelScores?: Record<string, number>;
   channelRanks?: Record<string, number>;
   rrfScore?: number;
   rrfNorm?: number;
+  fusedBase?: number;
+  weakVectorOnly?: boolean;
   rrfContributions?: Record<string, number>;
   rerankDelta?: number;
   rerankReasons?: string[];
@@ -377,6 +383,29 @@ export interface TraceSpanRetrievalChannel {
   indexCoverage?: number | null;
   indexedCount?: number | null;
   eligibleCount?: number | null;
+  matches?: TraceSpanRetrieverMatch[];
+}
+
+export interface TraceSpanTwoStageCandidate {
+  tableRef: string;
+  displayName: string;
+  isModeled: boolean;
+  score: number;
+  coverageRatio: number;
+  coveredTerms: string[];
+  missingTerms: string[];
+  gatedOut?: boolean;
+  gateReason?: string | null;
+}
+
+export interface TraceSpanTwoStageSummary {
+  catalogAvailable: boolean;
+  coreTerms: string[];
+  preferredRoute: string;
+  scopedDatasetIds?: string[] | null;
+  stage1Candidates: TraceSpanTwoStageCandidate[];
+  gatedOutModeled: TraceSpanTwoStageCandidate[];
+  unmodeledMatches: TraceSpanTwoStageCandidate[];
 }
 
 export interface TraceSpanFusionSummary {
@@ -389,6 +418,7 @@ export interface TraceSpanFusionSummary {
   rerankedCount?: number;
   finalHits?: number;
   fusionLatencyMs?: number;
+  reliableVectorThreshold?: number;
 }
 
 export interface TraceSpanRetrieverMeta {
@@ -405,6 +435,7 @@ export interface TraceSpanRetrieverMeta {
   vectorProfile?: Record<string, unknown> | null;
   channels?: TraceSpanRetrievalChannel[];
   fusionSummary?: TraceSpanFusionSummary | null;
+  twoStageSummary?: TraceSpanTwoStageSummary | null;
 }
 
 export interface TraceSpanLLMAssistMeta {
@@ -451,6 +482,13 @@ export interface TraceSpanSelectionMeta {
   clarificationReason?: string | null;
   notes?: string[];
   llmAssist?: TraceSpanLLMAssistMeta | null;
+  coreTerms?: string[];
+  gatedOutCandidates?: Array<{
+    code: string;
+    name: string;
+    missingTerms: string[];
+    reason: string;
+  }>;
 }
 
 export interface TraceSpanContextDecision {

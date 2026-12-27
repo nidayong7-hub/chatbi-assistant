@@ -8,7 +8,15 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from app.db.models.semantic import BusinessRule, Dataset, Dimension, Domain, GoldenSQL, Metric
+from app.db.models.semantic import (
+    BusinessRule,
+    Dataset,
+    Dimension,
+    Domain,
+    GoldenSQL,
+    Metric,
+    TableCatalogEntry,
+)
 
 _INELIGIBLE_GOLDEN_STATUSES = frozenset({"draft", "pending_review", "deprecated", "rejected"})
 _PII_ROLES = frozenset({"pii", "secret", "credential", "sensitive"})
@@ -20,7 +28,7 @@ class EmbeddingDocument:
 
     entity_type: str
     entity_id: uuid.UUID
-    domain_id: uuid.UUID
+    domain_id: uuid.UUID | None
     dataset_id: uuid.UUID | None
     text: str
     content_hash: str
@@ -365,4 +373,97 @@ def build_golden_document(
     )
     return EmbeddingDocument(
         "golden_sql", g.id, domain_id, g.dataset_id, text, chash, no_egress, False
+    )
+
+
+def build_table_catalog_document(
+    entry: TableCatalogEntry,
+    *,
+    domain: Domain | None,
+    ds: Dataset | None = None,
+    for_external: bool = False,
+) -> EmbeddingDocument:
+    """Build canonical text for a unified table catalog entry (modeled or unmodeled)."""
+    no_egress = bool(
+        entry.no_egress
+        or (ds.no_egress if ds is not None else False)
+        or (domain.no_egress if domain is not None else False)
+    )
+    if (
+        not entry.is_active
+        or (domain is not None and not domain.is_active)
+        or (entry.is_modeled and ds is not None and not ds.is_active)
+    ):
+        return EmbeddingDocument(
+            "table_catalog",
+            entry.id,
+            entry.domain_id,
+            entry.dataset_id,
+            "",
+            "",
+            no_egress,
+            False,
+            "inactive",
+        )
+    if for_external and no_egress:
+        return EmbeddingDocument(
+            "table_catalog",
+            entry.id,
+            entry.domain_id,
+            entry.dataset_id,
+            "",
+            "",
+            True,
+            False,
+            "no_egress_policy",
+        )
+
+    col_lines: list[str] = []
+    if not no_egress:
+        for col in (entry.column_comments_json or [])[:80]:
+            if not isinstance(col, dict):
+                continue
+            c_name = str(col.get("name") or "").strip()
+            if not c_name:
+                continue
+            c_type = str(col.get("type") or col.get("data_type") or "").strip()
+            comment = str(col.get("comment") or col.get("description") or "").strip()
+            piece = c_name
+            if c_type:
+                piece += f"({c_type})"
+            if comment:
+                piece += f" {comment}"
+            col_lines.append(piece)
+
+    qualified = f"{entry.schema_name}.{entry.table_name}" if entry.schema_name else entry.table_name
+    parts: list[tuple[str, str]] = [
+        ("类型", "表目录"),
+        ("建模状态", "已建模数据集" if entry.is_modeled else "未建模物理表"),
+        ("名称", entry.display_name or entry.table_name),
+        ("物理表", qualified),
+        ("表注释", entry.table_comment),
+        ("别名", "、".join(str(a) for a in (entry.aliases_json or []) if a)),
+        ("业务描述", entry.business_description),
+        ("典型问法", "；".join(str(q) for q in (entry.sample_questions_json or []) if q)),
+        ("字段", "；".join(col_lines)),
+    ]
+    text = _join_parts(parts)
+    chash = _compute_hash(
+        {
+            "t": "table_catalog",
+            "text": text,
+            "is_modeled": entry.is_modeled,
+            "no_egress": no_egress,
+            "for_external": for_external,
+        }
+    )
+    return EmbeddingDocument(
+        "table_catalog",
+        entry.id,
+        entry.domain_id,
+        entry.dataset_id,
+        text,
+        chash,
+        no_egress,
+        False,
     )

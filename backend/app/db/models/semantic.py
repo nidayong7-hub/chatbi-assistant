@@ -314,10 +314,10 @@ class SemanticEmbedding(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     entity_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     entity_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False, index=True)
-    domain_id: Mapped[uuid.UUID] = mapped_column(
+    domain_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("domains.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
         index=True,
     )
     dataset_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -340,3 +340,81 @@ class SemanticEmbedding(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     indexed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class TableCatalogEntry(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    """Unified catalog indexing both modeled datasets and unmodeled physical tables.
+
+    Never auto-creates semantic datasets/metrics/dimensions/rules/golden_sqls for unmodeled tables.
+    Inactive semantic datasets are excluded from unmodeled exposure.
+    """
+
+    __tablename__ = "table_catalog_entries"
+    __table_args__ = (
+        UniqueConstraint(
+            "datasource_id",
+            "schema_name",
+            "table_name",
+            name="uq_table_catalog_ds_schema_table",
+        ),
+        Index(
+            "ix_table_catalog_datasource_active",
+            "datasource_id",
+            "is_active",
+        ),
+        Index(
+            "ix_table_catalog_domain_active",
+            "domain_id",
+            "is_active",
+        ),
+        Index(
+            "ix_table_catalog_modeled_active",
+            "is_modeled",
+            "is_active",
+        ),
+    )
+
+    datasource_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("datasources.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    domain_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("domains.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    dataset_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("datasets.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    schema_name: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="", server_default=""
+    )
+    table_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    table_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="table", server_default="table"
+    )
+    display_name: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    table_comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    column_comments_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONType, nullable=False, default=list
+    )
+    business_description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    aliases_json: Mapped[list[str]] = mapped_column(JSONType, nullable=False, default=list)
+    sample_questions_json: Mapped[list[str]] = mapped_column(JSONType, nullable=False, default=list)
+    is_modeled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="1"
+    )
+    no_egress: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    sync_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

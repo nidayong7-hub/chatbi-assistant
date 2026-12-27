@@ -14,7 +14,9 @@ import type {
   SpanKind,
   TraceSpan,
   TraceSpanContextMeta,
+  TraceSpanRetrieverMatch,
   TraceSpanSelectionMeta,
+  TraceSpanTwoStageSummary,
 } from "@/types/contracts";
 
 const SCORE_DIM_LABELS: Record<string, string> = {
@@ -60,6 +62,118 @@ const CHANNEL_STATUS_CLS: Record<string, string> = {
   skipped: "border-slate-300 bg-slate-100 text-slate-600",
   error: "border-rose-300 bg-rose-50 text-rose-800",
 };
+
+function TwoStageSummaryPanel({
+  summary,
+}: {
+  summary: TraceSpanTwoStageSummary;
+}) {
+  return (
+    <div className="rounded-lg border border-sky-200 bg-sky-50/60 p-2.5 text-[11px] text-sky-950">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <strong>两级表目录检索：</strong>
+        <span className="rounded border border-sky-300 bg-white px-1.5 py-[0.5px] font-mono text-[10px]">
+          {summary.catalogAvailable ? "目录已启用" : "目录为空（回退旧路径）"}
+        </span>
+        <span className="rounded border border-indigo-200 bg-white px-1.5 py-[0.5px] font-mono text-[10px]">
+          route={summary.preferredRoute}
+        </span>
+        {summary.coreTerms.length > 0 && (
+          <span className="text-sky-800">
+            核心词：{summary.coreTerms.join(" / ")}
+          </span>
+        )}
+      </div>
+      {summary.stage1Candidates.length > 0 && (
+        <div className="mt-1.5 space-y-1">
+          {summary.stage1Candidates.slice(0, 6).map((c, idx) => (
+            <div
+              key={`${c.tableRef}-${idx}`}
+              className="flex flex-wrap items-center gap-1.5 rounded border border-sky-100 bg-white px-2 py-1 font-mono text-[10px]"
+            >
+              <span
+                className={cn(
+                  "rounded border px-1 py-[0.5px] text-[9.5px] font-bold",
+                  c.isModeled
+                    ? "border-emerald-300 bg-emerald-50 text-emerald-800"
+                    : "border-amber-300 bg-amber-50 text-amber-800"
+                )}
+              >
+                {c.isModeled ? "已建模" : "未建模"}
+              </span>
+              <strong className="text-cb-text">{c.displayName}</strong>
+              <span className="text-cb-text-3">({c.tableRef})</span>
+              <span className="text-sky-700">score={c.score.toFixed(2)}</span>
+              <span className="text-indigo-700">
+                覆盖={(c.coverageRatio * 100).toFixed(0)}%
+              </span>
+              {c.gatedOut && c.gateReason && (
+                <span className="text-rose-700">已门控拦截：{c.gateReason}</span>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MatchScoreBreakdown({ m }: { m: TraceSpanRetrieverMatch }) {
+  return (
+    <div className="mt-1 flex flex-wrap gap-1 font-mono text-[9.5px] text-cb-text-3">
+      {m.rank !== undefined && (
+        <span className="rounded border border-slate-300 bg-slate-100 px-1 py-[0.5px] font-bold text-slate-700">
+          #{m.rank}
+        </span>
+      )}
+      {m.rawScore !== undefined && (
+        <span className="rounded border border-sky-200 bg-sky-50 px-1 py-[0.5px] text-sky-800">
+          raw:{m.rawScore.toFixed(4)}
+        </span>
+      )}
+      {m.channelScores &&
+        Object.entries(m.channelScores).map(([ck, cv]) => (
+          <span
+            key={ck}
+            className="rounded border border-slate-200 bg-white px-1 py-[0.5px]"
+          >
+            {ck}:{cv.toFixed(4)}
+            {m.channelRanks?.[ck] !== undefined ? `(#${m.channelRanks[ck]})` : ""}
+          </span>
+        ))}
+      {m.rrfScore !== undefined && (
+        <span className="rounded border border-indigo-200 bg-indigo-50 px-1 py-[0.5px] text-indigo-800">
+          rrf:{m.rrfScore.toFixed(4)}
+          {m.rrfNorm !== undefined ? ` (norm:${m.rrfNorm.toFixed(3)})` : ""}
+        </span>
+      )}
+      {m.fusedBase !== undefined && (
+        <span className="rounded border border-violet-200 bg-violet-50 px-1 py-[0.5px] text-violet-800">
+          base:{m.fusedBase.toFixed(4)}
+        </span>
+      )}
+      {m.rerankDelta !== undefined && m.rerankDelta !== 0 && (
+        <span className="rounded border border-emerald-200 bg-emerald-50 px-1 py-[0.5px] text-emerald-800">
+          重排:{m.rerankDelta > 0 ? "+" : ""}
+          {m.rerankDelta.toFixed(2)}
+        </span>
+      )}
+      {m.weakVectorOnly && (
+        <span className="rounded border border-amber-300 bg-amber-50 px-1 py-[0.5px] text-amber-800">
+          弱向量(免加分)
+        </span>
+      )}
+      {(m.rerankReasons ?? []).map((rr) => (
+        <span
+          key={rr}
+          className="rounded border border-amber-200 bg-amber-50 px-1 py-[0.5px] text-amber-800"
+        >
+          {rr}
+        </span>
+      ))}
+    </div>
+  );
+}
 
 function PayloadBlock({
   title,
@@ -116,6 +230,23 @@ function SelectionDecisionPanel({ meta }: { meta: TraceSpanSelectionMeta }) {
       {meta.clarificationReason && (
         <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-[11.5px] font-medium text-amber-900">
           ⚠ 触发澄清/降级原因：{meta.clarificationReason}
+        </div>
+      )}
+
+      {((meta.coreTerms ?? []).length > 0 ||
+        (meta.gatedOutCandidates ?? []).length > 0) && (
+        <div className="rounded-lg border border-rose-200 bg-rose-50/40 px-3 py-2 text-[11px] text-rose-950">
+          {(meta.coreTerms ?? []).length > 0 && (
+            <div>
+              <strong>核心业务词：</strong>
+              <span className="font-mono">{meta.coreTerms!.join(" / ")}</span>
+            </div>
+          )}
+          {(meta.gatedOutCandidates ?? []).map((g, i) => (
+            <div key={`${g.code}-${i}`} className="mt-1 text-rose-800">
+              门控拦截 <strong>{g.name}</strong> ({g.code})：{g.reason}
+            </div>
+          ))}
         </div>
       )}
 
@@ -943,6 +1074,11 @@ export function LangfuseSpanInspector({
                   ))}
                 </div>
               )}
+              {span.retrieverMeta?.twoStageSummary && (
+                <TwoStageSummaryPanel
+                  summary={span.retrieverMeta.twoStageSummary}
+                />
+              )}
               {span.retrieverMeta?.fusionSummary && (
                 <div className="flex flex-wrap items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-1.5 text-[11px] text-indigo-950">
                   <strong>RRF 融合：</strong>
@@ -1020,7 +1156,7 @@ export function LangfuseSpanInspector({
               {(span.retrieverMeta?.matches ?? []).length > 0 && (
                 <div>
                   <div className="mb-1.5 text-[11.5px] font-bold text-cb-text-2">
-                    召回语义指标 / 候选对象与相似度
+                    召回语义指标 / 候选对象与计分拆解
                   </div>
                   <div className="space-y-1.5">
                     {span.retrieverMeta!.matches.map((m, idx) => (
@@ -1046,47 +1182,10 @@ export function LangfuseSpanInspector({
                             />
                           </div>
                           <span className="tabular font-mono text-[11px] font-bold text-sky-700">
-                            {m.score.toFixed(2)}
+                            {m.score.toFixed(4)}
                           </span>
                         </div>
-                        {(m.channelScores ||
-                          m.rrfScore !== undefined ||
-                          (m.rerankReasons ?? []).length > 0) && (
-                          <div className="mt-1 flex flex-wrap gap-1 font-mono text-[9.5px] text-cb-text-3">
-                            {m.channelScores &&
-                              Object.entries(m.channelScores).map(([ck, cv]) => (
-                                <span
-                                  key={ck}
-                                  className="rounded border border-slate-200 bg-white px-1 py-[0.5px]"
-                                >
-                                  {ck}:{cv.toFixed(2)}
-                                  {m.channelRanks?.[ck] !== undefined
-                                    ? `(#${m.channelRanks[ck]})`
-                                    : ""}
-                                </span>
-                              ))}
-                            {m.rrfScore !== undefined && (
-                              <span className="rounded border border-indigo-200 bg-indigo-50 px-1 py-[0.5px] text-indigo-800">
-                                rrf:{m.rrfScore.toFixed(4)}
-                              </span>
-                            )}
-                            {m.rerankDelta !== undefined &&
-                              m.rerankDelta !== 0 && (
-                                <span className="rounded border border-emerald-200 bg-emerald-50 px-1 py-[0.5px] text-emerald-800">
-                                  重排:{m.rerankDelta > 0 ? "+" : ""}
-                                  {m.rerankDelta.toFixed(2)}
-                                </span>
-                              )}
-                            {(m.rerankReasons ?? []).map((rr) => (
-                              <span
-                                key={rr}
-                                className="rounded border border-amber-200 bg-amber-50 px-1 py-[0.5px] text-amber-800"
-                              >
-                                {rr}
-                              </span>
-                            ))}
-                          </div>
-                        )}
+                        <MatchScoreBreakdown m={m} />
                       </div>
                     ))}
                   </div>
@@ -1134,6 +1233,11 @@ export function LangfuseSpanInspector({
               {span.stage === "retrieve_fusion" &&
                 span.retrieverMeta?.fusionSummary && (
                   <div className="space-y-2">
+                    {span.retrieverMeta.twoStageSummary && (
+                      <TwoStageSummaryPanel
+                        summary={span.retrieverMeta.twoStageSummary}
+                      />
+                    )}
                     <div className="flex flex-wrap items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-[11.5px] text-indigo-950">
                       <strong>RRF 去重融合与业务重排：</strong>
                       <span className="font-mono">
@@ -1152,28 +1256,15 @@ export function LangfuseSpanInspector({
                         {span.retrieverMeta.matches.map((m, i) => (
                           <div
                             key={`${m.code ?? m.name}-${i}`}
-                            className="flex flex-wrap items-center gap-1.5 rounded border border-cb-border bg-cb-bg px-2 py-1 font-mono text-[10.5px]"
+                            className="rounded border border-cb-border bg-cb-bg px-2 py-1.5 font-mono text-[10.5px]"
                           >
-                            <strong className="text-cb-text">{m.name}</strong>
-                            <span className="text-sky-700">
-                              score={m.score.toFixed(2)}
-                            </span>
-                            {m.rrfScore !== undefined && (
-                              <span className="text-indigo-700">
-                                rrf={m.rrfScore.toFixed(4)}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <strong className="text-cb-text">{m.name}</strong>
+                              <span className="text-sky-700">
+                                final={m.score.toFixed(4)}
                               </span>
-                            )}
-                            {m.channelRanks &&
-                              Object.entries(m.channelRanks).map(([ck, rv]) => (
-                                <span key={ck} className="text-cb-text-3">
-                                  {ck}#{rv}
-                                </span>
-                              ))}
-                            {(m.rerankReasons ?? []).length > 0 && (
-                              <span className="text-amber-700">
-                                {m.rerankReasons!.join(", ")}
-                              </span>
-                            )}
+                            </div>
+                            <MatchScoreBreakdown m={m} />
                           </div>
                         ))}
                       </div>

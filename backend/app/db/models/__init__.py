@@ -17,6 +17,7 @@ from app.db.models.semantic import (
     Metric,
     SemanticEmbedding,
     SemanticEmbeddingProfile,
+    TableCatalogEntry,
 )
 
 __all__ = [
@@ -45,6 +46,7 @@ __all__ = [
     "Role",
     "SemanticEmbedding",
     "SemanticEmbeddingProfile",
+    "TableCatalogEntry",
     "UploadedFile",
     "User",
     "UserFeedback",

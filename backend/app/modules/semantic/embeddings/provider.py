@@ -307,6 +307,18 @@ class OpenAICompatibleEmbeddingProvider:
                 ):
                     await asyncio.sleep(self._retry_base_delay * (2**attempt))
                     continue
+                if resp.status_code == 401:
+                    raise EmbeddingProviderError(
+                        "Embedding 服务鉴权失败 (HTTP 401)，已立即中止后续批次",
+                        status_code=401,
+                        code="EMBEDDING_AUTH_ERROR",
+                    )
+                if resp.status_code == 403:
+                    raise EmbeddingProviderError(
+                        "Embedding 服务拒绝访问 (HTTP 403)，已立即中止后续批次",
+                        status_code=403,
+                        code="EMBEDDING_FORBIDDEN",
+                    )
                 raise EmbeddingProviderError(
                     f"Embedding 服务返回错误状态 ({last_err})",
                     status_code=502,
@@ -431,6 +443,18 @@ class OllamaEmbeddingProvider:
                 ):
                     await asyncio.sleep(self._retry_base_delay * (2**attempt))
                     continue
+                if resp.status_code == 401:
+                    raise EmbeddingProviderError(
+                        "Ollama Embedding 鉴权失败 (HTTP 401)，已立即中止后续批次",
+                        status_code=401,
+                        code="EMBEDDING_AUTH_ERROR",
+                    )
+                if resp.status_code == 403:
+                    raise EmbeddingProviderError(
+                        "Ollama Embedding 拒绝访问 (HTTP 403)，已立即中止后续批次",
+                        status_code=403,
+                        code="EMBEDDING_FORBIDDEN",
+                    )
                 raise EmbeddingProviderError(
                     f"Ollama Embedding 返回错误状态 (HTTP {resp.status_code})",
                     status_code=502,

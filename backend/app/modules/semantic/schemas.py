@@ -17,7 +17,9 @@ RuleType = Literal["default_filter", "metric_policy", "terminology"]
 GoldenSqlSource = Literal["manual", "feedback_promoted"]
 GoldenSqlStatus = Literal["verified", "pending_review", "draft"]
 DimensionUiType = Literal["time", "hierarchy", "enum"]
-SearchEntityType = Literal["dataset", "metric", "dimension", "business_rule", "golden_sql"]
+SearchEntityType = Literal[
+    "dataset", "metric", "dimension", "business_rule", "golden_sql", "table_catalog"
+]
 
 
 # ---------------------------------------------------------------------------
@@ -583,7 +585,7 @@ class SemanticSearchRequest(BaseModel):
 class SemanticSearchHit(BaseModel):
     entity_type: SearchEntityType
     id: uuid.UUID
-    domain_id: uuid.UUID
+    domain_id: uuid.UUID | None = None
     dataset_id: uuid.UUID | None = None
     code: str | None = None
     name: str
@@ -611,6 +613,7 @@ class RetrievalChannelDiagnostic(BaseModel):
     index_coverage: float | None = None
     indexed_count: int | None = None
     eligible_count: int | None = None
+    matches: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class SemanticSearchResponse(BaseModel):
@@ -625,6 +628,32 @@ class SemanticSearchResponse(BaseModel):
     channels: list[RetrievalChannelDiagnostic] = Field(default_factory=list)
     fusion_summary: dict[str, Any] = Field(default_factory=dict)
     filter_stats: dict[str, int] = Field(default_factory=dict)
+    two_stage_retrieval: dict[str, Any] | None = None
+
+
+class TableCatalogEntryResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    datasource_id: uuid.UUID
+    domain_id: uuid.UUID | None = None
+    dataset_id: uuid.UUID | None = None
+    schema_name: str
+    table_name: str
+    table_type: str
+    display_name: str
+    table_comment: str
+    column_comments_json: list[dict[str, Any]] = Field(default_factory=list)
+    business_description: str = ""
+    aliases_json: list[str] = Field(default_factory=list)
+    sample_questions_json: list[str] = Field(default_factory=list)
+    is_modeled: bool
+    is_active: bool
+    no_egress: bool
+    sync_hash: str
+    last_synced_at: datetime | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
 
 
 # ---------------------------------------------------------------------------

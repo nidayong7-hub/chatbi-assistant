@@ -15,6 +15,12 @@ from app.db.session import get_db_session
 from app.modules.auth.dependencies import get_current_user_context, require_roles
 from app.modules.datasources.resolver import ConnectorResolver, get_connector_resolver
 from app.modules.query_guard.contracts import UserSecurityContext
+from app.modules.semantic.catalog import (
+    TableCatalogDescriptionImportRequest,
+    import_table_catalog_descriptions,
+    list_table_catalog_entries,
+    sync_table_catalog,
+)
 from app.modules.semantic.embeddings import (
     SemanticEmbeddingIndexer,
     SyncMode,
@@ -51,6 +57,7 @@ from app.modules.semantic.schemas import (
     SemanticSearchResponse,
     SemanticWorkspaceResponse,
     SyncResult,
+    TableCatalogEntryResponse,
     YamlExportJsonResponse,
     YamlImportRequest,
     YamlImportSummary,
@@ -81,9 +88,19 @@ class EmbeddingSyncRequest(BaseModel):
 class EmbeddingInvalidateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    entity_type: Literal["dataset", "metric", "dimension", "business_rule", "golden_sql"]
+    entity_type: Literal[
+        "dataset", "metric", "dimension", "business_rule", "golden_sql", "table_catalog"
+    ]
     entity_id: uuid.UUID
     delete_rows: bool = False
+
+
+class TableCatalogSyncRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    datasource_id: uuid.UUID | None = None
+    dry_run: bool = False
+    deactivate_missing: bool = True
 
 
 def get_semantic_service(
@@ -588,3 +605,51 @@ async def invalidate_embeddings_entry(
     )
     await session.commit()
     return {"ok": True, "affected": count}
+
+
+# ---------------------------------------------------------------------------
+# Unified Table Catalog Governance (Admin API; manual sync & explicit import)
+# ---------------------------------------------------------------------------
+@router.get("/table-catalog", response_model=list[TableCatalogEntryResponse])
+async def get_table_catalog(
+    datasource_id: uuid.UUID | None = Query(default=None),
+    domain_id: uuid.UUID | None = Query(default=None),
+    is_modeled: bool | None = Query(default=None),
+    is_active: bool | None = Query(default=None),
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
+    session: AsyncSession = Depends(get_db_session),
+) -> list[TableCatalogEntryResponse]:
+    rows = await list_table_catalog_entries(
+        session,
+        datasource_id=datasource_id,
+        domain_id=domain_id,
+        is_modeled=is_modeled,
+        is_active=is_active,
+    )
+    return [TableCatalogEntryResponse.model_validate(r) for r in rows]
+
+
+@router.post("/table-catalog/sync")
+async def trigger_table_catalog_sync(
+    payload: TableCatalogSyncRequest,
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
+    session: AsyncSession = Depends(get_db_session),
+    connector_resolver: ConnectorResolver = Depends(get_connector_resolver),
+) -> dict[str, Any]:
+    report = await sync_table_catalog(
+        session,
+        connector_resolver=connector_resolver,
+        datasource_id=payload.datasource_id,
+        dry_run=payload.dry_run,
+        deactivate_missing=payload.deactivate_missing,
+    )
+    return report.to_dict()
+
+
+@router.post("/table-catalog/descriptions/import")
+async def import_catalog_descriptions(
+    payload: TableCatalogDescriptionImportRequest,
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    return await import_table_catalog_descriptions(session, payload)

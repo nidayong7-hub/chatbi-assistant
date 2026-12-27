@@ -112,6 +112,14 @@ class Settings(BaseSettings):
     embedding_batch_size: int = Field(default=32, ge=1, le=256)
     embedding_max_retries: int = Field(default=1, ge=0, le=3)
 
+    # Calibrated hybrid retrieval floors & two-stage table catalog selection thresholds
+    embedding_keyword_floor: float = Field(default=0.15, ge=0.0, le=1.0)
+    embedding_fuzzy_floor: float = Field(default=0.22, ge=0.0, le=1.0)
+    embedding_vector_floor: float = Field(default=0.45, ge=0.0, le=1.0)
+    embedding_reliable_vector_threshold: float = Field(default=0.62, ge=0.0, le=1.0)
+    table_catalog_top_k: int = Field(default=8, ge=1, le=20)
+    table_catalog_scoped_dataset_limit: int = Field(default=5, ge=1, le=15)
+
     # Bounded LLM-assisted table selection (only for complex, close-score compliant candidates)
     table_selector_llm_enabled: bool = True
     table_selector_llm_margin: float = Field(default=0.10, ge=0.0, le=0.5)

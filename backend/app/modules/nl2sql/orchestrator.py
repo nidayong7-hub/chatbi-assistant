@@ -70,7 +70,13 @@ from app.modules.nl2sql.prompts import (
 )
 from app.modules.nl2sql.summarizer import generate_local_summary, recommend_chart_spec
 from app.modules.nl2sql.switch import alternatives
+from app.modules.nl2sql.table_catalog_retrieval import (
+    Stage1CatalogResult,
+    extract_core_business_terms,
+    run_stage1_catalog_retrieval,
+)
 from app.modules.nl2sql.table_selector import (
+    TableSelectionDecision,
     TableSelectionLLMOutput,
     load_authorized_datasources,
     select_candidate_table,
@@ -862,6 +868,55 @@ class NL2SQLOrchestrator:
                 user_ctx=user_ctx,
                 datasource_id=datasource_id,
             )
+            eff_reliable_vec = (
+                float(self._settings.embedding_reliable_vector_threshold)
+                if self._settings is not None
+                else 0.62
+            )
+            can_user_unmodeled = user_ctx.has_any_role(
+                ("admin", "analyst")
+            ) and not user_ctx.has_role("viewer")
+            allow_unmodeled_fallback = False
+            if can_user_unmodeled and not (domain_obj and domain_obj.no_egress) and allowed_ds_ids:
+                ds_unmod_rows = list(
+                    (
+                        await self._session.execute(
+                            select(DataSource).where(DataSource.id.in_(allowed_ds_ids))
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                allow_unmodeled_fallback = any(
+                    d.allow_unmodeled_query
+                    and d.engine_type.lower() != "duckdb"
+                    and not (d.connection_meta_json or {}).get("no_egress")
+                    for d in ds_unmod_rows
+                )
+
+            core_terms = extract_core_business_terms(rewritten_question)
+            stage1_res = Stage1CatalogResult(core_terms=core_terms)
+            explicit_scope = bool(anchored_table or dataset_ref or dataset_id is not None)
+            if not explicit_scope:
+                stage1_res = await run_stage1_catalog_retrieval(
+                    self._session,
+                    question=rewritten_question,
+                    domain_obj=domain_obj,
+                    allowed_domain_ids=allowed_domain_filter(user_ctx),
+                    datasource_id=datasource_id,
+                    allowed_datasource_ids=allowed_ds_ids,
+                    settings=self._settings,
+                    embedding_provider=self._embedding_provider,
+                )
+
+            stage2_allowed_dataset_ids: set[uuid.UUID] | None = None
+            skip_stage2_for_cold_start = False
+            if stage1_res.catalog_available:
+                if stage1_res.preferred_route == "modeled" and stage1_res.scoped_dataset_ids:
+                    stage2_allowed_dataset_ids = stage1_res.scoped_dataset_ids
+                elif stage1_res.preferred_route in ("unmodeled_cold_start", "clarify_scope"):
+                    skip_stage2_for_cold_start = True
+
             search_filter_stats: dict[str, int] = {}
             search_req = SemanticSearchRequest(
                 query=rewritten_question[:500],
@@ -870,18 +925,46 @@ class NL2SQLOrchestrator:
                 top_k=12,
                 include_unverified=False,
             )
-            search_resp = await hybrid_search(
-                self._session,
-                search_req,
-                allowed_domain_ids=allowed_domain_filter(user_ctx),
-                datasource_id=datasource_id,
-                allowed_datasource_ids=allowed_ds_ids,
-                per_type_limits=per_type_limits,
-                filter_stats=search_filter_stats,
-                settings=self._settings,
-                embedding_provider=self._embedding_provider,
-                query_no_egress=bool(domain_obj and domain_obj.no_egress),
-            )
+            if skip_stage2_for_cold_start:
+                from app.modules.semantic.schemas import SemanticSearchResponse
+
+                search_resp = SemanticSearchResponse(
+                    query=search_req.query,
+                    backend="table_catalog_stage1",
+                    hits=[],
+                    total=0,
+                    vector_status=stage1_res.vector_status,
+                    degradation_reason=stage1_res.degradation_reason,
+                    channels=stage1_res.channels,
+                    fusion_summary={
+                        "method": "rrf",
+                        "rrf_k": 60,
+                        "active_channels": ["keyword", "fuzzy"]
+                        + (["vector"] if stage1_res.vector_status == "used" else []),
+                        "pre_dedup": 0,
+                        "post_dedup": 0,
+                        "reranked_count": 0,
+                        "final_hits": 0,
+                    },
+                    two_stage_retrieval=stage1_res.to_trace_dict(),
+                )
+            else:
+                search_resp = await hybrid_search(
+                    self._session,
+                    search_req,
+                    allowed_domain_ids=allowed_domain_filter(user_ctx),
+                    datasource_id=datasource_id,
+                    allowed_datasource_ids=allowed_ds_ids,
+                    allowed_dataset_ids=stage2_allowed_dataset_ids,
+                    per_type_limits=per_type_limits,
+                    filter_stats=search_filter_stats,
+                    settings=self._settings,
+                    embedding_provider=self._embedding_provider,
+                    query_no_egress=bool(domain_obj and domain_obj.no_egress),
+                    core_terms=core_terms,
+                )
+                if stage1_res.catalog_available:
+                    search_resp.two_stage_retrieval = stage1_res.to_trace_dict()
             hits = search_resp.hits
             metric_hits = [h for h in hits if h.entity_type == "metric"]
             dim_hits = [h for h in hits if h.entity_type == "dimension"]
@@ -974,37 +1057,105 @@ class NL2SQLOrchestrator:
                 selector_llm_records.append((sel_gw, sel_t0))
                 return sel_out, None, None
 
-            selection = await select_candidate_table(
-                self._session,
-                question=rewritten_question,
-                hits=hits,
-                open_entity_dataset_ids=open_entity_ds_ids,
-                user_ctx=user_ctx,
-                domain_obj=domain_obj,
-                datasource_id=datasource_id,
-                allowed_datasource_ids=allowed_ds_ids,
-                anchored_table=anchored_table,
-                dataset_ref=dataset_ref,
-                default_dataset_id=dataset_id,
-                dataset_id_is_session=dataset_id_is_session,
-                allow_unique_default=bool(
-                    track_hint
-                    or (history and not datasource_id)
-                    or (domain_obj and domain_obj.no_egress)
-                ),
-                clarification_selected=clarification_selected,
-                ds_filter_stats=ds_filter_stats,
-                llm_assist_enabled=bool(
-                    selector_enabled and self._llm is not None and self._llm_configured
-                ),
-                llm_assist_margin=selector_margin,
-                llm_assist_min_score=selector_min_score,
-                llm_assist_max_candidates=selector_max_cands,
-                llm_assist_min_confidence=selector_min_conf,
-                llm_selector_callback=_llm_select_callback
-                if (selector_enabled and self._llm is not None and self._llm_configured)
-                else None,
-            )
+            if (
+                stage1_res.catalog_available
+                and stage1_res.preferred_route == "unmodeled_cold_start"
+                and allow_unmodeled_fallback
+            ):
+                selection = TableSelectionDecision(
+                    branch="cold_start_catalog",
+                    selected_bundle=None,
+                    filtered_out_summary=dict(ds_filter_stats or {}),
+                    notes=["两级表目录检索判定已建模表未覆盖核心业务词，转入未建模物理表冷启动"],
+                    core_terms=core_terms,
+                    gated_out_candidates=stage1_res.gated_out_modeled,
+                    unmodeled_matches=stage1_res.unmodeled_matches,
+                )
+            elif stage1_res.catalog_available and stage1_res.preferred_route in (
+                "unmodeled_cold_start",
+                "clarify_scope",
+            ):
+                modeled_labels = [
+                    f"{c['display_name']}({c.get('dataset_code') or c['table_name']})"
+                    for c in stage1_res.candidates
+                    if c.get("is_modeled")
+                ]
+                avail_text = "、".join(modeled_labels[:5]) or "当前域暂无可用已建模表"
+                missing_text = "、".join(core_terms) or rewritten_question[:24]
+                clar_opts = [
+                    ClarificationOption(
+                        label=_truncate_label(
+                            f"{c['display_name']}（{c.get('dataset_code') or c['table_name']}）",
+                            60,
+                        ),
+                        value=(
+                            f"使用数据集 {c.get('dataset_code') or c['table_name']}："
+                            f"{_truncate_label(rewritten_question, 40)}"
+                        ),
+                        anchored_table=str(c.get("dataset_code") or c["table_name"]),
+                        datasource_id=str(c["datasource_id"]),
+                    )
+                    for c in stage1_res.candidates
+                    if c.get("is_modeled")
+                ][:4]
+                selection = TableSelectionDecision(
+                    branch="clarification_scope",
+                    selected_bundle=None,
+                    filtered_out_summary=dict(ds_filter_stats or {}),
+                    clarification=ClarificationEvent(
+                        question=(
+                            f"当前已建模数据集（{avail_text}）未覆盖“{missing_text}”。"
+                            "为避免误查无关表，请确认要查询的范围："
+                        ),
+                        options=clar_opts,
+                    )
+                    if clar_opts
+                    else None,
+                    clarification_reason=(
+                        f"表目录两级门控阻止误选（未覆盖核心业务词: {missing_text}）"
+                    ),
+                    notes=["已通过核心业务词覆盖门控阻止误选无关已建模表"],
+                    core_terms=core_terms,
+                    gated_out_candidates=stage1_res.gated_out_modeled,
+                    unmodeled_matches=stage1_res.unmodeled_matches,
+                )
+            else:
+                selection = await select_candidate_table(
+                    self._session,
+                    question=rewritten_question,
+                    hits=hits,
+                    open_entity_dataset_ids=open_entity_ds_ids,
+                    user_ctx=user_ctx,
+                    domain_obj=domain_obj,
+                    datasource_id=datasource_id,
+                    allowed_datasource_ids=allowed_ds_ids,
+                    anchored_table=anchored_table,
+                    dataset_ref=dataset_ref,
+                    default_dataset_id=dataset_id,
+                    dataset_id_is_session=dataset_id_is_session,
+                    allow_unique_default=bool(
+                        track_hint
+                        or (history and not datasource_id)
+                        or (domain_obj and domain_obj.no_egress)
+                    ),
+                    clarification_selected=clarification_selected,
+                    ds_filter_stats=ds_filter_stats,
+                    llm_assist_enabled=bool(
+                        selector_enabled and self._llm is not None and self._llm_configured
+                    ),
+                    llm_assist_margin=selector_margin,
+                    llm_assist_min_score=selector_min_score,
+                    llm_assist_max_candidates=selector_max_cands,
+                    llm_assist_min_confidence=selector_min_conf,
+                    llm_selector_callback=_llm_select_callback
+                    if (selector_enabled and self._llm is not None and self._llm_configured)
+                    else None,
+                    reliable_vector_threshold=eff_reliable_vec,
+                    core_terms=core_terms,
+                    catalog_entries_by_ds_id=stage1_res.entries_by_dataset_id or None,
+                    catalog_unmodeled_matches=stage1_res.unmodeled_matches or None,
+                    allow_unmodeled_fallback=allow_unmodeled_fallback,
+                )
             bundle = selection.selected_bundle
             s2_dur = max(1, _offset() - s2_start)
 
@@ -1045,6 +1196,8 @@ class NL2SQLOrchestrator:
                     "channel_ranks": h.metadata.get("channel_ranks"),
                     "rrf_score": h.metadata.get("rrf_score"),
                     "rrf_norm": h.metadata.get("rrf_norm"),
+                    "fused_base": h.metadata.get("fused_base"),
+                    "weak_vector_only": h.metadata.get("weak_vector_only"),
                     "rrf_contributions": h.metadata.get("rrf_contributions"),
                     "rerank_delta": h.metadata.get("rerank_delta"),
                     "rerank_reasons": h.metadata.get("rerank_reasons"),
@@ -1089,6 +1242,7 @@ class NL2SQLOrchestrator:
                     "vector_profile": search_resp.vector_profile,
                     "channels": channels_payload,
                     "fusion_summary": search_resp.fusion_summary,
+                    "two_stage_retrieval": search_resp.two_stage_retrieval,
                     "per_type_counts": per_type_counts,
                     "visible_tables": visible_tables,
                     "filtered_out_summary": combined_filter_stats,
@@ -1197,6 +1351,7 @@ class NL2SQLOrchestrator:
                 else None,
                 output_payload={
                     "fusion_summary": fs_sum,
+                    "two_stage_retrieval": search_resp.two_stage_retrieval,
                     "matches": matches_payload,
                 }
                 if include_dev
@@ -1328,6 +1483,11 @@ class NL2SQLOrchestrator:
                 if track_hint == "track1_spec":
                     raise BadRequestError("未匹配已建模数据集。", code="DATASET_NOT_FOUND")
                 cold_start_t0 = _offset()
+                preferred_refs = (
+                    {str(m["table_ref"]) for m in selection.unmodeled_matches if m.get("table_ref")}
+                    if selection.unmodeled_matches
+                    else None
+                )
                 cold_result = await resolve_cold_start(
                     self._session,
                     datasource_id=datasource_id,
@@ -1336,6 +1496,7 @@ class NL2SQLOrchestrator:
                     question=rewritten_question,
                     anchored_table=anchored_table,
                     connector_resolver=self._connector_resolver,
+                    preferred_table_refs=preferred_refs,
                 )
                 step_num += 1
                 await self._add_step(

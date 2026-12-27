@@ -15,10 +15,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import AppError
 from app.db.models.datasources import DataSource
 from app.db.models.governance import CLSPolicy
-from app.db.models.semantic import Dataset, Dimension, Domain, Metric
+from app.db.models.semantic import (
+    BusinessRule,
+    Dataset,
+    Dimension,
+    Domain,
+    GoldenSQL,
+    Metric,
+    TableCatalogEntry,
+)
 from app.modules.datasources.service import can_access_datasource
 from app.modules.nl2sql.contracts import ClarificationEvent, ClarificationOption
 from app.modules.nl2sql.policy_loader import ResolvedDatasetBundle, resolve_dataset_bundle
+from app.modules.nl2sql.table_catalog_retrieval import (
+    build_catalog_entry_corpus,
+    build_dataset_only_corpus,
+    check_core_term_coverage,
+    extract_core_business_terms,
+)
 from app.modules.query_guard import UserSecurityContext
 from app.modules.semantic.schemas import SemanticSearchHit
 
@@ -220,11 +234,30 @@ def _matched_evidence_meta(h: SemanticSearchHit) -> dict[str, Any]:
     out: dict[str, Any] = {}
     if h.metadata.get("rrf_score") is not None:
         out["rrf_score"] = h.metadata["rrf_score"]
+    if h.metadata.get("rrf_norm") is not None:
+        out["rrf_norm"] = h.metadata["rrf_norm"]
+    if h.metadata.get("fused_base") is not None:
+        out["fused_base"] = h.metadata["fused_base"]
+    if h.metadata.get("weak_vector_only") is not None:
+        out["weak_vector_only"] = bool(h.metadata["weak_vector_only"])
     if isinstance(h.metadata.get("channel_scores"), dict):
         out["channel_scores"] = h.metadata["channel_scores"]
     if h.metadata.get("rerank_delta") is not None:
         out["rerank_delta"] = h.metadata["rerank_delta"]
     return out
+
+
+def _is_weak_vector_only_hit(h: SemanticSearchHit, reliable_vector_threshold: float) -> bool:
+    if h.metadata.get("weak_vector_only") is True:
+        return True
+    ch = h.metadata.get("channel_scores")
+    if isinstance(ch, dict):
+        kw = float(ch.get("keyword") or 0.0)
+        fz = float(ch.get("fuzzy") or 0.0)
+        vec = float(ch.get("vector") or 0.0)
+        if kw == 0.0 and fz == 0.0 and vec > 0.0 and vec < reliable_vector_threshold:
+            return True
+    return h.metadata.get("match_reason") == "vector_cosine" and h.score < reliable_vector_threshold
 
 
 def _truncate(text: str, max_len: int = 48) -> str:
@@ -333,6 +366,9 @@ class TableSelectionDecision:
     weights: dict[str, float] = field(default_factory=lambda: dict(SCORE_WEIGHTS))
     notes: list[str] = field(default_factory=list)
     llm_assist: LLMAssistTrace = field(default_factory=LLMAssistTrace)
+    core_terms: list[str] = field(default_factory=list)
+    gated_out_candidates: list[dict[str, Any]] = field(default_factory=list)
+    unmodeled_matches: list[dict[str, Any]] = field(default_factory=list)
 
     def to_trace_dict(self) -> dict[str, Any]:
         ds = self.selected_bundle.dataset if self.selected_bundle is not None else None
@@ -350,6 +386,9 @@ class TableSelectionDecision:
             ),
             "weights": dict(self.weights),
             "signals": self.signals.to_dict(),
+            "core_terms": list(self.core_terms),
+            "gated_out_candidates": list(self.gated_out_candidates[:10]),
+            "unmodeled_matches": list(self.unmodeled_matches[:5]),
             "filtered_out_summary": dict(self.filtered_out_summary),
             "candidate_count": len(self.candidates),
             "candidates": [c.to_trace_dict() for c in self.candidates[:_MAX_TRACE_CANDIDATES]],
@@ -551,9 +590,15 @@ async def select_candidate_table(
     llm_assist_max_candidates: int = 5,
     llm_assist_min_confidence: float = 0.70,
     llm_selector_callback: LLMTableSelectorCallback | None = None,
+    reliable_vector_threshold: float = 0.62,
+    core_terms: list[str] | None = None,
+    catalog_entries_by_ds_id: dict[uuid.UUID, TableCatalogEntry] | None = None,
+    catalog_unmodeled_matches: list[dict[str, Any]] | None = None,
+    allow_unmodeled_fallback: bool = True,
 ) -> TableSelectionDecision:
     """Filter, aggregate, score, and select at most one authorized dataset."""
     signals = extract_query_signals(question)
+    eff_core_terms = core_terms if core_terms is not None else extract_core_business_terms(question)
     filter_summary: dict[str, int] = dict(ds_filter_stats or {})
 
     # 1. Explicit anchor / ref / dataset_id / session constraint (respects hard permissions)
@@ -649,8 +694,11 @@ async def select_candidate_table(
 
     candidate_ids = list(grouped_hits.keys())
 
-    # 4. Preload dimensions for candidate tables
+    # 4. Preload metadata (dimensions/metrics/rules/goldens) for candidate tables
     dims_by_ds: dict[uuid.UUID, list[Dimension]] = {}
+    metrics_by_ds: dict[uuid.UUID, list[Metric]] = {}
+    rules_by_ds: dict[uuid.UUID, list[BusinessRule]] = {}
+    goldens_by_ds: dict[uuid.UUID, list[GoldenSQL]] = {}
     if candidate_ids:
         for d in (
             await session.execute(
@@ -660,10 +708,36 @@ async def select_candidate_table(
             )
         ).scalars():
             dims_by_ds.setdefault(d.dataset_id, []).append(d)
+        for m in (
+            await session.execute(
+                select(Metric).where(
+                    Metric.dataset_id.in_(candidate_ids), Metric.is_active.is_(True)
+                )
+            )
+        ).scalars():
+            metrics_by_ds.setdefault(m.dataset_id, []).append(m)
+        for r in (
+            await session.execute(
+                select(BusinessRule).where(
+                    BusinessRule.dataset_id.in_(candidate_ids), BusinessRule.is_active.is_(True)
+                )
+            )
+        ).scalars():
+            if r.dataset_id is not None:
+                rules_by_ds.setdefault(r.dataset_id, []).append(r)
+        for g in (
+            await session.execute(
+                select(GoldenSQL).where(
+                    GoldenSQL.dataset_id.in_(candidate_ids), GoldenSQL.is_verified.is_(True)
+                )
+            )
+        ).scalars():
+            goldens_by_ds.setdefault(g.dataset_id, []).append(g)
 
     # 5. Score every candidate table across all 6 explicit evidence dimensions
     # Missing evidence ALWAYS scores 0.0 (never inflated!).
     scored: list[CandidateScoreBreakdown] = []
+    gated_out_candidates: list[dict[str, Any]] = []
     for ds_id in candidate_ids:
         ds = eligible_datasets[ds_id]
         ds_hits = grouped_hits[ds_id]
@@ -681,15 +755,82 @@ async def select_candidate_table(
         reasons: list[str] = []
         penalties: list[str] = []
 
+        # Core business term coverage gate: block force-selecting an irrelevant modeled table
+        # (e.g. selecting entity_case for "今年各地市的情报数" via weak vector noise alone).
+        cat_entry = (catalog_entries_by_ds_id or {}).get(ds_id)
+        if cat_entry is not None:
+            corpus = build_catalog_entry_corpus(
+                cat_entry,
+                dataset=ds,
+                metrics=metrics_by_ds.get(ds_id),
+                dimensions=ds_dims,
+                rules=rules_by_ds.get(ds_id),
+                goldens=goldens_by_ds.get(ds_id),
+            )
+        else:
+            corpus = build_dataset_only_corpus(
+                ds,
+                metrics=metrics_by_ds.get(ds_id),
+                dimensions=ds_dims,
+                rules=rules_by_ds.get(ds_id),
+                goldens=goldens_by_ds.get(ds_id),
+            )
+        covered_terms, missing_terms, cov_ratio = check_core_term_coverage(eff_core_terms, corpus)
+        max_non_dim_kw = max(
+            (
+                float((h.metadata.get("channel_scores") or {}).get("keyword") or 0.0)
+                for h in (*m_hits, *t_hits, *g_hits)
+            ),
+            default=0.0,
+        )
+        max_non_dim_fz = max(
+            (
+                float((h.metadata.get("channel_scores") or {}).get("fuzzy") or 0.0)
+                for h in (*m_hits, *t_hits, *g_hits)
+            ),
+            default=0.0,
+        )
+        max_non_dim_vec = max(
+            (
+                float((h.metadata.get("channel_scores") or {}).get("vector") or 0.0)
+                for h in (*m_hits, *t_hits, *g_hits)
+            ),
+            default=0.0,
+        )
+        has_high_conf_core_signal = (
+            max_non_dim_kw >= 0.40
+            or max_non_dim_fz >= 0.45
+            or max_non_dim_vec >= reliable_vector_threshold
+            or (ds_id in open_entity_dataset_ids)
+        )
+        if eff_core_terms and cov_ratio == 0.0 and not has_high_conf_core_signal:
+            reason_msg = (
+                f"核心业务词零覆盖（未覆盖: {', '.join(missing_terms)}）且缺乏高置信语义证据"
+            )
+            gated_out_candidates.append(
+                {
+                    "dataset_id": str(ds.id),
+                    "code": ds.code,
+                    "name": ds.name,
+                    "covered_terms": covered_terms,
+                    "missing_terms": missing_terms,
+                    "coverage_ratio": cov_ratio,
+                    "max_metric_or_table_vector": round(max_non_dim_vec, 4),
+                    "reason": reason_msg,
+                }
+            )
+            continue
+
         # (a) Metric score: 0.0 if no reliable metric hit.
-        # Ignore weak trigram-only noise (e.g. partial 2-char overlap against a table name)
-        # so missing metric evidence never inflates score or triggers authority bonuses.
+        # Ignore weak trigram-only noise AND weak vector-only noise so missing metric evidence
+        # never inflates breadth, certified rerank, or authority bonuses.
         metric_score = 0.0
         has_certified_metric_hit = False
         reliable_m_hits = [
             h
             for h in m_hits
             if not (h.metadata.get("match_reason") == "trigram" and h.score < 0.40)
+            and not _is_weak_vector_only_hit(h, reliable_vector_threshold)
         ]
         if reliable_m_hits:
             m_sorted = sorted(reliable_m_hits, key=lambda x: x.score, reverse=True)
@@ -898,6 +1039,7 @@ async def select_candidate_table(
     scored.sort(key=lambda c: (-c.total_score, -len(c.evidence_types), c.code))
 
     # 6. Decision logic: competing tie / reliable winner / unique fallback / cold-start
+    unmodeled_list = list(catalog_unmodeled_matches or [])
     if not scored or scored[0].total_score < _MIN_SELECT_SCORE:
         if scored:
             for c in scored:
@@ -905,7 +1047,73 @@ async def select_candidate_table(
                 c.elimination_reasons.append(
                     f"综合评分低于可靠选表阈值 ({c.total_score:.3f} < {_MIN_SELECT_SCORE:.2f})"
                 )
-        if allow_unique_default and len(eligible_datasets) == 1:
+        # When core business terms were explicitly missing on ALL modeled datasets, never
+        # silently fall back via unique_default_fallback!
+        if gated_out_candidates and not scored:
+            if unmodeled_list and allow_unmodeled_fallback:
+                return TableSelectionDecision(
+                    branch="cold_start_catalog",
+                    selected_bundle=None,
+                    candidates=scored,
+                    filtered_out_summary=filter_summary,
+                    signals=signals,
+                    notes=["已建模表对核心业务词零覆盖，转入未建模物理表冷启动"],
+                    core_terms=eff_core_terms,
+                    gated_out_candidates=gated_out_candidates,
+                    unmodeled_matches=unmodeled_list,
+                )
+            if not allow_unmodeled_fallback:
+                avail_desc = "、".join(
+                    f"{d.name}({d.code})" for d in list(eligible_datasets.values())[:5]
+                )
+                missing_joined = "、".join(eff_core_terms)
+                clar_opts = [
+                    ClarificationOption(
+                        label=_truncate(f"{d.name}（{d.code}）", 60),
+                        value=f"使用数据集 {d.code}：{_truncate(question, 40)}",
+                        anchored_table=d.code,
+                        datasource_id=str(d.datasource_id),
+                    )
+                    for d in list(eligible_datasets.values())[:4]
+                ]
+                clar = (
+                    ClarificationEvent(
+                        question=(
+                            f"当前已建模数据集（{avail_desc}）未覆盖“{missing_joined}”，"
+                            "且当前账号或数据源未开放未建模物理表查询。请确认要查询的已建模范围："
+                        ),
+                        options=clar_opts,
+                    )
+                    if clar_opts
+                    else None
+                )
+                return TableSelectionDecision(
+                    branch="clarification_scope",
+                    selected_bundle=None,
+                    candidates=scored,
+                    filtered_out_summary=filter_summary,
+                    signals=signals,
+                    clarification=clar,
+                    clarification_reason=(
+                        f"已建模表未覆盖核心业务词({missing_joined})且未开放未建模查询"
+                    ),
+                    notes=["已阻止误选无关已建模表，返回可问范围澄清"],
+                    core_terms=eff_core_terms,
+                    gated_out_candidates=gated_out_candidates,
+                    unmodeled_matches=unmodeled_list,
+                )
+            return TableSelectionDecision(
+                branch="no_match",
+                selected_bundle=None,
+                candidates=scored,
+                filtered_out_summary=filter_summary,
+                signals=signals,
+                notes=["已建模表对核心业务词零覆盖，已阻止硬选并交由冷启动校验"],
+                core_terms=eff_core_terms,
+                gated_out_candidates=gated_out_candidates,
+                unmodeled_matches=unmodeled_list,
+            )
+        if allow_unique_default and len(eligible_datasets) == 1 and not gated_out_candidates:
             only_ds = next(iter(eligible_datasets.values()))
             bundle = await resolve_dataset_bundle(
                 session,
@@ -920,6 +1128,9 @@ async def select_candidate_table(
                 filtered_out_summary=filter_summary,
                 signals=signals,
                 notes=["未达到综合评分阈值，回退至当前作用域内唯一授权数据集"],
+                core_terms=eff_core_terms,
+                gated_out_candidates=gated_out_candidates,
+                unmodeled_matches=unmodeled_list,
             )
         return TableSelectionDecision(
             branch="cold_start" if not scored else "no_match",
@@ -928,6 +1139,9 @@ async def select_candidate_table(
             filtered_out_summary=filter_summary,
             signals=signals,
             notes=["无高置信建模表命中，保留冷启动或澄清降级流程"],
+            core_terms=eff_core_terms,
+            gated_out_candidates=gated_out_candidates,
+            unmodeled_matches=unmodeled_list,
         )
 
     # Check close-score candidates: optional bounded LLM assist for complex & compliant cases ONLY
@@ -1299,4 +1513,7 @@ async def select_candidate_table(
         signals=signals,
         notes=[f"多维综合评分选定 {winner.code} (total={winner.total_score:.3f})"],
         llm_assist=llm_assist,
+        core_terms=eff_core_terms,
+        gated_out_candidates=gated_out_candidates,
+        unmodeled_matches=unmodeled_list,
     )

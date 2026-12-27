@@ -22,6 +22,7 @@ from app.db.models.semantic import (
     GoldenSQL,
     Metric,
     SemanticEmbedding,
+    TableCatalogEntry,
 )
 from app.modules.semantic.embeddings.provider import (
     EmbeddingProvider,
@@ -230,9 +231,15 @@ def cosine_similarity(a: Any, b: Any) -> float:
 
 
 def _business_rerank_adjustment(
-    hit: SemanticSearchHit, base_score: float
+    hit: SemanticSearchHit,
+    base_score: float,
+    *,
+    weak_vector_only: bool = False,
 ) -> tuple[float, list[str]]:
-    """Transparent, conservative business reranking after RRF fusion."""
+    """Transparent, conservative business reranking after RRF fusion.
+
+    Suppresses certified_metric bonus on weak vector-only hits to prevent score inflation.
+    """
     if base_score < _MIN_SCORE:
         return 0.0, []
     delta = 0.0
@@ -240,8 +247,9 @@ def _business_rerank_adjustment(
     if hit.entity_type == "metric":
         st = str(hit.metadata.get("status") or "").casefold()
         if st == "certified":
-            delta += 0.04
-            reasons.append("certified_metric(+0.04)")
+            if not weak_vector_only:
+                delta += 0.04
+                reasons.append("certified_metric(+0.04)")
         elif st == "deprecated":
             delta -= 0.12
             reasons.append("deprecated_metric(-0.12)")
@@ -270,12 +278,15 @@ def _fuse_three_channels_rrf(
     vector_active: bool,
     vector_profile_meta: dict[str, Any] | None = None,
     source_prefix: str = "",
+    floors: dict[str, float] | None = None,
+    reliable_vector_threshold: float = 0.62,
 ) -> tuple[list[SemanticSearchHit], dict[str, int]]:
     """Independent per-channel Top-K -> RRF deduplication -> calibrated fusion -> biz rerank.
 
     Entries tuple: (keyword_score, fuzzy_score, vector_score, has_vec, hit).
     Guarantees a high-vector / zero-lexical hit is NEVER dropped by lexical pre-truncation.
     """
+    eff_floors = floors or _CHANNEL_FLOORS
     stats = {
         "keyword_top": 0,
         "fuzzy_top": 0,
@@ -288,18 +299,18 @@ def _fuse_three_channels_rrf(
         return [], stats
 
     kw_top = sorted(
-        (e for e in entries if e[0] >= _CHANNEL_FLOORS["keyword"]),
+        (e for e in entries if e[0] >= eff_floors["keyword"]),
         key=lambda e: e[0],
         reverse=True,
     )[:channel_k]
     fz_top = sorted(
-        (e for e in entries if e[1] >= _CHANNEL_FLOORS["fuzzy"]),
+        (e for e in entries if e[1] >= eff_floors["fuzzy"]),
         key=lambda e: e[1],
         reverse=True,
     )[:channel_k]
     vec_top = (
         sorted(
-            (e for e in entries if e[3] and e[2] >= _CHANNEL_FLOORS["vector"]),
+            (e for e in entries if e[3] and e[2] >= eff_floors["vector"]),
             key=lambda e: e[2],
             reverse=True,
         )[:channel_k]
@@ -368,16 +379,22 @@ def _fuse_three_channels_rrf(
         # Preserve calibrated [0, 1] scores for Phase 1 table_selector while rewarding consensus
         fused_base = 0.80 * peak_signal + 0.20 * rrf_norm * min(1.0, peak_signal / 0.50)
 
-        rerank_delta, rerank_reasons = _business_rerank_adjustment(hit, fused_base)
+        # Backward-compatible match_source naming
+        has_text_hit = key_m in kw_ranks or key_m in fz_ranks
+        has_vec_hit = key_m in vec_ranks
+        weak_vector_only = bool(
+            has_vec_hit and not has_text_hit and vec_s < reliable_vector_threshold
+        )
+
+        rerank_delta, rerank_reasons = _business_rerank_adjustment(
+            hit, fused_base, weak_vector_only=weak_vector_only
+        )
         if rerank_delta != 0.0:
             stats["reranked_count"] += 1
         final_score = round(max(0.0, min(1.0, fused_base + rerank_delta)), 4)
         if final_score < _MIN_SCORE:
             continue
 
-        # Backward-compatible match_source naming
-        has_text_hit = key_m in kw_ranks or key_m in fz_ranks
-        has_vec_hit = key_m in vec_ranks
         if has_text_hit and has_vec_hit:
             src = "hybrid"
         elif has_vec_hit:
@@ -401,6 +418,8 @@ def _fuse_three_channels_rrf(
         meta = dict(hit.metadata)
         meta["match_reason"] = match_reason
         meta["text_score"] = round(text_peak, 4)
+        meta["fused_base"] = round(fused_base, 4)
+        meta["weak_vector_only"] = weak_vector_only
         meta["channel_scores"] = {
             "keyword": round(kw_s, 4),
             "fuzzy": round(fz_s, 4),
@@ -422,6 +441,8 @@ def _fuse_three_channels_rrf(
             meta["rerank_reasons"] = rerank_reasons
             if hit.entity_type == "metric" and rerank_delta > 0:
                 meta["certified_boost"] = rerank_delta
+        elif weak_vector_only and hit.entity_type == "metric":
+            meta["rerank_reasons"] = ["weak_vector_no_certified_boost"]
 
         ranked.append(
             hit.model_copy(
@@ -623,11 +644,15 @@ async def hybrid_search(
     allowed_domain_ids: set[uuid.UUID] | None,
     datasource_id: uuid.UUID | None = None,
     allowed_datasource_ids: set[uuid.UUID] | None = None,
+    allowed_dataset_ids: set[uuid.UUID] | None = None,
     per_type_limits: dict[SearchEntityType, int] | None = None,
     filter_stats: dict[str, int] | None = None,
     settings: Settings | None = None,
     embedding_provider: EmbeddingProvider | None = None,
     query_no_egress: bool = False,
+    vector_floor: float | None = None,
+    reliable_vector_threshold: float | None = None,
+    core_terms: list[str] | None = None,
 ) -> SemanticSearchResponse:
     """Run pre-filtered 3-channel hybrid search with RRF fusion and explicit degradation reasons."""
     local_filter_stats: dict[str, int] = filter_stats if filter_stats is not None else {}
@@ -713,6 +738,18 @@ async def hybrid_search(
             return False
         return True
 
+    cfg = settings or get_settings()
+    eff_floors: dict[str, float] = {
+        "keyword": float(cfg.embedding_keyword_floor),
+        "fuzzy": float(cfg.embedding_fuzzy_floor),
+        "vector": float(vector_floor if vector_floor is not None else cfg.embedding_vector_floor),
+    }
+    eff_reliable_vec = float(
+        reliable_vector_threshold
+        if reliable_vector_threshold is not None
+        else cfg.embedding_reliable_vector_threshold
+    )
+
     def _allowed_dataset(ds: Dataset) -> bool:
         if not ds.is_active:
             _bump_stat(local_filter_stats, "inactive_dataset")
@@ -724,6 +761,9 @@ async def hybrid_search(
             return False
         if allowed_datasource_ids is not None and ds.datasource_id not in allowed_datasource_ids:
             _bump_stat(local_filter_stats, "inaccessible_datasource")
+            return False
+        if allowed_dataset_ids is not None and ds.id not in allowed_dataset_ids:
+            _bump_stat(local_filter_stats, "stage1_table_scoped_out")
             return False
         if req.dataset_id is not None and ds.id != req.dataset_id:
             _bump_stat(local_filter_stats, "dataset_mismatch")
@@ -963,20 +1003,132 @@ async def hybrid_search(
             records.append((hit, g.question, extras, g.embedding))
             eligible_ids_by_type.setdefault("golden_sql", set()).add(g.id)
 
+    if "table_catalog" in entity_types:
+        cat_rows = (
+            (
+                await session.execute(
+                    select(TableCatalogEntry).where(TableCatalogEntry.is_active.is_(True))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for ce in cat_rows:
+            if datasource_id is not None and ce.datasource_id != datasource_id:
+                _bump_stat(local_filter_stats, "datasource_mismatch")
+                continue
+            if (
+                allowed_datasource_ids is not None
+                and ce.datasource_id not in allowed_datasource_ids
+            ):
+                _bump_stat(local_filter_stats, "inaccessible_datasource")
+                continue
+            if ce.domain_id is not None:
+                if not _allowed_domain(ce.domain_id):
+                    continue
+            elif req.domain_id is not None:
+                _bump_stat(local_filter_stats, "domain_mismatch")
+                continue
+            elif allowed_domain_ids is not None:
+                _bump_stat(local_filter_stats, "unauthorized_domain")
+                continue
+            ce_ds = datasets.get(ce.dataset_id) if ce.dataset_id else None
+            if ce.is_modeled and (ce_ds is None or not ce_ds.is_active):
+                _bump_stat(local_filter_stats, "inactive_dataset")
+                continue
+            if (
+                allowed_dataset_ids is not None
+                and ce.is_modeled
+                and ce.dataset_id not in allowed_dataset_ids
+            ):
+                _bump_stat(local_filter_stats, "stage1_table_scoped_out")
+                continue
+            dom = domains.get(ce.domain_id) if ce.domain_id else None
+            no_eg = bool(
+                ce.no_egress
+                or (ce_ds.no_egress if ce_ds else False)
+                or (dom.no_egress if dom else False)
+            )
+            qualified = f"{ce.schema_name}.{ce.table_name}" if ce.schema_name else ce.table_name
+            col_extras: list[str] = []
+            if not no_eg:
+                for col in (ce.column_comments_json or [])[:60]:
+                    if isinstance(col, dict):
+                        cn = str(col.get("name") or "").strip()
+                        cc = str(col.get("comment") or "").strip()
+                        if cn:
+                            col_extras.append(cn)
+                        if cc:
+                            col_extras.append(cc)
+            hit = SemanticSearchHit(
+                entity_type="table_catalog",
+                id=ce.id,
+                domain_id=ce.domain_id,
+                dataset_id=ce.dataset_id,
+                code=ce_ds.code if ce_ds else ce.table_name,
+                name=ce.display_name or ce.table_name,
+                score=0.0,
+                match_source="pg_trgm" if (is_pg and has_trgm) else "trgm_fallback",
+                snippet=ce.business_description or ce.table_comment or qualified,
+                no_egress=no_eg,
+                metadata={
+                    "dataset_code": ce_ds.code if ce_ds else None,
+                    "table_name": ce.table_name,
+                    "schema_name": ce.schema_name,
+                    "is_modeled": ce.is_modeled,
+                    "table_comment": ce.table_comment,
+                    "match_reason": "none",
+                    "matched_terms": [],
+                },
+            )
+            extras = [
+                ce.table_name,
+                qualified,
+                ce.table_comment,
+                ce.business_description,
+                *(str(a) for a in (ce.aliases_json or []) if a),
+                *(str(sq) for sq in (ce.sample_questions_json or []) if sq),
+                *col_extras,
+            ]
+            records.append((hit, ce.display_name or ce.table_name, extras, None))
+            eligible_ids_by_type.setdefault("table_catalog", set()).add(ce.id)
+
     total_eligible = sum(len(v) for v in eligible_ids_by_type.values())
     if records and all(h.no_egress for h, _, _, _ in records):
         scope_has_no_egress = True
     prep_ms = max(0, int((time.perf_counter() - t_prep) * 1000))
 
+    def _safe_channel_match_item(
+        h: SemanticSearchHit, raw_score: float, rank: int, reason: str
+    ) -> dict[str, Any]:
+        ds_obj = datasets.get(h.dataset_id) if h.dataset_id else None
+        safe_name = (
+            "[敏感维度]"
+            if (h.entity_type == "dimension" and h.metadata.get("is_sensitive"))
+            else h.name
+        )
+        return {
+            "entity_type": h.entity_type,
+            "code": h.code or "",
+            "name": safe_name,
+            "dataset_code": h.metadata.get("dataset_code") or (ds_obj.code if ds_obj else None),
+            "table_name": h.metadata.get("table_name") or (ds_obj.source_table if ds_obj else None),
+            "raw_score": round(raw_score, 4),
+            "rank": rank,
+            "match_reason": reason,
+        }
+
     # 3. Channel 1: Keyword retrieval
     t_kw = time.perf_counter()
     kw_scores: dict[tuple[str, uuid.UUID], tuple[float, str, list[str]]] = {}
-    kw_hits = 0
+    kw_ranked_items: list[tuple[float, SemanticSearchHit, str]] = []
     for hit, primary, extras, _ in records:
         ks, kr, kt = _pure_keyword_score_detail(q, primary, extras)
         kw_scores[(hit.entity_type, hit.id)] = (ks, kr, kt)
-        if ks >= _CHANNEL_FLOORS["keyword"]:
-            kw_hits += 1
+        if ks >= eff_floors["keyword"]:
+            kw_ranked_items.append((ks, hit, kr))
+    kw_ranked_items.sort(key=lambda item: (-item[0], item[1].entity_type, item[1].code or ""))
+    kw_hits = len(kw_ranked_items)
     kw_ms = max(0, int((time.perf_counter() - t_kw) * 1000))
     kw_diag = RetrievalChannelDiagnostic(
         channel="keyword",
@@ -985,6 +1137,10 @@ async def hybrid_search(
         status="ok",
         latency_ms=kw_ms,
         hit_count=kw_hits,
+        matches=[
+            _safe_channel_match_item(h, sc, idx, rsn)
+            for idx, (sc, h, rsn) in enumerate(kw_ranked_items[:10], start=1)
+        ],
     )
 
     # 4. Channel 2: Fuzzy text retrieval (PostgreSQL pg_trgm when available + portable fallback)
@@ -1012,14 +1168,16 @@ async def hybrid_search(
             logger.warning("PG trigram query fell back to portable: %s", type(exc).__name__)
             fz_engine = "portable_trigram"
 
-    fz_hits = 0
+    fz_ranked_items: list[tuple[float, SemanticSearchHit, str]] = []
     for hit, primary, extras, _ in records:
         fs, f_term = _fuzzy_score_detail(q, primary, extras)
         if hit.entity_type == "dataset" and hit.id in pg_ds_sims:
             fs = max(fs, pg_ds_sims[hit.id])
         fz_scores[(hit.entity_type, hit.id)] = (fs, f_term)
-        if fs >= _CHANNEL_FLOORS["fuzzy"]:
-            fz_hits += 1
+        if fs >= eff_floors["fuzzy"]:
+            fz_ranked_items.append((fs, hit, fz_engine))
+    fz_ranked_items.sort(key=lambda item: (-item[0], item[1].entity_type, item[1].code or ""))
+    fz_hits = len(fz_ranked_items)
     fz_ms = max(0, int((time.perf_counter() - t_fz) * 1000))
     fz_diag = RetrievalChannelDiagnostic(
         channel="fuzzy",
@@ -1028,6 +1186,10 @@ async def hybrid_search(
         status="ok",
         latency_ms=fz_ms,
         hit_count=fz_hits,
+        matches=[
+            _safe_channel_match_item(h, sc, idx, rsn)
+            for idx, (sc, h, rsn) in enumerate(fz_ranked_items[:10], start=1)
+        ],
     )
 
     # 5. Channel 3: Real Vector retrieval (strict isolation + zero forgery + real fallback reason)
@@ -1179,7 +1341,14 @@ async def hybrid_search(
         vec_error_code = degradation_reason
         vec_reason = degradation_message
 
-    vec_hit_count = sum(1 for v in vec_scores.values() if v >= _CHANNEL_FLOORS["vector"])
+    vec_ranked_items: list[tuple[float, SemanticSearchHit]] = []
+    if vec_active:
+        for hit, _primary, _extras, _ in records:
+            vs = vec_scores.get((hit.entity_type, hit.id), 0.0)
+            if vs >= eff_floors["vector"]:
+                vec_ranked_items.append((vs, hit))
+        vec_ranked_items.sort(key=lambda item: (-item[0], item[1].entity_type, item[1].code or ""))
+    vec_hit_count = len(vec_ranked_items)
     vec_ms = max(0, int((time.perf_counter() - t_vec) * 1000))
     vec_diag = RetrievalChannelDiagnostic(
         channel="vector",
@@ -1196,6 +1365,10 @@ async def hybrid_search(
         index_coverage=vec_coverage,
         indexed_count=ready_count,
         eligible_count=total_eligible,
+        matches=[
+            _safe_channel_match_item(h, sc, idx, "vector_cosine")
+            for idx, (sc, h) in enumerate(vec_ranked_items[:10], start=1)
+        ],
     )
 
     # 6. Assemble candidate tuples per entity_type -> RRF dedup -> business reranking
@@ -1211,20 +1384,15 @@ async def hybrid_search(
         vs = vec_scores.get(key, 0.0)
         has_v = vec_active and key in vec_scores
         merged_terms = list(kt)
-        if (
-            ft
-            and ft not in merged_terms
-            and fs >= _CHANNEL_FLOORS["fuzzy"]
-            and len(merged_terms) < 5
-        ):
+        if ft and ft not in merged_terms and fs >= eff_floors["fuzzy"] and len(merged_terms) < 5:
             merged_terms.append(ft)
         enriched_hit = hit.model_copy(
             update={
                 "metadata": {
                     **hit.metadata,
                     "match_reason": kr
-                    if ks >= _CHANNEL_FLOORS["keyword"]
-                    else ("trigram" if fs >= _CHANNEL_FLOORS["fuzzy"] else "none"),
+                    if ks >= eff_floors["keyword"]
+                    else ("trigram" if fs >= eff_floors["fuzzy"] else "none"),
                     "matched_terms": merged_terms,
                 }
             }
@@ -1249,6 +1417,8 @@ async def hybrid_search(
                 vector_active=vec_active,
                 vector_profile_meta=vec_profile_meta,
                 source_prefix=source_prefix,
+                floors=eff_floors,
+                reliable_vector_threshold=eff_reliable_vec,
             )
             for k, v in st.items():
                 fusion_agg[k] += v
@@ -1269,6 +1439,8 @@ async def hybrid_search(
             vector_active=vec_active,
             vector_profile_meta=vec_profile_meta,
             source_prefix=source_prefix,
+            floors=eff_floors,
+            reliable_vector_threshold=eff_reliable_vec,
         )
         hits = hits[: req.top_k]
 
@@ -1297,7 +1469,8 @@ async def hybrid_search(
             "method": "rrf",
             "rrf_k": RRF_K,
             "weights": dict(RRF_CHANNEL_WEIGHTS),
-            "channel_floors": dict(_CHANNEL_FLOORS),
+            "channel_floors": dict(eff_floors),
+            "reliable_vector_threshold": eff_reliable_vec,
             "active_channels": ["keyword", "fuzzy"] + (["vector"] if vec_active else []),
             "prep_latency_ms": prep_ms,
             "fusion_latency_ms": fuse_ms,

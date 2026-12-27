@@ -7,7 +7,7 @@ import re
 import unicodedata
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from sqlalchemy import func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +25,90 @@ from app.modules.nl2sql.contracts import (
 from app.modules.nl2sql.policy_loader import ResolvedDatasetBundle
 from app.modules.semantic.dimensions import enum_terms, normalize, preferred
 from app.modules.semantic.retrieval import trigram_similarity
+
+_MODEL_QUALIFIERS = frozenset(
+    {"max", "plus", "mini", "ultra", "se", "lite", "air", "pro", "fold", "flip"}
+)
+_ACCESSORY_KEYWORDS: tuple[str, ...] = (
+    "保护壳",
+    "手机壳",
+    "保护套",
+    "钢化膜",
+    "镜头膜",
+    "贴膜",
+    "保护膜",
+    "壳",
+    "膜",
+    "充电器",
+    "充电宝",
+    "充电线",
+    "数据线",
+    "支架",
+    "卡针",
+    "挂绳",
+    "表带",
+    "耳机套",
+    "适配器",
+    "转接头",
+    "收纳包",
+    "清洁布",
+    "case",
+    "cover",
+    "protector",
+    "cable",
+    "charger",
+    "strap",
+    "adapter",
+    "sleeve",
+)
+_MAX_SILENT_CONTAINS_MATCHES = 10
+
+
+def _classify_contains_noise(term: str, values: list[str]) -> tuple[list[str], list[str]]:
+    """Separate core entity variants from derivative models (e.g. Max) and accessories."""
+    t = normalize(term)
+    t_tokens = set(re.findall(r"[a-z]+", t))
+    clean: list[str] = []
+    noisy: list[str] = []
+    for raw in values:
+        v = normalize(raw)
+        is_accessory = any(kw in v and kw not in t for kw in _ACCESSORY_KEYWORDS)
+        after = v.partition(t)[2].lstrip(" -_/")
+        next_word = re.match(r"([a-z]+)", after)
+        is_other_model = bool(
+            next_word
+            and next_word.group(1) in _MODEL_QUALIFIERS
+            and next_word.group(1) not in t_tokens
+        )
+        if is_accessory or is_other_model:
+            noisy.append(raw)
+        else:
+            clean.append(raw)
+    return clean, noisy
+
+
+def _apply_contains_policy(
+    dim: Dimension, term: str, values: list[str]
+) -> tuple[Literal["eq", "in", "contains"], Any, str | None] | None:
+    """Return (op, value, note) or None when clarification is required."""
+    clean, noisy = _classify_contains_noise(term, values)
+    if clean and noisy:
+        if len(clean) == 1:
+            return (
+                "eq",
+                clean[0],
+                f"{dim.name}已收紧至 1 个主体项（排除 {len(noisy)} 个衍生/配件项）",
+            )
+        if len(clean) <= _MAX_SILENT_CONTAINS_MATCHES:
+            return (
+                "in",
+                clean,
+                f"{dim.name}已收紧至 {len(clean)} 个主体项（排除 {len(noisy)} 个衍生/配件项）",
+            )
+        return None
+    if len(values) > _MAX_SILENT_CONTAINS_MATCHES:
+        return None
+    return ("contains", term, f"{dim.name}已按包含匹配聚合（共 {len(values)} 项）")
 
 
 async def indexed_terms(
@@ -134,7 +218,7 @@ async def candidates(
     contains = [v for _, sub, _, _, v in ranked if sub]
     nearest = [r[-1] for r in ranked[:5]]
     if exact_values or contains:
-        return (exact_values or contains)[:10], nearest
+        return (exact_values or contains)[:50], nearest
     if ranked and ranked[0][2] >= 0.6 and (len(ranked) == 1 or ranked[0][2] - ranked[1][2] >= 0.1):
         return nearest[:1], nearest
     return [], nearest
@@ -305,7 +389,7 @@ def entity_card(
                 value=str(i),
                 binding=DimensionBinding(dimension=dim.code, term=term, canonical_value=v),
             )
-            for i, v in enumerate(values or nearest)
+            for i, v in enumerate((values or nearest)[:10])
         ]
     )
     text = f"{dim.name}匹配到多个值" if values else f"未匹配到{dim.name}"
@@ -416,9 +500,15 @@ async def resolve_entities(
                 and chosen.multi_match_policy == "contains"
                 and all(term in normalize(v) for v in values)
             ):
-                pred.op = "contains"
-                pred.value = term
-                result.notes.append(f"{chosen.name}已按包含匹配聚合")
+                policy = _apply_contains_policy(chosen, term, values)
+                if policy is None:
+                    hidden = hide_candidates(bundle, chosen)
+                    clean, _ = _classify_contains_noise(term, values)
+                    result.card = entity_card(chosen, term, clean or values, near, hidden)
+                    return result
+                pred.op, pred.value, note = policy
+                if note:
+                    result.notes.append(note)
             else:
                 hidden = hide_candidates(bundle, chosen)
                 result.card = entity_card(chosen, term, values, near, hidden)
@@ -538,9 +628,22 @@ async def align_planned(
                 and f.op in {"eq", "like", "contains"}
                 and all(normalize(term) in normalize(v) for v in hits)
             ):
-                f.op = "contains"
-                values[i] = term
-                resolution.notes.append(f"{dim.name}已按包含匹配聚合")
+                policy = _apply_contains_policy(dim, term, hits)
+                if policy is None:
+                    clean, _ = _classify_contains_noise(term, hits)
+                    return entity_card(
+                        dim, term, clean or hits, nearest, hide_candidates(bundle, dim)
+                    )
+                f.op, val, note = policy
+                if isinstance(val, list):
+                    values[i : i + 1] = val
+                else:
+                    values[i] = val
+                if note:
+                    resolution.notes.append(note)
+                if isinstance(val, list):
+                    f.value = values
+                    break
             else:
                 return entity_card(dim, term, hits, nearest, hide_candidates(bundle, dim))
         f.value = values if isinstance(f.value, list) else values[0]

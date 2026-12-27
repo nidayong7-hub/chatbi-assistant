@@ -362,7 +362,7 @@ async def test_open_entity_question_does_not_fall_into_cold_start(
     assert not any(e.get("event") == "clarification" for e in events)
     assert any(
         e.get("event") == "interpretation"
-        and "商品名称已按包含匹配聚合" in (e.get("match_notes") or [])
+        and any("商品名称已按包含匹配聚合" in n for n in (e.get("match_notes") or []))
         for e in events
     )
     assert "LIKE" in conn.executed_sqls[-1].upper()
@@ -382,3 +382,99 @@ async def test_open_entity_question_does_not_fall_into_cold_start(
     assert "iphone" not in str(provider.recorded_requests).lower()
     audits = list(await db_session.scalars(select(LLMEgressAudit)))
     assert len(audits) == 2 and "iphone" not in str([vars(a) for a in audits]).lower()
+
+
+async def test_contains_anti_noise_and_dataset_scoped_conflicts(
+    env, client, db_session, test_settings
+):
+    from app.db.models.semantic import Dataset, Dimension
+
+    create, h, conn, user, db = env
+    # Populate target SKUs + hard distractors (Pro Max, protective case, screen protector)
+    db.executemany(
+        "INSERT INTO dws_sales_orders(order_id, city, category, order_status, gmv_amount) "
+        "VALUES(?, '上海', ?, 'paid', ?)",
+        [
+            ("N1", "Apple iPhone 16 Pro 512G", 1000.0),
+            ("N2", "Apple iPhone 16 Pro Max 256G", 5000.0),
+            ("N3", "iPhone 16 Pro 磁吸硅胶保护壳", 300.0),
+            ("N4", "iPhone 16 Pro 钢化膜", 100.0),
+        ],
+    )
+    db.commit()
+    sku = await create(
+        "sku",
+        name="商品名称",
+        value_mode="open_entity",
+        multi_match_policy="contains",
+    )
+    sync = await client.post(f"{DIMS}/{sku['id']}/sync-values", headers=h)
+    assert sync.status_code == 200, sync.text
+    assert "ORDER BY" in conn.executed_sqls[-1].upper()
+    conn.executed_sqls.clear()
+
+    orch, provider = _wave1_pipeline(db_session, test_settings, conn, [PLAN, PLAN])
+    events = await _wave1_ask(orch, user, question="商品 iPhone 16 Pro GMV")
+    assert events[-1]["status"] == "completed", events
+    sql_used = conn.executed_sqls[-1].upper()
+    assert "IN (" in sql_used and "MAX" not in sql_used and "保护壳" not in sql_used
+    interp = next(e for e in events if e["event"] == "interpretation")
+    assert any("已收紧至 3 个主体项" in n and "排除 3 个" in n for n in interp["match_notes"])
+    # O1(1000) + O2(800) + N1(1000) = 2800 (excludes Max 5000 + case 300 + film 100)
+    assert next(e for e in events if e["event"] == "result")["rows"] == [[2800.0]]
+
+    # Asking explicitly for Pro Max still returns Pro Max without excluding it
+    events_max = await _wave1_ask(orch, user, question="商品 iPhone 16 Pro Max GMV")
+    assert events_max[-1]["status"] == "completed", events_max
+    assert next(e for e in events_max if e["event"] == "result")["rows"] == [[5000.0]]
+    assert "iphone" not in str(provider.recorded_requests).lower()
+
+    # Cross-dataset identical enum values must NOT produce bogus conflicts
+    base_ds = await db_session.scalar(select(Dataset))
+    assert base_ds is not None
+    other_ds = Dataset(
+        domain_id=base_ds.domain_id,
+        datasource_id=base_ds.datasource_id,
+        code="dws_other_orders",
+        name="Other Orders",
+        source_schema=base_ds.source_schema,
+        source_table="dws_sales_orders",
+    )
+    db_session.add(other_ds)
+    await db_session.flush()
+    db_session.add_all(
+        [
+            Dimension(
+                dataset_id=base_ds.id,
+                code="channel_a",
+                name="渠道A",
+                column_expr="city",
+                enum_values_json=["外卖"],
+                ambiguity_policy="default_priority",
+                disambiguation_priority=100,
+            ),
+            Dimension(
+                dataset_id=base_ds.id,
+                code="service_a",
+                name="服务A",
+                column_expr="city",
+                enum_values_json=["外卖"],
+                ambiguity_policy="default_priority",
+                disambiguation_priority=20,
+            ),
+            Dimension(
+                dataset_id=other_ds.id,
+                code="channel_b",
+                name="渠道B",
+                column_expr="city",
+                enum_values_json=["外卖", "华东"],
+                ambiguity_policy="force_clarify",
+            ),
+        ]
+    )
+    await db_session.commit()
+    ws = await client.get("/api/v1/semantic/workspace/sales", headers=h)
+    waimai = [c for c in ws.json()["value_conflicts"] if c["term"] == "外卖"]
+    assert len(waimai) == 1
+    assert waimai[0]["strategy"] == "default_priority"
+    assert waimai[0]["default_dimension"] == "channel_a"

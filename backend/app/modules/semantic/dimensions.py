@@ -90,13 +90,13 @@ def preferred(dims: list[Dimension]) -> Dimension | None:
 
 
 def conflicts(dims: list[Dimension]) -> list[dict[str, Any]]:
-    words: dict[str, list[Dimension]] = {}
+    words: dict[tuple[Any, str], list[Dimension]] = {}
     for dim in dims:
         if dim.is_active and dim.value_mode == "enum":
             for word in sorted({normalize(w) for w in enum_terms(dim)}):
-                words.setdefault(word, []).append(dim)
+                words.setdefault((dim.dataset_id, word), []).append(dim)
     result = []
-    for word, matches in words.items():
+    for (_, word), matches in words.items():
         if len(matches) < 2:
             continue
         winner = preferred(matches)

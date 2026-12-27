@@ -70,6 +70,7 @@ async def sync_values(
         .distinct()
         .from_(table)
         .where(col.copy().is_(exp.Null()).not_())
+        .order_by(col.copy())
         .limit(limit)
     )
     config = bundle.build_guard_config()

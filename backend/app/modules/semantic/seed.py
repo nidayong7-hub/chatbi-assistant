@@ -218,20 +218,6 @@ datasets:
         metadata:
           dim_type: enum
           linked_metrics: [gmv, net_rev, order_cnt]
-      - code: customer_phone
-        name: 客户手机号
-        description: 客户联系电话，严禁出网至外部大模型。
-        column_expr: customer_phone
-        data_type: string
-        is_time_dimension: false
-        is_sensitive: true
-        no_egress: true
-        synonyms: [手机号, 联系电话, phone]
-        metadata:
-          dim_type: enum
-          allow_group: false
-          allow_filter: false
-          pg_trgm_local: false
     golden_sqls:
       - code: gsql_monthly_net_rev_by_region
         question: 上月各大区的净营收和 GMV 分别是多少？

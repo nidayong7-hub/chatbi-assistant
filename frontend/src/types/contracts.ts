@@ -42,6 +42,7 @@ export type FilterOp =
   | "not_in"
   | "between"
   | "like"
+  | "contains"
   | "is_null"
   | "is_not_null";
 
@@ -90,7 +91,10 @@ export interface SemanticQuerySpec {
   limit: number;
 }
 
+export interface DimensionBinding {term:string; dimension:string; canonical_value?:string|null}
+export interface Alternative {dimension:string;label:string;recompute_token:string}
 export interface ClarificationOption {
+  binding?: DimensionBinding|null;
   datasource_id?: string | null;
   anchored_table?: string | null;
   label: string;
@@ -112,6 +116,7 @@ export interface ChatAskRequest {
   dataset_ref?: string;
   track?: "auto" | "track1_spec" | "track2_sql";
   clarification_selected?: boolean;
+  bindings?: DimensionBinding[];
 }
 
 export type ChatSSEEvent =
@@ -120,6 +125,8 @@ export type ChatSSEEvent =
   | { event: "clarification"; question: string; options: ClarificationOption[] }
   | {
       event: "interpretation";
+      match_notes?: string[];
+      disambiguation_alternatives?: Alternative[];
       caliber_badge?: CaliberBadge | null;
       track: QueryTrack;
       explanation: string;
@@ -579,6 +586,7 @@ export interface SemanticDomainItem {
 }
 
 export interface SemanticWorkspaceResponse {
+  value_conflicts?: ValueConflict[];
   domain: SemanticDomainItem;
   metrics: SemanticMetric[];
   dimensions: SemanticDimension[];
@@ -722,7 +730,30 @@ export interface DimensionEnumItem {
   note: string;
 }
 
+export type ValueMode="enum"|"time"|"open_entity";
+export interface ValueConflict {
+  term:string;
+  strategy:string;
+  default_dimension?:string|null;
+  dimensions:{code:string;name:string;id?:string;ambiguity_policy?:string;disambiguation_priority?:number}[];
+}
 export interface SemanticDimension {
+  dataset_id?:string;
+  value_mode?:ValueMode;
+  is_sensitive?:boolean;
+  no_egress?:boolean;
+  default_time_granularity?:TimeGranularity|null;
+  allowed_granularities_json?:TimeGranularity[];
+  multi_match_policy?:"contains"|"clarify";
+  ambiguity_policy?:"force_clarify"|"default_priority";
+  disambiguation_priority?:number;
+  sync_source_table?:string|null;
+  sync_source_column?:string|null;
+  sync_max_values?:number;
+  synced_value_count?:number;
+  last_synced_at?:string|null;
+  sync_status?:string;
+  sync_error?:string|null;
   recordId?: string | null;
   code: string;
   name: string;

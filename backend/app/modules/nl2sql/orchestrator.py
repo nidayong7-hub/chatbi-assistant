@@ -31,6 +31,7 @@ from app.modules.nl2sql.contracts import (
     ChatSSEEvent,
     ClarificationEvent,
     ClarificationOption,
+    DimensionBinding,
     DoneEvent,
     ErrorEvent,
     InterpretationEvent,
@@ -44,6 +45,7 @@ from app.modules.nl2sql.contracts import (
     Track1Plan,
     Track2Required,
 )
+from app.modules.nl2sql.entities import Resolution, align_planned, mask_messages, resolve_entities
 from app.modules.nl2sql.execution import execute_inputs, guard_inputs
 from app.modules.nl2sql.policy_loader import (
     ResolvedDatasetBundle,
@@ -57,6 +59,7 @@ from app.modules.nl2sql.prompts import (
     build_track2_sql_messages,
 )
 from app.modules.nl2sql.summarizer import generate_local_summary, recommend_chart_spec
+from app.modules.nl2sql.switch import alternatives
 from app.modules.nl2sql.value_linker import link_filter_values, local_literals, mask_literals
 from app.modules.query_guard import (
     QueryGuardError,
@@ -686,6 +689,7 @@ class NL2SQLOrchestrator:
         track_hint: str | None = None,
         history: list[dict[str, str]] | None = None,
         clarification_selected: bool = False,
+        bindings: list[DimensionBinding] | None = None,
         on_complete: Callable[[dict[str, Any]], Any] | None = None,
     ) -> AsyncIterator[ChatSSEEvent]:
         """Run the full dual-track NL2SQL pipeline, yielding typed SSE events."""
@@ -722,6 +726,8 @@ class NL2SQLOrchestrator:
                     "单问模型调用预算已用尽。", code="LLM_BUDGET_EXHAUSTED"
                 )
             # Account for failed calls too. Provider retries would escape this budget.
+            assert bundle is not None
+            await mask_messages(self._session, bundle, messages)
             calls_used += 1
             return await self._llm.structured_json(
                 response_model=response_model, messages=messages, max_retries=0, **kwargs
@@ -900,7 +906,18 @@ class NL2SQLOrchestrator:
             # --------------------------------------------------------------
             # Ambiguity Clarification Gate
             # --------------------------------------------------------------
+            resolution = Resolution()
             literals = local_literals(bundle.dimensions, question) if bundle else {}
+            if bundle:
+                resolution = await resolve_entities(
+                    self._session, bundle, question, history or [], bindings or []
+                )
+                for choice in resolution.choices:
+                    if choice.dim.value_mode == "open_entity":
+                        pattern = re.escape(choice.term).replace(r"\ ", r"\s+")
+                        match = re.search(pattern, question, re.I)
+                        if match and match[0] not in literals.values():
+                            literals[f"__LOCAL_{len(literals)}__"] = match[0]
             trace.question = mask_literals(question, literals)
             clarification = None
             if bundle is None and not competing_datasets:
@@ -920,7 +937,7 @@ class NL2SQLOrchestrator:
                 else:
                     bundle = cold_result
             else:
-                clarification = _detect_clarification(
+                clarification = resolution.card or _detect_clarification(
                     question=rewritten_question,
                     hits=hits,
                     bundle=bundle,
@@ -960,7 +977,7 @@ class NL2SQLOrchestrator:
             trace.dataset_id = bundle.dataset.id
             trace.datasource_id = bundle.datasource.id
             trace.dialect = bundle.dialect
-            track = _initial_track(bundle, track_hint)
+            track = "track1_spec" if resolution.choices else _initial_track(bundle, track_hint)
             trace.track = track
             if bundle.unmodeled:
                 trace.caliber_badge = "unmodeled_sql"
@@ -1003,6 +1020,7 @@ class NL2SQLOrchestrator:
                 and not bundle.no_egress
                 and not bundle.unmodeled
                 and not literals
+                and not resolution.choices
             ):
                 try:
                     rw_msgs = build_rewrite_messages(
@@ -1156,8 +1174,28 @@ class NL2SQLOrchestrator:
                         )
                 else:
                     compiled_spec, unsupported_reasons = _build_local_spec_fallback(
-                        question, bundle, metric_hits, dim_hits
+                        rewritten_question if resolution.choices else question,
+                        bundle,
+                        metric_hits,
+                        dim_hits,
                     )
+                    if resolution.choices:
+                        unsupported_reasons = [
+                            r
+                            for r in unsupported_reasons
+                            if r != "维度值筛选"
+                            or any(
+                                word in question and all(c.term != word for c in resolution.choices)
+                                for d in bundle.dimensions
+                                for word in d.enum_values_json
+                                if len(word) >= 2
+                            )
+                        ]
+                        compiled_spec.dimensions = [
+                            d.code
+                            for d in bundle.dimensions
+                            if "按" + d.name in question or "各" + d.name in question
+                        ]
                     if unsupported_reasons:
                         reason_text = "、".join(unsupported_reasons)
                         m_code = compiled_spec.metrics[0] if compiled_spec.metrics else "指标"
@@ -1236,6 +1274,26 @@ class NL2SQLOrchestrator:
                     )
 
                 if compiled_spec is not None:
+                    resolution.apply(compiled_spec, literals)
+                    entity_card = await align_planned(
+                        self._session, bundle, compiled_spec, resolution, bindings or []
+                    )
+                    if entity_card:
+                        trace.execution_status = "clarification_required"
+                        trace.guard_status = "skipped"
+                        trace.duration_ms = _offset()
+                        final_meta.update(
+                            status="clarification_required",
+                            clarification=entity_card.model_dump(mode="json"),
+                        )
+                        await self._session.commit()
+                        if on_complete is not None:
+                            await on_complete(final_meta)
+                        yield entity_card
+                        yield DoneEvent(
+                            query_trace_id=trace_id_str, status="clarification_required"
+                        )
+                        return
                     if literals and not compiled_spec.filters:
                         raise BadRequestError(
                             "未确认受保护值的筛选条件。", code="LOCAL_VALUES_REQUIRED"
@@ -1344,6 +1402,7 @@ class NL2SQLOrchestrator:
                     and bundle.dataset.allow_track2_sql
                     and track_hint != "track1_spec"
                     and not private_sql
+                    and not resolution.choices
                 ):
                     raise BadRequestError(
                         "当前语义规范无法完整表达该问题。", code="SPEC_UNSUPPORTED"
@@ -1444,6 +1503,7 @@ class NL2SQLOrchestrator:
             if (
                 multi
                 or private_sql
+                or resolution.choices
                 or (
                     track == "track1_spec"
                     and (track_hint == "track1_spec" or not bundle.dataset.allow_track2_sql)
@@ -1943,12 +2003,24 @@ class NL2SQLOrchestrator:
             trace.row_count = qres.row_count
             trace.duration_ms = _offset()
 
+            switches = (
+                alternatives(resolution, compiled_spec, user_ctx.user_id, bundle.dataset.id)
+                if compiled_spec
+                else []
+            )
+            interpretation = explanation if include_dev else _safe_business_interpretation(track)
+            if resolution.notes:
+                interpretation += " · " + " · ".join(resolution.notes)
             final_meta = {
+                "dataset_id": str(bundle.dataset.id),
+                "dimension_anchors": [f.field for f in compiled_spec.filters]
+                if compiled_spec
+                else [],
                 "query_trace_id": trace.id,
                 "status": "completed",
                 "track": track,
                 "caliber_badge": badge,
-                "explanation": explanation if include_dev else _safe_business_interpretation(track),
+                "explanation": interpretation,
                 "spec": trace.spec_json,
                 "guarded_sql": trace_sql(guarded_result.guarded_sql),
                 "columns": qres.columns,
@@ -1967,7 +2039,9 @@ class NL2SQLOrchestrator:
             yield InterpretationEvent(
                 track=track,
                 caliber_badge=badge,
-                explanation=explanation if include_dev else _safe_business_interpretation(track),
+                explanation=interpretation,
+                match_notes=resolution.notes,
+                disambiguation_alternatives=switches,
                 sql_preview=trace_sql(guarded_result.guarded_sql) if include_dev else None,
                 spec=compiled_spec if include_dev and not private_sql else None,
             )

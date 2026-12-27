@@ -7,7 +7,15 @@ from app.db.models.chat import ChatMessage, ChatSession
 from app.db.models.datasources import DataSource, UploadedFile
 from app.db.models.eval import EvalCase, EvalDataset, EvalRun, EvalRunItem, UserFeedback
 from app.db.models.governance import CLSPolicy, DomainPermission, RLSPolicy
-from app.db.models.semantic import BusinessRule, Dataset, Dimension, Domain, GoldenSQL, Metric
+from app.db.models.semantic import (
+    BusinessRule,
+    Dataset,
+    Dimension,
+    DimensionValueEntry,
+    Domain,
+    GoldenSQL,
+    Metric,
+)
 
 __all__ = [
     "Base",
@@ -18,6 +26,7 @@ __all__ = [
     "DataSource",
     "Dataset",
     "Dimension",
+    "DimensionValueEntry",
     "Domain",
     "DomainPermission",
     "EvalCase",

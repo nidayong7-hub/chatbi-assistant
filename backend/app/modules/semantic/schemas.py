@@ -226,7 +226,37 @@ class MetricResponse(BaseModel):
 # ---------------------------------------------------------------------------
 # Dimension
 # ---------------------------------------------------------------------------
-class DimensionCreate(BaseModel):
+Grain = Literal["hour", "day", "week", "month", "quarter", "year"]
+
+
+class DimensionOptions(BaseModel):
+    value_mode: Literal["time", "enum", "open_entity"] = "enum"
+    default_time_granularity: Grain | None = None
+    allowed_granularities_json: list[Grain] = Field(default_factory=list)
+    multi_match_policy: Literal["contains", "clarify"] = "contains"
+    ambiguity_policy: Literal["default_priority", "force_clarify"] = "force_clarify"
+    disambiguation_priority: int = Field(0, ge=-2147483648, le=2147483647)
+    sync_source_table: str | None = Field(None, max_length=384)
+    sync_source_column: str | None = Field(None, max_length=128)
+    sync_max_values: int = Field(20000, ge=1, le=20000)
+
+
+class DimensionMetadata(DimensionOptions):
+    synced_value_count: int = Field(0, ge=0)
+    last_synced_at: datetime | None = None
+    sync_status: str = Field("idle", max_length=24)
+    sync_error: str | None = None
+
+
+class SyncResult(BaseModel):
+    sync_status: str
+    synced_value_count: int = 0
+    last_synced_at: datetime | None = None
+    sample: list[str] = Field(default_factory=list)
+    truncated: bool = False
+
+
+class DimensionCreate(DimensionOptions):
     model_config = ConfigDict(extra="forbid")
 
     dataset_id: uuid.UUID
@@ -244,7 +274,7 @@ class DimensionCreate(BaseModel):
     is_active: bool = True
 
 
-class DimensionUpdate(BaseModel):
+class DimensionUpdate(DimensionOptions):
     model_config = ConfigDict(extra="forbid")
 
     name: str | None = Field(default=None, min_length=1, max_length=120)
@@ -260,7 +290,8 @@ class DimensionUpdate(BaseModel):
     is_active: bool | None = None
 
 
-class DimensionResponse(BaseModel):
+class DimensionResponse(DimensionMetadata):
+    value_conflicts: list[dict[str, Any]] = Field(default_factory=list)
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
@@ -421,7 +452,7 @@ class YamlMetricItem(MetricDefinition):
     is_active: bool = True
 
 
-class YamlDimensionItem(BaseModel):
+class YamlDimensionItem(DimensionMetadata):
     model_config = ConfigDict(extra="forbid")
 
     code: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$")
@@ -630,7 +661,10 @@ class UiDimensionEnumItem(BaseModel):
     note: str = ""
 
 
-class UiSemanticDimension(BaseModel):
+class UiSemanticDimension(DimensionMetadata):
+    dataset_id: uuid.UUID
+    is_sensitive: bool
+    no_egress: bool
     recordId: str | None = None  # noqa: N815
     code: str
     name: str
@@ -688,6 +722,7 @@ class SemanticWorkspaceResponse(BaseModel):
 
     domain: DomainResponse
     metrics: list[UiSemanticMetric] = Field(default_factory=list)
+    value_conflicts: list[dict[str, Any]] = Field(default_factory=list)
     dimensions: list[UiSemanticDimension] = Field(default_factory=list)
     rules: list[UiBusinessRule] = Field(default_factory=list)
     goldenSqls: list[UiGoldenSqlItem] = Field(default_factory=list)  # noqa: N815

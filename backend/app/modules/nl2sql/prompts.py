@@ -24,7 +24,10 @@ def _dimension_context(dimensions: list[Dimension], restricted: set[str]) -> lis
             "is_time": d.is_time_dimension,
             "synonyms": [s for s in (d.synonyms_json or []) if "=" not in s],
         }
-        raw = d.enum_values_json or []
+        if d.value_mode == "time" or d.is_time_dimension:
+            entry["default_granularity"] = d.default_time_granularity
+            entry["allowed_granularities"] = d.allowed_granularities_json or []
+        raw = d.enum_values_json or [] if d.value_mode == "enum" and not d.is_time_dimension else []
         if 0 < len(raw) <= 50:
             values = list(
                 dict.fromkeys(

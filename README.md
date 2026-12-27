@@ -21,6 +21,8 @@
 
 Track 1 的 Python 指标配置、试跑与认证、TopN、同比环比和占比示例见[单表计算指南](docs/single-table-wave2.md)。
 
+维度的分型、采样、同步、冲突治理和重算协议见[维度配置指南](docs/dimension-modes.md)。
+
 ## 目录结构
 
 ```text

@@ -218,7 +218,12 @@ export function YamlModal({
       setDimensions((prev) => {
         const next = [...prev];
         for (const d of preview.dimensions) {
-          if (!d.code || next.some((x) => x.code === d.code)) continue;
+          if (!d.code) continue;
+          const existing = next.findIndex((x) => x.code === d.code);
+          if (existing >= 0) {
+            next[existing] = { ...next[existing], ...d };
+            continue;
+          }
           next.unshift({
             code: d.code,
             name: d.name ?? d.code,
@@ -238,6 +243,7 @@ export function YamlModal({
             linkedMetrics: [],
             owner: "YAML 导入",
             updatedAt: today,
+            ...d,
           });
         }
         return next;

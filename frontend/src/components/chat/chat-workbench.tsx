@@ -48,6 +48,8 @@ import { cn } from "@/lib/utils";
 import type {
   CaliberBadge,
   ClarificationOption,
+  DimensionBinding,
+  Alternative,
   DomainKey,
   RecomputeResponse,
   SemanticQuerySpec,
@@ -77,6 +79,10 @@ interface ClarificationInfo {
 }
 
 interface LiveStreamMessage {
+  bindings?: DimensionBinding[];
+  notes?: string[];
+  alternatives?: Alternative[];
+  switching?: boolean;
   id: string;
   question: string;
   stageIndex: number;
@@ -144,8 +150,15 @@ function LiveRecompute({ spec, onResult }: {
 
 export function ChatWorkbench() {
   const searchParams = useSearchParams();
-  const { user, datasources, canViewDevTrace, openTraceDrawer, openMetricPopover, toast } =
-    useApp();
+  const {
+    user,
+    dimensions,
+    datasources,
+    canViewDevTrace,
+    openTraceDrawer,
+    openMetricPopover,
+    toast,
+  } = useApp();
 
   const [domain, setDomain] = React.useState<DomainKey>("sales");
   const [datasourceId, setDatasourceId] = React.useState<string | null>(null);
@@ -274,6 +287,7 @@ export function ChatWorkbench() {
         overrideTable?: string | null;
         datasetRef?: string | null;
         clarificationSelected?: boolean;
+        bindings?: DimensionBinding[];
       }
     ) => {
       const q = question.trim();
@@ -292,6 +306,7 @@ export function ChatWorkbench() {
         ...prev,
         {
           id: msgId,
+          bindings: opts?.bindings,
           datasourceId: source,
           table: activeTbl,
           question: q,
@@ -326,6 +341,8 @@ export function ChatWorkbench() {
           anchoredTable: activeTbl,
           datasetRef: opts?.datasetRef,
           clarificationSelected: opts?.clarificationSelected,
+          bindings: opts?.bindings,
+          mockDimensions: USE_MOCK ? dimensions : undefined,
           simulateError: opts?.simulateError,
           includeDevFields: canViewDevTrace,
           signal: controller.signal,
@@ -381,6 +398,8 @@ export function ChatWorkbench() {
                 return {
                   ...m,
                   badge: evt.caliber_badge,
+                  notes: evt.match_notes,
+                  alternatives: evt.disambiguation_alternatives,
                   explanation: canViewDevTrace
                     ? evt.explanation
                     : safeBusinessInterpretation(evt.track),
@@ -479,8 +498,39 @@ export function ChatWorkbench() {
         }
       }
     },
-    [anchoredTable, canViewDevTrace, datasourceId, domain, ensureSessionId]
+    [anchoredTable, canViewDevTrace, datasourceId, domain, ensureSessionId, dimensions]
   );
+
+  async function switchDimension(msg: LiveStreamMessage, alternative: Alternative) {
+    const epoch = getSessionEpoch();
+    const update = (patch: Partial<LiveStreamMessage>) =>
+      setLiveMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, ...patch } : m)));
+    update({ switching: true });
+    try {
+      const data = await api.switchDimension(alternative.recompute_token);
+      if (epoch !== getSessionEpoch()) return;
+      if (data.llm_call_count !== 0) throw new Error("无法验证重算次数");
+      update({
+        columns: data.columns,
+        rows: data.raw_rows,
+        summary: data.summaryText,
+        sqlPreview: canViewDevTrace ? data.sql : undefined,
+        traceId: data.traceId,
+        truncated: data.truncated,
+        spec: null,
+        stepTraces: [],
+        notes: [],
+        alternatives: [],
+        explanation: "已改查" + alternative.label + " · 免 LLM 重算",
+      });
+      toast("已切换维度 · 免 LLM 重算");
+    } catch (err) {
+      if (epoch === getSessionEpoch())
+        toast(formatSafeErrorForUser(err, canViewDevTrace, "重算失败，请重试"));
+    } finally {
+      if (epoch === getSessionEpoch()) update({ switching: false });
+    }
+  }
 
   // Sync URL query params (?domain=&table=&q=) from Explorer / Semantic Layer links
   React.useEffect(() => {
@@ -899,6 +949,25 @@ export function ChatWorkbench() {
                           : "正在执行 6 步流式管线..."}
                       </TrustBadge>
                       {!msg.hasError && msg.badge && <QueryCaliber badge={msg.badge} />}
+                      {msg.notes
+                        ?.filter((note) => !msg.explanation?.includes(note))
+                        .map((note) => (
+                          <TrustBadge key={note} variant="emerald">
+                            {note}
+                          </TrustBadge>
+                        ))}
+                      {msg.status === "done" &&
+                        msg.alternatives?.map((a) => (
+                          <Button
+                            key={a.recompute_token}
+                            size="xs"
+                            variant="outline"
+                            disabled={msg.switching}
+                            onClick={() => void switchDimension(msg, a)}
+                          >
+                            改查：{a.label} · 免 LLM 重算
+                          </Button>
+                        ))}
                       {msg.explanation && (
                         <TrustBadge variant="slate">{msg.explanation}</TrustBadge>
                       )}
@@ -979,6 +1048,15 @@ export function ChatWorkbench() {
                                 size="sm"
                                 className="border-cb-primary-border bg-white text-cb-primary hover:bg-blue-50"
                                 onClick={() => {
+                                  if (opt.binding) {
+                                    void runLiveAsk(msg.question, {
+                                      clarificationSelected: true,
+                                      datasourceId: msg.datasourceId,
+                                      overrideTable: msg.table,
+                                      bindings: [...(msg.bindings ?? []), opt.binding],
+                                    });
+                                    return;
+                                  }
                                   if (opt.anchored_table) {
                                     setAnchoredTable(opt.anchored_table);
                                     setDatasourceId(opt.datasource_id ?? null);

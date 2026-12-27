@@ -18,8 +18,10 @@ from app.db.models.semantic import (
 )
 from app.modules.python_metrics.config import PythonConfig
 from app.modules.python_metrics.governance import check_columns, revoke_trial, snapshot
+from app.modules.semantic.dimensions import options, reset_index, validate_options
 from app.modules.semantic.repository import SemanticRepository
 from app.modules.semantic.schemas import (
+    DimensionMetadata,
     SemanticYamlBundle,
     YamlBusinessRuleItem,
     YamlDatasetItem,
@@ -228,6 +230,7 @@ async def import_yaml_bundle(
     # 2. Upsert Datasets + nested Metrics / Dimensions / GoldenSQLs
     dataset_ids_by_code: dict[str, uuid.UUID] = {}
     for ds_item in bundle.datasets:
+        dataset_rebound = False
         datasource_id = resolved_ds_ids[ds_item.code]
         dataset = (
             await repo.get_dataset_by_domain_code(domain.id, ds_item.code)
@@ -270,6 +273,15 @@ async def import_yaml_bundle(
                 )
             dataset_ids_by_code[ds_item.code] = dataset.id
             changed = False
+            dataset_rebound = (
+                dataset.datasource_id,
+                dataset.source_schema,
+                dataset.source_table,
+            ) != (datasource_id, ds_item.source_schema, ds_item.source_table)
+            if dataset_rebound and not dry_run:
+                for bound in await repo.list_dimensions(dataset_id=dataset.id):
+                    if bound.value_mode == "open_entity":
+                        await reset_index(repo.session, bound)
             changed |= _set_if_changed(dataset, "datasource_id", datasource_id)
             changed |= _set_if_changed(dataset, "name", ds_item.name)
             changed |= _set_if_changed(dataset, "description", ds_item.description)
@@ -337,6 +349,14 @@ async def import_yaml_bundle(
                 _bump(updated if changed else unchanged, "metrics")
 
         for dim_item in ds_item.dimensions:
+            config = options(
+                dim_item, dim_item.metadata, dim_item.enum_values, dim_item.is_time_dimension
+            )
+            validate_options(config)
+            dim_item.is_time_dimension = config["value_mode"] == "time"
+            if config["value_mode"] != "enum":
+                dim_item.enum_values = []
+                dim_item.metadata.pop("enum_items", None)
             dim = (
                 await repo.get_dimension_by_dataset_code(dataset.id, dim_item.code)
                 if dataset is not None
@@ -347,6 +367,7 @@ async def import_yaml_bundle(
                 if not dry_run:
                     assert dataset is not None
                     dim = Dimension(
+                        **config,
                         dataset_id=dataset.id,
                         code=dim_item.code,
                         name=dim_item.name,
@@ -364,6 +385,27 @@ async def import_yaml_bundle(
                     repo.add(dim)
             else:
                 changed = False
+                reset = (
+                    dataset_rebound
+                    or dim.column_expr != dim_item.column_expr
+                    or any(
+                        (k == "value_mode" or k in dim_item.model_fields_set)
+                        and config[k] != getattr(dim, k)
+                        for k in (
+                            "value_mode",
+                            "sync_source_table",
+                            "sync_source_column",
+                            "sync_max_values",
+                        )
+                    )
+                )
+                for key, value in config.items():
+                    if key in DimensionMetadata.model_fields and (
+                        key in dim_item.model_fields_set or key == "value_mode"
+                    ):
+                        changed |= _set_if_changed(dim, key, value)
+                if reset and not dry_run:
+                    await reset_index(repo.session, dim)
                 changed |= _set_if_changed(dim, "name", dim_item.name)
                 changed |= _set_if_changed(dim, "description", dim_item.description)
                 changed |= _set_if_changed(dim, "column_expr", dim_item.column_expr)
@@ -542,6 +584,7 @@ async def export_domain_yaml(
                 ],
                 dimensions=[
                     YamlDimensionItem(
+                        **DimensionMetadata.model_validate(dim, from_attributes=True).model_dump(),
                         code=dim.code,
                         name=dim.name,
                         description=dim.description,
@@ -550,9 +593,15 @@ async def export_domain_yaml(
                         is_time_dimension=dim.is_time_dimension,
                         is_sensitive=dim.is_sensitive,
                         no_egress=dim.no_egress,
-                        enum_values=list(dim.enum_values_json or []),
+                        enum_values=list(dim.enum_values_json or [])
+                        if dim.value_mode == "enum"
+                        else [],
                         synonyms=list(dim.synonyms_json or []),
-                        metadata=dict(dim.metadata_json or {}),
+                        metadata={
+                            k: v
+                            for k, v in dim.metadata_json.items()
+                            if dim.value_mode == "enum" or k != "enum_items"
+                        },
                         is_active=dim.is_active,
                     )
                     for dim in dims

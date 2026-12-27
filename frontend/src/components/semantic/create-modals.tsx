@@ -1,156 +1,17 @@
 "use client";
 
 import * as React from "react";
-import { ArrowRight, Compass, Shield } from "lucide-react";
 import {
   Dialog,
   DialogContent,
   DialogHeader,
   DialogTitle,
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
 } from "@/components/ui/dialog-sheet";
 import { Button } from "@/components/ui/button";
-import { TrustBadge } from "@/components/shared/trust-badge";
 import { useApp } from "@/components/providers/app-provider";
-import type {
-  BusinessRuleType,
-  DimensionType,
-  DomainKey,
-  SemanticDimension,
-} from "@/types/contracts";
+import type { BusinessRuleType, DomainKey } from "@/types/contracts";
 
-// -------------------- Dimension Detail Sheet --------------------
-export function DimensionDetailSheet({
-  dimension,
-  onClose,
-}: {
-  dimension: SemanticDimension | null;
-  onClose: () => void;
-}) {
-  const { openMetricDrawer } = useApp();
-
-  return (
-    <Sheet open={Boolean(dimension)} onOpenChange={(o) => !o && onClose()}>
-      <SheetContent widthClass="w-[640px]" aria-describedby={undefined}>
-        <SheetHeader>
-          <SheetTitle className="flex flex-wrap items-center gap-2 text-[15px] font-bold text-cb-text">
-            {dimension && (
-              <>
-                <Compass className="h-4 w-4 text-cb-indigo" />
-                <span>{dimension.name}</span>
-                <span className="font-mono text-[12px] font-normal text-cb-text-3">
-                  {dimension.code}
-                </span>
-                <TrustBadge variant="indigo">{dimension.domain}</TrustBadge>
-                {dimension.pgTrgmLocal && (
-                  <TrustBadge variant="emerald">pg_trgm 本地匹配</TrustBadge>
-                )}
-              </>
-            )}
-          </SheetTitle>
-        </SheetHeader>
-
-        {dimension && (
-          <div className="flex flex-1 flex-col gap-3 overflow-y-auto bg-cb-bg p-4 sm:px-[18px]">
-            <div className="rounded-[10px] border border-cb-border bg-cb-surface p-3.5 text-[13px] leading-relaxed text-cb-text-2">
-              {dimension.desc}
-              <div className="mt-2 font-mono text-[11.5px] text-cb-indigo">
-                物理映射：{dimension.table} · {dimension.column}
-              </div>
-            </div>
-
-            {dimension.hierarchy.length > 0 && (
-              <div className="rounded-[10px] border border-cb-border bg-cb-surface p-3.5">
-                <div className="mb-2 text-[12.5px] font-bold text-cb-text">
-                  时间粒度 / 下钻层级路径
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {dimension.hierarchy.map((node, i) => (
-                    <React.Fragment key={node}>
-                      <span className="rounded-md border border-cb-indigo-border bg-cb-indigo-bg px-2.5 py-1 text-[11.5px] font-semibold text-cb-indigo">
-                        {node}
-                      </span>
-                      {i < dimension.hierarchy.length - 1 && (
-                        <ArrowRight className="h-3.5 w-3.5 text-cb-text-4" />
-                      )}
-                    </React.Fragment>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div className="rounded-[10px] border border-cb-border bg-cb-surface p-3.5">
-              <div className="mb-2 text-[12.5px] font-bold text-cb-text">
-                枚举值字典与同义词（{dimension.enumValues.length}）
-              </div>
-              {dimension.enumValues.length === 0 ? (
-                <div className="text-[12px] text-cb-text-3">暂无预设枚举值</div>
-              ) : (
-                <div className="overflow-hidden rounded-lg border border-cb-border">
-                  <table className="w-full border-collapse text-[12px]">
-                    <thead>
-                      <tr className="bg-cb-bg text-left text-cb-text-3">
-                        <th className="px-3 py-2 font-semibold">标准编码</th>
-                        <th className="px-3 py-2 font-semibold">中文名</th>
-                        <th className="px-3 py-2 font-semibold">口语别名</th>
-                        <th className="px-3 py-2 font-semibold">说明</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {dimension.enumValues.map((ev) => (
-                        <tr key={ev.code} className="border-t border-slate-100">
-                          <td className="px-3 py-2 font-mono text-cb-indigo">
-                            {ev.code}
-                          </td>
-                          <td className="px-3 py-2 font-medium text-cb-text">
-                            {ev.label}
-                          </td>
-                          <td className="px-3 py-2 text-cb-text-2">{ev.alias}</td>
-                          <td className="px-3 py-2 text-cb-text-3">{ev.note}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-
-            <div className="rounded-[10px] border border-cb-border bg-cb-surface p-3.5">
-              <div className="mb-2 text-[12.5px] font-bold text-cb-text">
-                关联指标（点击查看口径抽屉）
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {dimension.linkedMetrics.map((mc) => (
-                  <button
-                    key={mc}
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      openMetricDrawer(mc);
-                    }}
-                    className="rounded-full border border-cb-primary-border bg-cb-primary-soft px-2.5 py-1 font-mono text-[11.5px] font-semibold text-cb-primary hover:bg-blue-100"
-                  >
-                    {mc} ↗
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        )}
-      </SheetContent>
-    </Sheet>
-  );
-}
-
-// -------------------- Dimension / Rule / Golden SQL Create Modal --------------------
-export type CreateModalMode =
-  | "dimensions"
-  | "business_rules"
-  | "golden_sqls"
-  | null;
+export type CreateModalMode = "business_rules" | "golden_sqls" | null;
 
 export function SemanticCreateModal({
   mode,
@@ -159,37 +20,30 @@ export function SemanticCreateModal({
   mode: CreateModalMode;
   onClose: () => void;
 }) {
-  const { setDimensions, setRules, setGoldenSqls, toast } = useApp();
+  const { setRules, setGoldenSqls, toast } = useApp();
 
   // Common form state
   const [name, setName] = React.useState("");
-  const [code, setCode] = React.useState("");
   const [domain, setDomain] = React.useState("销售分析域");
-  const [table, setTable] = React.useState("dw_sales.dws_sales_order_day");
   const [desc, setDesc] = React.useState("");
   const [sqlExpr, setSqlExpr] = React.useState("");
-  const [noEgress, setNoEgress] = React.useState(false);
-  const [dimType, setDimType] = React.useState<DimensionType>("enum");
   const [ruleType, setRuleType] =
     React.useState<BusinessRuleType>("default_filter");
   const [priority, setPriority] = React.useState<"P0 强制" | "P1 高" | "P2 中">(
-    "P1 高"
+    "P1 高",
   );
   const [synonymsText, setSynonymsText] = React.useState("");
 
   React.useEffect(() => {
     if (mode) {
       setName("");
-      setCode("");
       setDesc("");
       setSqlExpr("");
       setSynonymsText("");
-      setNoEgress(false);
     }
   }, [mode]);
 
   const titles: Record<Exclude<CreateModalMode, null>, string> = {
-    dimensions: "新建下钻维度",
     business_rules: "新建业务规则",
     golden_sqls: "新建标准问答 (Golden SQL)",
   };
@@ -206,36 +60,7 @@ export function SemanticCreateModal({
       .map((s) => s.trim())
       .filter(Boolean);
 
-    if (mode === "dimensions") {
-      const dCode =
-        code.trim().toLowerCase().replace(/[^a-z0-9_]/g, "_") ||
-        `dim_${Date.now().toString().slice(-4)}`;
-      setDimensions((prev) => [
-        {
-          code: dCode,
-          name: name.trim(),
-          domain,
-          type: dimType,
-          table,
-          column: code.trim() || dCode,
-          synonyms: syns,
-          hierarchy:
-            dimType === "hierarchy" ? ["大区", "城市", name.trim()] : [],
-          allowGroup: true,
-          allowFilter: true,
-          pgTrgmLocal: true,
-          trgmThreshold: 0.45,
-          noEgressEntity: noEgress,
-          desc: desc.trim() || "新建语义维度定义",
-          enumValues: [],
-          linkedMetrics: ["net_sales_rev"],
-          owner: "王明",
-          updatedAt: today,
-        },
-        ...prev,
-      ]);
-      toast(`已新建维度「${name.trim()}」`);
-    } else if (mode === "business_rules") {
+    if (mode === "business_rules") {
       setRules((prev) => [
         {
           id: `BR-${String(prev.length + 1).padStart(3, "0")}`,
@@ -305,20 +130,6 @@ export function SemanticCreateModal({
               />
             </div>
 
-            {mode !== "golden_sqls" && mode !== "business_rules" && (
-              <div>
-                <label className="mb-1 block text-[12px] font-semibold text-cb-text-2">
-                  英文编码 / 物理字段
-                </label>
-                <input
-                  value={code}
-                  onChange={(e) => setCode(e.target.value)}
-                  placeholder="如：net_sales_rev"
-                  className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 font-mono text-[12.5px] outline-none focus:border-cb-primary"
-                />
-              </div>
-            )}
-
             <div>
               <label className="mb-1 block text-[12px] font-semibold text-cb-text-2">
                 所属主题域 / 生效域
@@ -336,23 +147,6 @@ export function SemanticCreateModal({
                 <option value="财务域">财务域</option>
               </select>
             </div>
-
-            {mode === "dimensions" && (
-              <div>
-                <label className="mb-1 block text-[12px] font-semibold text-cb-text-2">
-                  维度类型
-                </label>
-                <select
-                  value={dimType}
-                  onChange={(e) => setDimType(e.target.value as DimensionType)}
-                  className="w-full rounded-[7px] border border-cb-border-strong bg-cb-surface px-2.5 py-1.5 outline-none"
-                >
-                  <option value="enum">枚举字典</option>
-                  <option value="hierarchy">层级下钻</option>
-                  <option value="time">时间维度</option>
-                </select>
-              </div>
-            )}
 
             {mode === "business_rules" && (
               <>
@@ -379,7 +173,9 @@ export function SemanticCreateModal({
                   <select
                     value={priority}
                     onChange={(e) =>
-                      setPriority(e.target.value as "P0 强制" | "P1 高" | "P2 中")
+                      setPriority(
+                        e.target.value as "P0 强制" | "P1 高" | "P2 中",
+                      )
                     }
                     className="w-full rounded-[7px] border border-cb-border-strong bg-cb-surface px-2.5 py-1.5 outline-none"
                   >
@@ -390,35 +186,13 @@ export function SemanticCreateModal({
                 </div>
               </>
             )}
-
-            {mode === "dimensions" && (
-              <div className="sm:col-span-2">
-                <label className="mb-1 block text-[12px] font-semibold text-cb-text-2">
-                  物理来源表
-                </label>
-                <select
-                  value={table}
-                  onChange={(e) => setTable(e.target.value)}
-                  className="w-full rounded-[7px] border border-cb-border-strong bg-cb-surface px-2.5 py-1.5 font-mono text-[12px] outline-none"
-                >
-                  <option value="dw_sales.dws_sales_order_day">
-                    dw_sales.dws_sales_order_day
-                  </option>
-                  <option value="crm_prod.dim_customer">
-                    crm_prod.dim_customer
-                  </option>
-                  <option value="olap_retail.dws_order_clickstream">
-                    olap_retail.dws_order_clickstream
-                  </option>
-                  <option value="dw_fin.dws_gl_rev">dw_fin.dws_gl_rev</option>
-                </select>
-              </div>
-            )}
           </div>
 
           <div>
             <label className="mb-1 block text-[12px] font-semibold text-cb-text-2">
-              {mode === "golden_sqls" ? "相似问法（逗号分隔）" : "同义词 / 触发词（逗号分隔）"}
+              {mode === "golden_sqls"
+                ? "相似问法（逗号分隔）"
+                : "同义词 / 触发词（逗号分隔）"}
             </label>
             <input
               value={synonymsText}
@@ -443,32 +217,20 @@ export function SemanticCreateModal({
             </div>
           )}
 
-          {mode !== "dimensions" && (
-            <div>
-              <label className="mb-1 block text-[12px] font-semibold text-cb-text-2">
-                {mode === "golden_sqls" ? "标准 SQL 语句" : "SQL 表达式 / 过滤条件"}
-              </label>
-              <textarea
-                value={sqlExpr}
-                onChange={(e) => setSqlExpr(e.target.value)}
-                rows={3}
-                placeholder="ROUND(SUM(paid_amt)/10000.0, 2)"
-                className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 font-mono text-[12px] outline-none focus:border-cb-primary"
-              />
-            </div>
-          )}
-
-          {mode === "dimensions" && (
-            <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-cb-rose-border bg-cb-rose-bg px-3 py-2 text-[12px] font-semibold text-cb-rose">
-              <input
-                type="checkbox"
-                checked={noEgress}
-                onChange={(e) => setNoEgress(e.target.checked)}
-              />
-              <Shield className="h-3.5 w-3.5" />
-              启用 no_egress 高敏防出网标记
+          <div>
+            <label className="mb-1 block text-[12px] font-semibold text-cb-text-2">
+              {mode === "golden_sqls"
+                ? "标准 SQL 语句"
+                : "SQL 表达式 / 过滤条件"}
             </label>
-          )}
+            <textarea
+              value={sqlExpr}
+              onChange={(e) => setSqlExpr(e.target.value)}
+              rows={3}
+              placeholder="ROUND(SUM(paid_amt)/10000.0, 2)"
+              className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 font-mono text-[12px] outline-none focus:border-cb-primary"
+            />
+          </div>
         </div>
 
         <div className="flex items-center justify-end gap-2 border-t border-cb-border bg-[#FAFBFD] px-[18px] py-3">

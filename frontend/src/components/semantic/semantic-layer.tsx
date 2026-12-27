@@ -3,7 +3,7 @@
 import * as React from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
-  ArrowRight,
+
   ArrowUpDown,
   BookOpen,
   Compass,
@@ -21,10 +21,20 @@ import { TrustBadge } from "@/components/shared/trust-badge";
 import { Switch } from "@/components/ui/switch";
 import { SqlCodeBlock } from "@/components/shared/sql-viewer";
 import { MetricStatusBadge } from "@/components/shared/metric-quick-popover";
+import {
+  DimensionDetail,
+  DimensionDialog,
+  mode,
+  ModeBadge,
+  summary,
+  Conflicts,
+  mockConflicts,
+} from "./dimensions";
+import type { ValueConflict } from "@/types/contracts";
 import { MetricDialog } from "@/components/semantic/metric-dialog";
 import { YamlModal } from "@/components/semantic/yaml-modal";
 import {
-  DimensionDetailSheet,
+
   SemanticCreateModal,
 } from "@/components/semantic/create-modals";
 import { api, getSessionEpoch, isAbortError, USE_MOCK } from "@/lib/api";
@@ -64,9 +74,14 @@ export function SemanticLayer() {
   activeDomainCodeRef.current = activeDomainCode;
   const [loadingWorkspace, setLoadingWorkspace] = React.useState<boolean>(false);
   const [workspaceError, setWorkspaceError] = React.useState<string | null>(null);
-  const [pendingDimCodes, setPendingDimCodes] = React.useState<Set<string>>(
-    () => new Set()
-  );
+  const [editingDim, setEditingDim] = React.useState<SemanticDimension | null>(null);
+  const [conflicts, setConflicts] = React.useState<ValueConflict[]>([]);
+  const warnings = USE_MOCK ? mockConflicts(dimensions) : conflicts;
+  const openEdit = (d: SemanticDimension) => {
+    setDetailDim(null);
+    setEditingDim(d);
+    setCreateMode("dimensions");
+  };
   const [pendingRuleIds, setPendingRuleIds] = React.useState<Set<string>>(
     () => new Set()
   );
@@ -117,6 +132,7 @@ export function SemanticLayer() {
         }
         setMetrics(ws.metrics);
         setDimensions(ws.dimensions);
+        setConflicts(ws.value_conflicts ?? []);
         setRules(ws.rules);
         setGoldenSqls(ws.goldenSqls);
       } catch (err) {
@@ -216,8 +232,8 @@ export function SemanticLayer() {
     const kw = dKw.trim().toLowerCase();
     return dimensions.filter((d) => {
       if (dDom !== "all" && d.domain !== dDom) return false;
-      if (dType !== "all" && d.type !== dType) return false;
-      if (dTrgmOnly && !d.pgTrgmLocal) return false;
+      if (dType !== "all" && mode(d) !== dType) return false;
+      if (dTrgmOnly && mode(d) !== "open_entity") return false;
       if (!kw) return true;
       return (
         d.name.toLowerCase().includes(kw) ||
@@ -610,6 +626,7 @@ export function SemanticLayer() {
         {/* ============ TAB 2: DIMENSIONS ============ */}
         {tab === "dimensions" && (
           <div className="flex flex-col gap-3">
+            <Conflicts items={warnings}/>
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-cb-border bg-cb-surface px-3 py-2.5">
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative">
@@ -634,9 +651,9 @@ export function SemanticLayer() {
                 <div className="inline-flex rounded-lg border border-cb-border bg-cb-surface-2 p-[2px]">
                   {[
                     ["all", "全部类型"],
-                    ["time", "时间"],
-                    ["hierarchy", "层级下钻"],
-                    ["enum", "枚举字典"],
+                    ["time", "时间维度"],
+                    ["enum", "封闭枚举"],
+                    ["open_entity", "高基数开放实体"],
                   ].map(([k, l]) => (
                     <button
                       key={k}
@@ -679,172 +696,52 @@ export function SemanticLayer() {
                       <th className="px-3.5 py-2.5 font-semibold">维度名 / 编码</th>
                       <th className="px-3 py-2.5 font-semibold">类型 / 域</th>
                       <th className="px-3 py-2.5 font-semibold">物理字段映射</th>
-                      <th className="px-3 py-2.5 font-semibold">时间粒度 / 下钻层级</th>
-                      <th className="px-3 py-2.5 font-semibold">
-                        pg_trgm 本地模糊匹配
-                      </th>
+                      <th className="px-3 py-2.5 font-semibold">维度配置</th>
+                      <th className="px-3 py-2.5 font-semibold">冲突策略</th>
+                      <th>操作</th>
                     </tr>
                   </thead>
                   <tbody>
                     {filteredDims.map((d) => (
                       <tr
-                        key={d.code}
+                        key={d.recordId ?? d.code}
                         onClick={() => setDetailDim(d)}
-                        className="cursor-pointer border-t border-slate-100 transition hover:bg-[#F5F9FF]"
+                        className="cursor-pointer border-t border-slate-100 hover:bg-blue-50"
                       >
-                        <td className="px-3.5 py-2.5">
-                          <div className="font-semibold text-cb-text">
-                            {d.name}
-                          </div>
-                          <div className="font-mono text-[11px] text-cb-indigo">
-                            {d.code}
-                          </div>
+                        <td className="px-3 py-3">
+                          <strong>{d.name}</strong>
+                          <p className="font-mono text-xs text-cb-indigo">{d.code}</p>
                         </td>
-                        <td className="px-3 py-2.5">
-                          <div className="flex flex-wrap gap-1">
-                            <TrustBadge
-                              variant={
-                                d.type === "time"
-                                  ? "blue"
-                                  : d.type === "hierarchy"
-                                  ? "indigo"
-                                  : "slate"
-                              }
-                            >
-                              {d.type === "time"
-                                ? "时间"
-                                : d.type === "hierarchy"
-                                ? "层级"
-                                : "枚举"}
-                            </TrustBadge>
-                            {d.noEgressEntity && (
-                              <TrustBadge variant="rose">实体零出网</TrustBadge>
-                            )}
-                          </div>
-                          <div className="mt-0.5 text-[11px] text-cb-text-3">
-                            {d.domain}
-                          </div>
+                        <td className="px-3">
+                          <ModeBadge d={d} />
+                          <p className="mt-1 text-xs text-cb-text-3">{d.domain}</p>
                         </td>
-                        <td className="px-3 py-2.5 font-mono text-[11.5px] text-cb-text-2">
-                          <div>{d.table}</div>
-                          <div className="text-cb-indigo">{d.column}</div>
+                        <td className="px-3 font-mono text-xs">
+                          {d.table}
+                          <p className="text-cb-text-3">{d.column}</p>
                         </td>
-                        <td className="px-3 py-2.5">
-                          {d.hierarchy.length > 0 ? (
-                            <div className="flex flex-wrap items-center gap-1">
-                              {d.hierarchy.map((node, i) => (
-                                <React.Fragment key={node}>
-                                  <span className="rounded border border-cb-indigo-border bg-cb-indigo-bg px-1.5 py-[1px] text-[11px] font-medium text-cb-indigo">
-                                    {node.split(" ")[0]}
-                                  </span>
-                                  {i < d.hierarchy.length - 1 && (
-                                    <ArrowRight className="h-3 w-3 text-cb-text-4" />
-                                  )}
-                                </React.Fragment>
-                              ))}
-                            </div>
-                          ) : (
-                            <div className="flex flex-wrap gap-1">
-                              {d.synonyms.slice(0, 3).map((s) => (
-                                <span
-                                  key={s}
-                                  className="rounded border border-cb-border bg-cb-surface-2 px-1.5 py-[1px] text-[11px] text-cb-text-2"
-                                >
-                                  {s}
-                                </span>
-                              ))}
-                            </div>
+                        <td className="px-3">
+                          {summary(d)}
+                          {mode(d) === "open_entity" && (
+                            <p className="text-xs text-emerald-700">本机 pg_trgm · 零出网</p>
                           )}
                         </td>
-                        <td
-                          className="px-3 py-2.5"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <div className="flex items-center gap-2">
-                            <Switch
-                              checked={d.pgTrgmLocal}
-                              disabled={pendingDimCodes.has(d.recordId ?? d.code)}
-                              onCheckedChange={async (checked) => {
-                                if (USE_MOCK) {
-                                  setDimensions((prev) =>
-                                    prev.map((x) =>
-                                      x.code === d.code
-                                        ? { ...x, pgTrgmLocal: checked }
-                                        : x
-                                    )
-                                  );
-                                  toast(
-                                    `${d.name}：已${checked ? "开启" : "关闭"} pg_trgm 本地匹配`
-                                  );
-                                  return;
-                                }
-                                if (!d.recordId) {
-                                  toast("缺少维度记录 ID，无法持久化更新");
-                                  return;
-                                }
-                                const targetDomain = activeDomainCodeRef.current;
-                                const targetRecordId = d.recordId;
-                                const targetSeq = loadSeqRef.current;
-                                setPendingDimCodes((prev) =>
-                                  new Set(prev).add(targetRecordId)
-                                );
-                                try {
-                                  const nextMeta = {
-                                    ...(d.metadata ?? {}),
-                                    pg_trgm_local: checked,
-                                  };
-                                  await api.updateSemanticDimension(targetRecordId, {
-                                    metadata_json: nextMeta,
-                                  });
-                                  if (
-                                    activeDomainCodeRef.current !== targetDomain ||
-                                    loadSeqRef.current !== targetSeq
-                                  ) {
-                                    return;
-                                  }
-                                  setDimensions((prev) =>
-                                    prev.map((x) =>
-                                      x.recordId === targetRecordId
-                                        ? {
-                                            ...x,
-                                            pgTrgmLocal: checked,
-                                            metadata: nextMeta,
-                                          }
-                                        : x
-                                    )
-                                  );
-                                  toast(
-                                    `${d.name}：已${checked ? "开启" : "关闭"} pg_trgm 本地匹配`
-                                  );
-                                } catch (err) {
-                                  if (
-                                    activeDomainCodeRef.current !== targetDomain ||
-                                    loadSeqRef.current !== targetSeq
-                                  ) {
-                                    return;
-                                  }
-                                  toast(
-                                    formatSafeErrorForUser(
-                                      err,
-                                      canViewDevTrace,
-                                      "更新维度匹配配置失败"
-                                    )
-                                  );
-                                } finally {
-                                  setPendingDimCodes((prev) => {
-                                    const next = new Set(prev);
-                                    next.delete(targetRecordId);
-                                    return next;
-                                  });
-                                }
-                              }}
-                            />
-                            <span className="tabular text-[11.5px] text-cb-text-3">
-                              {d.pgTrgmLocal
-                                ? `阈值 ${d.trgmThreshold.toFixed(2)}`
-                                : "已关闭"}
-                            </span>
-                          </div>
+                        <td className="px-3">
+                          {d.ambiguity_policy === "default_priority"
+                            ? "默认优先 · " + (d.disambiguation_priority ?? 0)
+                            : "强制澄清"}
+                        </td>
+                        <td className="px-3">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openEdit(d);
+                            }}
+                          >
+                            编辑
+                          </Button>
                         </td>
                       </tr>
                     ))}
@@ -1187,15 +1084,34 @@ export function SemanticLayer() {
           if (!USE_MOCK) void loadSemanticWorkspace(activeDomainCode);
         }}
       />
-      <DimensionDetailSheet
-        dimension={detailDim}
-        onClose={() => setDetailDim(null)}
-      />
-      {createMode === "metrics" ? (
+      {detailDim && (
+        <DimensionDetail
+          d={detailDim}
+          close={() => setDetailDim(null)}
+          edit={() => openEdit(detailDim)}
+          conflicts={warnings.filter((c) =>
+            c.dimensions.some((d) => (d.id ? d.id === detailDim.recordId : d.code === detailDim.code))
+          )}
+        />
+      )}
+      {createMode === "dimensions" ? (
+        <DimensionDialog
+          initial={editingDim}
+          domain={domains.find((d) => d.code === activeDomainCode)}
+          close={() => {
+            setEditingDim(null);
+            setCreateMode(null);
+          }}
+          reload={() => void loadSemanticWorkspace(activeDomainCode)}
+        />
+      ) : createMode === "metrics" ? (
         <MetricDialog
           metric={editing}
           domain={domains.find((d) => d.code === activeDomainCode)}
-          onClose={() => { setEditing(null); setCreateMode(null); }}
+          onClose={() => {
+            setEditing(null);
+            setCreateMode(null);
+          }}
           onSaved={() => void loadSemanticWorkspace(activeDomainCode)}
         />
       ) : (

@@ -22,8 +22,8 @@ migrate-create: ## 创建新迁移脚本 (用法: make migrate-create MSG="add f
 backend-dev: ## 启动 FastAPI 开发服务
 	cd $(BACKEND_DIR) && uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 
-worker-dev: ## 启动 ARQ 异步任务 Worker（待 M1 后续 Worker 实现）
-	cd $(BACKEND_DIR) && arq app.modules.worker.settings.WorkerSettings
+worker-dev: ## 启动 ARQ 维度索引同步 Worker
+	cd $(BACKEND_DIR) && arq app.worker.settings.WorkerSettings
 
 lint: ## 运行 Ruff 代码检查与格式校验
 	cd $(BACKEND_DIR) && ruff check app tests alembic && ruff format --check app tests alembic

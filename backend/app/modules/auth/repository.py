@@ -9,8 +9,8 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.auth import RefreshToken, Role, User, UserRole
-from app.db.models.governance import DomainPermission
-from app.db.models.semantic import Domain
+from app.db.models.governance import CLSPolicy, DomainPermission, RLSPolicy
+from app.db.models.semantic import Dataset, Domain
 
 
 class AuthRepository:
@@ -144,15 +144,119 @@ class AuthRepository:
         token.replaced_by_hash = replaced_by_hash
         await self._session.flush()
 
-    async def revoke_all_user_refresh_tokens(self, user_id: uuid.UUID) -> None:
+    async def revoke_all_user_refresh_tokens(self, user_id: uuid.UUID) -> int:
         now = datetime.now(tz=UTC)
         stmt = (
             update(RefreshToken)
             .where(RefreshToken.user_id == user_id, RefreshToken.revoked_at.is_(None))
             .values(revoked_at=now)
         )
-        await self._session.execute(stmt)
+        result = await self._session.execute(stmt)
         await self._session.flush()
+        return int(getattr(result, "rowcount", 0) or 0)
+
+    async def get_active_domains_with_access(
+        self,
+        *,
+        is_admin: bool,
+        user_id: uuid.UUID,
+        role_ids: list[uuid.UUID],
+    ) -> list[tuple[Domain, str]]:
+        """Return (Domain, access_level) strictly scoped to what the user may access."""
+        dom_stmt = select(Domain).where(Domain.is_active.is_(True)).order_by(Domain.code.asc())
+        domains = list((await self._session.execute(dom_stmt)).scalars().all())
+        if is_admin:
+            return [(d, "admin") for d in domains]
+
+        clauses = [
+            (DomainPermission.subject_type == "user") & (DomainPermission.subject_id == user_id)
+        ]
+        if role_ids:
+            clauses.append(
+                (DomainPermission.subject_type == "role")
+                & (DomainPermission.subject_id.in_(role_ids))
+            )
+        perm_stmt = select(DomainPermission.domain_id, DomainPermission.permission).where(
+            DomainPermission.is_active.is_(True),
+            or_(*clauses),
+        )
+        perm_map: dict[uuid.UUID, str] = {}
+        for dom_id, perm in (await self._session.execute(perm_stmt)).all():
+            prev = perm_map.get(dom_id)
+            if prev is None or perm == "manage":
+                perm_map[dom_id] = perm
+
+        return [
+            (d, "manage" if perm_map[d.id] == "manage" else "read")
+            for d in domains
+            if d.id in perm_map
+        ]
+
+    async def get_active_datasets_for_domains(self, domain_ids: list[uuid.UUID]) -> list[Dataset]:
+        if not domain_ids:
+            return []
+        stmt = (
+            select(Dataset)
+            .where(Dataset.is_active.is_(True), Dataset.domain_id.in_(domain_ids))
+            .order_by(Dataset.code.asc())
+        )
+        return list((await self._session.execute(stmt)).scalars().all())
+
+    async def get_applicable_rls_policies(
+        self,
+        *,
+        dataset_ids: list[uuid.UUID],
+        user_id: uuid.UUID,
+        role_ids: list[uuid.UUID],
+    ) -> list[RLSPolicy]:
+        if not dataset_ids:
+            return []
+        clauses = [
+            RLSPolicy.subject_type == "all",
+            (RLSPolicy.subject_type == "user") & (RLSPolicy.subject_id == user_id),
+        ]
+        if role_ids:
+            clauses.append(
+                (RLSPolicy.subject_type == "role") & (RLSPolicy.subject_id.in_(role_ids))
+            )
+        stmt = (
+            select(RLSPolicy)
+            .where(
+                RLSPolicy.is_active.is_(True),
+                RLSPolicy.dataset_id.in_(dataset_ids),
+                or_(*clauses),
+            )
+            .order_by(RLSPolicy.priority.asc(), RLSPolicy.created_at.asc())
+        )
+        return list((await self._session.execute(stmt)).scalars().all())
+
+    async def get_applicable_cls_policies(
+        self,
+        *,
+        dataset_ids: list[uuid.UUID],
+        user_id: uuid.UUID,
+        role_ids: list[uuid.UUID],
+    ) -> list[CLSPolicy]:
+        if not dataset_ids:
+            return []
+        clauses = [
+            CLSPolicy.subject_type == "all",
+            (CLSPolicy.subject_type == "user") & (CLSPolicy.subject_id == user_id),
+        ]
+        if role_ids:
+            clauses.append(
+                (CLSPolicy.subject_type == "role") & (CLSPolicy.subject_id.in_(role_ids))
+            )
+        stmt = (
+            select(CLSPolicy)
+            .where(
+                CLSPolicy.is_active.is_(True),
+                CLSPolicy.dataset_id.in_(dataset_ids),
+                or_(*clauses),
+            )
+            .order_by(CLSPolicy.column_name.asc(), CLSPolicy.created_at.asc())
+        )
+        return list((await self._session.execute(stmt)).scalars().all())
 
     async def commit(self) -> None:
         await self._session.commit()

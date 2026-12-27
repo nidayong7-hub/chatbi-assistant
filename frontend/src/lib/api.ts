@@ -30,6 +30,7 @@ import type {
   BackendAuditTraceDetail,
   BackendAuditTraceStep,
   BusinessRule,
+  ChangePasswordRequest,
   ChatAskRequest,
   ChatFeedbackPayload,
   ChatFeedbackResponse,
@@ -61,6 +62,7 @@ import type {
   GovernanceUserListResponse,
   GovernanceUserUpdatePayload,
   LoginRequest,
+  MyPermissionsResponse,
   RecomputeRequest,
   RecomputeResponse,
   RLSPolicyCreatePayload,
@@ -817,6 +819,85 @@ export const api = {
       });
     }
     return DEMO_USER;
+  },
+
+  async changePassword(
+    payload: ChangePasswordRequest
+  ): Promise<{ response: TokenResponse; epoch: number }> {
+    const epoch = sessionEpoch;
+    if (!USE_MOCK) {
+      const data = await apiFetch<TokenResponse>("/auth/change-password", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (epoch !== sessionEpoch) {
+        throw new DOMException("Session superseded", "AbortError");
+      }
+      setAccessToken(data.access_token, epoch);
+      return { response: data, epoch };
+    }
+    if (payload.new_password === payload.current_password) {
+      throw new ApiError(
+        400,
+        "新密码不能与当前密码相同。",
+        "PASSWORD_UNCHANGED",
+        "New password must be different from current password"
+      );
+    }
+    return {
+      epoch,
+      response: {
+        access_token: "mock-jwt-access-token-rotated",
+        token_type: "bearer",
+        expires_in: 900,
+        user: DEMO_USER,
+      },
+    };
+  },
+
+  async getMyPermissions(
+    signal?: AbortSignal
+  ): Promise<MyPermissionsResponse> {
+    if (!USE_MOCK) {
+      return apiFetch<MyPermissionsResponse>("/auth/me/permissions", {
+        signal,
+      });
+    }
+    return {
+      user_id: DEMO_USER.id,
+      username: DEMO_USER.username,
+      display_name: DEMO_USER.display_name,
+      email: DEMO_USER.email,
+      roles: DEMO_USER.roles,
+      is_admin: false,
+      attributes_json: { region: ["华东"], dept: "sales" },
+      capabilities: ["chat:ask", "explorer:read_registered", "semantic:read"],
+      domains: [
+        {
+          id: "d-sales",
+          code: "sales",
+          name: "销售分析域",
+          access: "read",
+          datasets: [
+            {
+              dataset_code: "dws_sales_orders",
+              dataset_name: "销售订单宽表",
+              row_scope_status: "filtered",
+              row_scope_summaries: ["按本人属性「region」限定数据范围（当前值：华东）"],
+              has_missing_rls_attr: false,
+              masked_columns: [
+                {
+                  column_name: "customer_phone",
+                  action: "mask_partial",
+                  label: "部分掩码脱敏",
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      summary_warnings: [],
+    };
   },
 
   // --- Chat Sessions (/api/v1/chat/sessions) ---

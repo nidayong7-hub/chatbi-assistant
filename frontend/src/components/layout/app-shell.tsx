@@ -15,9 +15,11 @@ import {
   MessageSquare,
   Shield,
   Table2,
+  Users,
   Zap,
 } from "lucide-react";
 import { useApp } from "@/components/providers/app-provider";
+import { UserMenu } from "@/components/layout/user-menu";
 import { Button } from "@/components/ui/button";
 import { AgentTraceSheet } from "@/components/shared/agent-trace-sheet";
 import {
@@ -25,12 +27,7 @@ import {
   MetricQuickPopover,
 } from "@/components/shared/metric-quick-popover";
 import { USE_MOCK } from "@/lib/api";
-import {
-  formatActiveRlsBadge,
-  isAdminUser,
-  isViewerOnlyUser,
-  roleDisplayLabel,
-} from "@/lib/authz";
+import { isAdminUser, isViewerOnlyUser } from "@/lib/authz";
 import { cn } from "@/lib/utils";
 
 interface NavItem {
@@ -122,7 +119,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       badge: isViewerOnly ? undefined : "v1.3",
     },
     ...(isAdmin
-      ? [{ href: "/governance", label: "权限治理台", icon: Lock, badge: "RBAC" }]
+      ? [
+          { href: "/users", label: "用户管理", icon: Users },
+          { href: "/governance", label: "权限与审计", icon: Lock, badge: "RBAC" },
+        ]
       : []),
     ...(!isViewerOnly
       ? [
@@ -180,10 +180,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </Link>
     );
   };
-
-  const displayName = user?.display_name ?? "未登录";
-  const primaryRole = user?.roles?.[0] ? roleDisplayLabel(user.roles[0]) : "业务用户";
-  const rlsStatusLabel = formatActiveRlsBadge(user);
 
   const handleLogoutOrSwitch = async () => {
     if (!USE_MOCK) {
@@ -265,40 +261,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </span>
             </Button>
           )}
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={handleLogoutOrSwitch}
-            className="hidden sm:inline-flex"
-          >
-            {USE_MOCK ? "登录页" : "切换账号 / 退出"}
-          </Button>
-          <div
-            className="flex items-center gap-2 rounded-full border border-cb-border bg-cb-surface py-[3px] pl-1 pr-2.5 text-[12.5px]"
-            title={`当前用户: ${displayName} (${user?.username ?? ""}) | 角色: ${(user?.roles ?? []).join(", ")} | 属性: ${rlsStatusLabel}`}
-          >
-            <span className="grid h-6 w-6 place-items-center rounded-full bg-slate-800 text-[11px] font-semibold text-white">
-              {displayName.slice(0, 1)}
-            </span>
-            <div className="hidden leading-tight sm:block">
-              <div className="flex items-center gap-1.5">
-                <span className="font-semibold text-cb-text">{displayName}</span>
-                <span
-                  className={cn(
-                    "rounded px-1 py-[1px] text-[10px] font-semibold",
-                    isAdmin
-                      ? "bg-purple-100 text-purple-800"
-                      : isViewerOnly
-                      ? "bg-amber-100 text-amber-800"
-                      : "bg-blue-100 text-blue-800"
-                  )}
-                >
-                  {primaryRole}
-                </span>
-              </div>
-              <div className="text-[11px] text-cb-text-3">{rlsStatusLabel}</div>
-            </div>
-          </div>
+          <UserMenu />
         </div>
       </header>
 

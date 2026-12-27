@@ -1130,3 +1130,45 @@ export interface EffectiveAccessPreviewResponse {
   guardrail_error_code: string | null;
   guardrail_error_detail: string | null;
 }
+
+// --- Self-Service Account & Personal Permissions (/api/v1/auth/*) ---
+export interface ChangePasswordRequest {
+  current_password: string;
+  new_password: string;
+}
+
+export interface MyColumnProtectionItem {
+  column_name: string;
+  action: "mask_partial" | "mask_hash" | "deny";
+  label: string;
+}
+
+export interface MyDatasetPermissionSummary {
+  dataset_code: string;
+  dataset_name: string;
+  row_scope_status: "unrestricted" | "filtered" | "restricted_missing_attr";
+  row_scope_summaries: string[];
+  has_missing_rls_attr: boolean;
+  masked_columns: MyColumnProtectionItem[];
+}
+
+export interface MyDomainAccessItem {
+  id: string;
+  code: string;
+  name: string;
+  access: "admin" | "manage" | "read";
+  datasets: MyDatasetPermissionSummary[];
+}
+
+export interface MyPermissionsResponse {
+  user_id: string;
+  username: string;
+  display_name: string;
+  email: string;
+  roles: string[];
+  is_admin: boolean;
+  attributes_json: Record<string, unknown>;
+  capabilities: string[];
+  domains: MyDomainAccessItem[];
+  summary_warnings: string[];
+}

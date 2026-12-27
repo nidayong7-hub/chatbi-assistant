@@ -81,6 +81,12 @@ import type {
   SpanKind,
   TokenResponse,
   TraceSpan,
+  TraceSpanCandidateScore,
+  TraceSpanContextDecision,
+  TraceSpanContextMeta,
+  TraceSpanRetrieverMatch,
+  TraceSpanRetrieverMeta,
+  TraceSpanSelectionMeta,
   TraceStatus,
   TraceStep,
   TraceStepCategory,
@@ -471,6 +477,216 @@ function formatTraceStatus(
   return { status: "success", label: "执行成功" };
 }
 
+function isRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
+function asNumberRecord(val: unknown): Record<string, number> {
+  if (!isRecord(val)) return {};
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(val)) {
+    const n = Number(v);
+    if (Number.isFinite(n)) out[k] = n;
+  }
+  return out;
+}
+
+function asStringArray(val: unknown): string[] {
+  return Array.isArray(val) ? val.map((x) => String(x)) : [];
+}
+
+function parseRetrieverMeta(
+  output: unknown,
+  attrs: Record<string, unknown>
+): TraceSpanRetrieverMeta | undefined {
+  const out = isRecord(output) ? output : {};
+  const hasAny =
+    Object.keys(out).length > 0 ||
+    attrs.backend !== undefined ||
+    attrs.per_type_counts !== undefined;
+  if (!hasAny) return undefined;
+
+  const engine = String(out.backend ?? attrs.backend ?? "unknown");
+  const visibleTables = asStringArray(out.visible_tables);
+  const prunedTables = asStringArray(out.pruned_tables);
+  const perTypeCounts = isRecord(out.per_type_counts)
+    ? asNumberRecord(out.per_type_counts)
+    : isRecord(attrs.per_type_counts)
+    ? asNumberRecord(attrs.per_type_counts)
+    : undefined;
+  const filteredOutSummary = isRecord(out.filtered_out_summary)
+    ? asNumberRecord(out.filtered_out_summary)
+    : undefined;
+
+  const rawMatches = Array.isArray(out.matches) ? out.matches : [];
+  const matches: TraceSpanRetrieverMatch[] = rawMatches
+    .filter(isRecord)
+    .map((m) => {
+      const entityType = m.type ? String(m.type) : undefined;
+      const code = m.code ? String(m.code) : undefined;
+      const matchSource = m.match_source ? String(m.match_source) : undefined;
+      const matchReason = m.match_reason ? String(m.match_reason) : undefined;
+      const parts = [entityType, code, matchSource].filter(Boolean);
+      return {
+        name: String(m.name ?? code ?? "未命名对象"),
+        score: Number.isFinite(Number(m.score)) ? Number(m.score) : 0,
+        note: parts.length > 0 ? parts.join(" · ") : undefined,
+        entityType,
+        code,
+        matchSource,
+        matchReason,
+      };
+    });
+
+  const entities: string[] = [];
+  if (perTypeCounts) {
+    entities.push(
+      `分类型召回: ${Object.entries(perTypeCounts)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(", ")}`
+    );
+  }
+  if (filteredOutSummary && Object.keys(filteredOutSummary).length > 0) {
+    entities.push(
+      `前置过滤统计: ${Object.entries(filteredOutSummary)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(", ")}`
+    );
+  }
+
+  return {
+    engine,
+    visibleTables,
+    prunedTables,
+    matches,
+    entities,
+    perTypeCounts,
+    filteredOutSummary,
+  };
+}
+
+function parseSelectionMeta(output: unknown): TraceSpanSelectionMeta | undefined {
+  if (!isRecord(output) || typeof output.branch !== "string") return undefined;
+  const rawSel = isRecord(output.selected_dataset) ? output.selected_dataset : null;
+  const rawCands = Array.isArray(output.candidates) ? output.candidates : [];
+  const candidates: TraceSpanCandidateScore[] = rawCands
+    .filter(isRecord)
+    .map((c) => ({
+      datasetId: c.dataset_id ? String(c.dataset_id) : undefined,
+      code: String(c.code ?? ""),
+      name: String(c.name ?? c.code ?? ""),
+      sourceTable: c.source_table ? String(c.source_table) : undefined,
+      totalScore: Number.isFinite(Number(c.total_score)) ? Number(c.total_score) : 0,
+      scores: asNumberRecord(c.scores),
+      evidenceTypes: asStringArray(c.evidence_types),
+      reasons: asStringArray(c.reasons),
+      eliminationReasons: asStringArray(c.elimination_reasons),
+      status: String(c.status ?? "eliminated"),
+      granularityCompatible:
+        typeof c.granularity_compatible === "boolean"
+          ? c.granularity_compatible
+          : null,
+      hasTimeField: typeof c.has_time_field === "boolean" ? c.has_time_field : undefined,
+    }));
+
+  return {
+    branch: output.branch,
+    selectedDataset: rawSel
+      ? {
+          id: rawSel.id ? String(rawSel.id) : undefined,
+          code: String(rawSel.code ?? ""),
+          name: String(rawSel.name ?? rawSel.code ?? ""),
+          sourceTable: rawSel.source_table ? String(rawSel.source_table) : undefined,
+        }
+      : null,
+    weights: asNumberRecord(output.weights),
+    signals: isRecord(output.signals) ? output.signals : undefined,
+    filteredOutSummary: isRecord(output.filtered_out_summary)
+      ? asNumberRecord(output.filtered_out_summary)
+      : undefined,
+    candidateCount: Number.isFinite(Number(output.candidate_count))
+      ? Number(output.candidate_count)
+      : candidates.length,
+    candidates,
+    clarificationReason:
+      typeof output.clarification_reason === "string"
+        ? output.clarification_reason
+        : null,
+    notes: asStringArray(output.notes),
+  };
+}
+
+function parseContextGroupMap(
+  raw: unknown
+): Record<string, TraceSpanContextDecision[]> {
+  if (!isRecord(raw)) return {};
+  const out: Record<string, TraceSpanContextDecision[]> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!Array.isArray(v)) continue;
+    out[k] = v.filter(isRecord).map((item) => ({
+      type: String(item.type ?? k),
+      code: String(item.code ?? ""),
+      name: String(item.name ?? item.code ?? ""),
+      reason: String(item.reason ?? ""),
+      score:
+        item.score !== undefined && Number.isFinite(Number(item.score))
+          ? Number(item.score)
+          : undefined,
+    }));
+  }
+  return out;
+}
+
+function parseContextMeta(output: unknown): TraceSpanContextMeta | undefined {
+  if (!isRecord(output) || !isRecord(output.summary_counts)) return undefined;
+  const summaryCounts: Record<
+    string,
+    { before: number; included: number; excluded: number }
+  > = {};
+  for (const [k, v] of Object.entries(output.summary_counts)) {
+    if (!isRecord(v)) continue;
+    summaryCounts[k] = {
+      before: Number(v.before ?? 0),
+      included: Number(v.included ?? 0),
+      excluded: Number(v.excluded ?? 0),
+    };
+  }
+  return {
+    mode: String(output.mode ?? "track1"),
+    summaryCounts,
+    included: parseContextGroupMap(output.included),
+    excluded: parseContextGroupMap(output.excluded),
+  };
+}
+
+function sortSpansTopologically(spans: TraceSpan[]): TraceSpan[] {
+  const byId = new Map(spans.map((s) => [s.id, s]));
+  const children = new Map<string | null, TraceSpan[]>();
+  for (const sp of spans) {
+    const pid = sp.parentId && byId.has(sp.parentId) ? sp.parentId : null;
+    const list = children.get(pid) ?? [];
+    list.push(sp);
+    children.set(pid, list);
+  }
+  const ordered: TraceSpan[] = [];
+  const visited = new Set<string>();
+  const visit = (node: TraceSpan, depth: number) => {
+    if (visited.has(node.id)) return;
+    visited.add(node.id);
+    ordered.push({ ...node, depth });
+    for (const child of children.get(node.id) ?? []) {
+      visit(child, depth + 1);
+    }
+  };
+  for (const root of children.get(null) ?? []) {
+    visit(root, 0);
+  }
+  for (const sp of spans) {
+    if (!visited.has(sp.id)) visit(sp, sp.depth);
+  }
+  return ordered;
+}
+
 export function normalizeAuditTraceDetail(
   raw: BackendAuditTraceDetail | AgentTrace,
   opts?: { includeDevFields?: boolean }
@@ -530,13 +746,30 @@ export function normalizeAuditTraceDetail(
     if (isLlm) llmSeq += 1;
 
     const dlpMasks = includeDevFields ? s.dlp_masks ?? [] : undefined;
+    const rawOutputVal = includeDevFields ? s.output_payload : undefined;
+    const rawInputVal = includeDevFields ? s.input_payload : undefined;
     const outputStr =
       !includeDevFields
         ? undefined
-        : typeof s.output_payload === "string"
-        ? s.output_payload
-        : s.output_payload !== undefined
-        ? JSON.stringify(s.output_payload, null, 2)
+        : typeof rawOutputVal === "string"
+        ? rawOutputVal
+        : rawOutputVal !== undefined && rawOutputVal !== null
+        ? JSON.stringify(rawOutputVal, null, 2)
+        : undefined;
+
+    const safeAttrs = includeDevFields ? s.attributes ?? {} : {};
+    const stageName = s.stage ?? undefined;
+    const retrieverMeta =
+      includeDevFields && kind === "RETRIEVER"
+        ? parseRetrieverMeta(rawOutputVal, safeAttrs)
+        : undefined;
+    const selectionMeta =
+      includeDevFields && stageName === "table_selection"
+        ? parseSelectionMeta(rawOutputVal)
+        : undefined;
+    const contextMeta =
+      includeDevFields && stageName === "context_assembly"
+        ? parseContextMeta(rawOutputVal)
         : undefined;
 
     const sqlDiff =
@@ -574,6 +807,7 @@ export function normalizeAuditTraceDetail(
       depth: depthOf(id),
       type: kind,
       span_kind: kind,
+      stage: includeDevFields ? stageName : undefined,
       name: s.name ?? s.stage ?? `step_${idx + 1}`,
       start,
       dur,
@@ -597,19 +831,26 @@ export function normalizeAuditTraceDetail(
       messages: includeDevFields ? s.messages : undefined,
       outputFormat: includeDevFields ? s.output_format : undefined,
       output: outputStr,
+      inputPayload: includeDevFields ? rawInputVal : undefined,
+      outputPayload: includeDevFields ? rawOutputVal : undefined,
+      retrieverMeta,
+      selectionMeta,
+      contextMeta,
       sqlDiff,
       dbMeta,
-      rawAttrs: includeDevFields ? s.attributes ?? {} : undefined,
+      rawAttrs: includeDevFields ? safeAttrs : undefined,
     };
   });
+
+  const orderedSpans = sortSpansTopologically(spans);
 
   // Fallback synthetic root/guardrail spans ONLY for privileged dev view
   if (
     includeDevFields &&
-    spans.length === 0 &&
+    orderedSpans.length === 0 &&
     (tr.generated_sql || tr.guarded_sql)
   ) {
-    spans.push({
+    orderedSpans.push({
       id: `${tr.id}_gr`,
       parentId: null,
       depth: 0,
@@ -628,7 +869,7 @@ export function normalizeAuditTraceDetail(
     });
   }
 
-  const steps: TraceStep[] = spans.map((sp, idx) => ({
+  const steps: TraceStep[] = orderedSpans.map((sp, idx) => ({
     id: sp.id,
     parent_step_id: includeDevFields ? sp.parent_step_id : undefined,
     span_kind: sp.type,
@@ -651,14 +892,14 @@ export function normalizeAuditTraceDetail(
 
   const tokensIn =
     egress.reduce((sum, e) => sum + (e.prompt_tokens ?? 0), 0) ||
-    spans.reduce((sum, s) => sum + (s.tokensIn ?? 0), 0);
+    orderedSpans.reduce((sum, s) => sum + (s.tokensIn ?? 0), 0);
   const tokensOut =
     egress.reduce((sum, e) => sum + (e.completion_tokens ?? 0), 0) ||
-    spans.reduce((sum, s) => sum + (s.tokensOut ?? 0), 0);
+    orderedSpans.reduce((sum, s) => sum + (s.tokensOut ?? 0), 0);
   const llmCount =
     tr.llm_call_count ??
-    (spans.length > 0
-      ? spans.filter((s) => s.type === "LLM").length
+    (orderedSpans.length > 0
+      ? orderedSpans.filter((s) => s.type === "LLM").length
       : egress.length);
   const totalRedactions = egress.reduce(
     (sum, e) => sum + (e.redaction_count ?? 0),
@@ -667,7 +908,7 @@ export function normalizeAuditTraceDetail(
   const blockedEgress = egress.filter((e) => !e.allowed).length;
   const totalMs =
     tr.duration_ms ??
-    spans.reduce((max, s) => Math.max(max, s.start + s.dur), 0);
+    orderedSpans.reduce((max, s) => Math.max(max, s.start + s.dur), 0);
 
   const st = formatTraceStatus(tr.execution_status, repairs.length > 0, isRecompute);
   const timeStr = tr.created_at
@@ -699,10 +940,10 @@ export function normalizeAuditTraceDetail(
         ? `${tr.row_count.toLocaleString("zh-CN")} 行`
         : "—",
     defaultFocusSpan:
-      spans.find((s) => s.type === "LLM")?.id ??
-      spans.find((s) => s.status !== "ok")?.id ??
-      spans[0]?.id,
-    spans,
+      orderedSpans.find((s) => s.type === "LLM")?.id ??
+      orderedSpans.find((s) => s.status !== "ok")?.id ??
+      orderedSpans[0]?.id,
+    spans: orderedSpans,
     steps,
     repairHistory: repairs,
     egressAuditsSummary: egress,

@@ -7,6 +7,8 @@ import re
 from typing import Any
 
 from app.db.models.semantic import BusinessRule, Dataset, Dimension, GoldenSQL, Metric
+from app.modules.nl2sql.context_builder import PlannerContext, build_planner_context
+from app.modules.semantic.schemas import SemanticSearchHit
 
 
 def _dimension_context(dimensions: list[Dimension], restricted: set[str]) -> list[dict[str, Any]]:
@@ -98,8 +100,31 @@ def build_track1_spec_messages(
     rules: list[BusinessRule],
     golden_sqls: list[GoldenSQL],
     restricted_columns: set[str] | None = None,
+    planner_context: PlannerContext | None = None,
+    metric_hits: list[SemanticSearchHit] | None = None,
+    dim_hits: list[SemanticSearchHit] | None = None,
+    rule_hits: list[SemanticSearchHit] | None = None,
+    golden_hits: list[SemanticSearchHit] | None = None,
+    resolution_dim_codes: set[str] | None = None,
+    dialect: str = "postgres",
 ) -> list[dict[str, Any]]:
     """Prompt emitting strict Track 1 SemanticQuerySpec JSON."""
+    pctx = planner_context or build_planner_context(
+        mode="track1",
+        question=question,
+        dataset=dataset,
+        metrics=metrics,
+        dimensions=dimensions,
+        rules=rules,
+        golden_sqls=golden_sqls,
+        restricted_columns=restricted_columns,
+        metric_hits=metric_hits,
+        dim_hits=dim_hits,
+        rule_hits=rule_hits,
+        golden_hits=golden_hits,
+        resolution_dim_codes=resolution_dim_codes,
+        dialect=dialect,
+    )
     system = (
         "你是企业级 ChatBI 语义规划器（Track 1）。"
         "只能使用提供的 dataset、metric code、dimension code 生成严格符合 "
@@ -131,7 +156,7 @@ def build_track1_spec_messages(
             "code": dataset.code,
             "name": dataset.name,
             "default_time_column": dataset.default_time_column,
-            "columns": _schema_columns_summary(dataset),
+            "columns": pctx.columns,
         },
         "metrics": [
             {
@@ -141,22 +166,18 @@ def build_track1_spec_messages(
                 "status": m.status,
                 "synonyms": list(m.synonyms_json or []),
             }
-            for m in metrics
+            for m in pctx.metrics
             if m.is_active
             and not m.no_egress
             and (m.compute_mode != "python" or m.status == "certified")
         ],
-        "dimensions": _dimension_context(dimensions, restricted_columns or set()),
+        "dimensions": _dimension_context(pctx.dimensions, restricted_columns or set()),
         "business_rules": [
             {"title": r.title, "rule_text": r.rule_text, "type": r.rule_type}
-            for r in rules
+            for r in pctx.rules
             if r.is_active
         ],
-        "golden_examples": [
-            {"question": g.question, "spec": g.spec_json}
-            for g in golden_sqls[:3]
-            if g.is_verified and g.spec_json
-        ],
+        "golden_examples": list(pctx.golden_examples),
     }
     return [
         {"role": "system", "content": system},
@@ -174,8 +195,28 @@ def build_track2_sql_messages(
     rules: list[BusinessRule],
     golden_sqls: list[GoldenSQL],
     restricted_columns: set[str] | None = None,
+    planner_context: PlannerContext | None = None,
+    metric_hits: list[SemanticSearchHit] | None = None,
+    dim_hits: list[SemanticSearchHit] | None = None,
+    rule_hits: list[SemanticSearchHit] | None = None,
+    golden_hits: list[SemanticSearchHit] | None = None,
 ) -> list[dict[str, Any]]:
     """Prompt emitting controlled single read-only SELECT SQL (Track 2)."""
+    pctx = planner_context or build_planner_context(
+        mode="track2",
+        question=question,
+        dataset=dataset,
+        metrics=metrics,
+        dimensions=dimensions or [],
+        rules=rules,
+        golden_sqls=golden_sqls,
+        restricted_columns=restricted_columns,
+        metric_hits=metric_hits,
+        dim_hits=dim_hits,
+        rule_hits=rule_hits,
+        golden_hits=golden_hits,
+        dialect=dialect,
+    )
     table_ref = (
         f"{dataset.source_schema}.{dataset.source_table}"
         if dataset.source_schema
@@ -191,19 +232,17 @@ def build_track2_sql_messages(
         "question": question,
         "table": table_ref,
         "dialect": dialect,
-        "columns": _schema_columns_summary(dataset),
-        "dimensions": _dimension_context(dimensions or [], restricted_columns or set()),
+        "columns": pctx.columns,
+        "dimensions": _dimension_context(pctx.dimensions, restricted_columns or set()),
         "metrics_ref": [
             {"code": m.code, "name": m.name, "expression": m.expression_sql}
-            for m in metrics
+            for m in pctx.metrics
             if m.is_active and not m.no_egress and m.compute_mode != "python"
         ],
         "business_rules": [
-            {"title": r.title, "rule_text": r.rule_text} for r in rules if r.is_active
+            {"title": r.title, "rule_text": r.rule_text} for r in pctx.rules if r.is_active
         ],
-        "golden_sql_examples": [
-            {"question": g.question, "sql": g.sql_text} for g in golden_sqls[:3] if g.is_verified
-        ],
+        "golden_sql_examples": list(pctx.golden_examples),
     }
     return [
         {"role": "system", "content": system},

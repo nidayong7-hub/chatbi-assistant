@@ -349,6 +349,10 @@ export interface TraceSpanRetrieverMatch {
   name: string;
   score: number;
   note?: string;
+  entityType?: string;
+  code?: string;
+  matchSource?: string;
+  matchReason?: string;
 }
 
 export interface TraceSpanRetrieverMeta {
@@ -357,6 +361,55 @@ export interface TraceSpanRetrieverMeta {
   prunedTables: string[];
   matches: TraceSpanRetrieverMatch[];
   entities: string[];
+  perTypeCounts?: Record<string, number>;
+  filteredOutSummary?: Record<string, number>;
+}
+
+export interface TraceSpanCandidateScore {
+  datasetId?: string;
+  code: string;
+  name: string;
+  sourceTable?: string;
+  totalScore: number;
+  scores: Record<string, number>;
+  evidenceTypes: string[];
+  reasons: string[];
+  eliminationReasons: string[];
+  status: string;
+  granularityCompatible?: boolean | null;
+  hasTimeField?: boolean;
+}
+
+export interface TraceSpanSelectionMeta {
+  branch: string;
+  selectedDataset?: {
+    id?: string;
+    code: string;
+    name: string;
+    sourceTable?: string;
+  } | null;
+  weights: Record<string, number>;
+  signals?: Record<string, unknown>;
+  filteredOutSummary?: Record<string, number>;
+  candidateCount: number;
+  candidates: TraceSpanCandidateScore[];
+  clarificationReason?: string | null;
+  notes?: string[];
+}
+
+export interface TraceSpanContextDecision {
+  type: string;
+  code: string;
+  name: string;
+  reason: string;
+  score?: number;
+}
+
+export interface TraceSpanContextMeta {
+  mode: string;
+  summaryCounts: Record<string, { before: number; included: number; excluded: number }>;
+  included: Record<string, TraceSpanContextDecision[]>;
+  excluded: Record<string, TraceSpanContextDecision[]>;
 }
 
 export interface TraceSpanDbMeta {
@@ -376,6 +429,7 @@ export interface TraceSpan {
   depth: number;
   type: SpanKind;
   span_kind?: SpanKind;
+  stage?: string;
   name: string;
   start: number;
   dur: number;
@@ -395,11 +449,16 @@ export interface TraceSpan {
   messages?: TraceSpanMessage[];
   outputFormat?: string;
   output?: string;
+  // Generic authorized dev payloads (never retained in business view)
+  inputPayload?: unknown;
+  outputPayload?: unknown;
   // Non-LLM specialized metadata
   guardrailChecks?: TraceSpanGuardrailCheck[];
   sqlDiff?: TraceSqlDiff;
   dbMeta?: TraceSpanDbMeta;
   retrieverMeta?: TraceSpanRetrieverMeta;
+  selectionMeta?: TraceSpanSelectionMeta;
+  contextMeta?: TraceSpanContextMeta;
   rawAttrs?: Record<string, unknown>;
 }
 

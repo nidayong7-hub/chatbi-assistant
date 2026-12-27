@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError
 from app.db.models.datasources import DataSource
+from app.db.models.governance import CLSPolicy
 from app.db.models.semantic import Dataset, Dimension, Domain, Metric
 from app.modules.datasources.service import can_access_datasource
 from app.modules.nl2sql.contracts import ClarificationEvent, ClarificationOption
@@ -121,6 +124,107 @@ _FILTER_INTENT_RE = re.compile(
 _MIN_SELECT_SCORE = 0.15
 _TIE_MARGIN = 0.06
 _MAX_TRACE_CANDIDATES = 10
+_COMPLEX_CUE_RE = re.compile(
+    r"(同比|环比|占比|比例|对比|比较|趋势|排名|排行|top\s*\d+|前\s*\d+|以及|同时|分别|交叉|细分)",
+    re.IGNORECASE,
+)
+_PII_COL_ROLES = frozenset({"pii", "secret", "credential", "sensitive"})
+_LEVEL_ORDER = {"L1": 1, "L2": 2, "L3": 3}
+
+
+class TableSelectionLLMOutput(BaseModel):
+    """Strict output schema for bounded LLM-assisted single-table selection."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    decision: Literal["select", "clarify"]
+    selected_dataset_code: str | None = Field(default=None, max_length=128)
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    reason: str = Field(default="", max_length=300)
+
+
+LLMTableSelectorCallback = Callable[
+    [list[dict[str, Any]], dict[str, Any], list[str], str, list[uuid.UUID], list[uuid.UUID]],
+    Awaitable[tuple[TableSelectionLLMOutput | None, str | None, str | None]],
+]
+
+
+@dataclass
+class LLMAssistTrace:
+    triggered: bool = False
+    trigger_reason: str | None = None
+    skipped_reason: str | None = None
+    allowed_candidates: list[str] = field(default_factory=list)
+    decision: str | None = None
+    selected_code: str | None = None
+    confidence: float | None = None
+    reason: str | None = None
+    validation_passed: bool | None = None
+    rejected_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "triggered": self.triggered,
+            "trigger_reason": self.trigger_reason,
+            "skipped_reason": self.skipped_reason,
+            "allowed_candidates": list(self.allowed_candidates),
+            "decision": self.decision,
+            "selected_code": self.selected_code,
+            "confidence": round(self.confidence, 4) if self.confidence is not None else None,
+            "reason": self.reason,
+            "validation_passed": self.validation_passed,
+            "rejected_reason": self.rejected_reason,
+        }
+
+
+def is_complex_selection_query(
+    question: str,
+    signals: QuerySignals,
+    top_candidates: list[CandidateScoreBreakdown],
+) -> tuple[bool, str]:
+    """Return (is_complex, reason). Simple queries ALWAYS return False (0 extra LLM calls)."""
+    q = question.strip()
+    if len(signals.dimension_cues) >= 2:
+        return True, "multi_dimension_cues"
+    if (
+        signals.has_time_intent
+        and signals.dimension_cues
+        and (signals.has_filter_intent or signals.requested_granularity is not None)
+    ):
+        return True, "time_dim_with_filter_or_grain"
+    if (
+        signals.has_filter_intent
+        and signals.has_metric_intent
+        and (signals.has_time_intent or bool(signals.dimension_cues))
+    ):
+        return True, "filtered_metric_query"
+    if _COMPLEX_CUE_RE.search(q) and (signals.has_time_intent or bool(signals.dimension_cues)):
+        return True, "compound_analytical_intent"
+    flags = sum(
+        (
+            int(signals.has_time_intent),
+            int(bool(signals.dimension_cues)),
+            int(signals.has_metric_intent),
+            int(signals.has_filter_intent),
+        )
+    )
+    if len(q) >= 28 and flags >= 2:
+        return True, "long_multi_intent_query"
+    gran_flags = {c.granularity_compatible for c in top_candidates}
+    if True in gran_flags and (False in gran_flags or None in gran_flags):
+        return True, "granularity_ambiguity"
+    return False, "simple_query"
+
+
+def _matched_evidence_meta(h: SemanticSearchHit) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if h.metadata.get("rrf_score") is not None:
+        out["rrf_score"] = h.metadata["rrf_score"]
+    if isinstance(h.metadata.get("channel_scores"), dict):
+        out["channel_scores"] = h.metadata["channel_scores"]
+    if h.metadata.get("rerank_delta") is not None:
+        out["rerank_delta"] = h.metadata["rerank_delta"]
+    return out
 
 
 def _truncate(text: str, max_len: int = 48) -> str:
@@ -228,6 +332,7 @@ class TableSelectionDecision:
     clarification_reason: str | None = None
     weights: dict[str, float] = field(default_factory=lambda: dict(SCORE_WEIGHTS))
     notes: list[str] = field(default_factory=list)
+    llm_assist: LLMAssistTrace = field(default_factory=LLMAssistTrace)
 
     def to_trace_dict(self) -> dict[str, Any]:
         ds = self.selected_bundle.dataset if self.selected_bundle is not None else None
@@ -250,6 +355,7 @@ class TableSelectionDecision:
             "candidates": [c.to_trace_dict() for c in self.candidates[:_MAX_TRACE_CANDIDATES]],
             "clarification_reason": self.clarification_reason,
             "notes": list(self.notes[:8]),
+            "llm_assist": self.llm_assist.to_dict(),
         }
 
 
@@ -439,6 +545,12 @@ async def select_candidate_table(
     allow_unique_default: bool = False,
     clarification_selected: bool = False,
     ds_filter_stats: dict[str, int] | None = None,
+    llm_assist_enabled: bool = False,
+    llm_assist_margin: float = 0.10,
+    llm_assist_min_score: float = _MIN_SELECT_SCORE,
+    llm_assist_max_candidates: int = 5,
+    llm_assist_min_confidence: float = 0.70,
+    llm_selector_callback: LLMTableSelectorCallback | None = None,
 ) -> TableSelectionDecision:
     """Filter, aggregate, score, and select at most one authorized dataset."""
     signals = extract_query_signals(question)
@@ -603,6 +715,7 @@ async def select_candidate_table(
                         "name": h.name,
                         "score": round(h.score, 4),
                         "status": str(h.metadata.get("status") or ""),
+                        **_matched_evidence_meta(h),
                     }
                 )
         elif signals.has_metric_intent:
@@ -625,6 +738,7 @@ async def select_candidate_table(
                         "code": h.code or "",
                         "name": h.name if not h.metadata.get("is_sensitive") else "[敏感维度]",
                         "score": round(h.score, 4),
+                        **_matched_evidence_meta(h),
                     }
                 )
         if has_open_entity:
@@ -702,6 +816,7 @@ async def select_candidate_table(
                     "code": best_t.code or "",
                     "name": best_t.name,
                     "score": round(best_t.score, 4),
+                    **_matched_evidence_meta(best_t),
                 }
             )
         if g_hits:
@@ -722,6 +837,7 @@ async def select_candidate_table(
                     "code": best_g.code or "",
                     "name": _truncate(best_g.name, 40),
                     "score": round(best_g.score, 4),
+                    **_matched_evidence_meta(best_g),
                 }
             )
         if r_hits:
@@ -814,18 +930,271 @@ async def select_candidate_table(
             notes=["无高置信建模表命中，保留冷启动或澄清降级流程"],
         )
 
-    # Check competing top candidates
+    # Check close-score candidates: optional bounded LLM assist for complex & compliant cases ONLY
+    llm_assist = LLMAssistTrace()
+    effective_llm_margin = max(_TIE_MARGIN, llm_assist_margin)
     if (
         len(scored) >= 2
         and scored[1].total_score >= _MIN_SELECT_SCORE
-        and (scored[0].total_score - scored[1].total_score) <= _TIE_MARGIN
         and not clarification_selected
     ):
+        score_gap = scored[0].total_score - scored[1].total_score
+        if score_gap <= effective_llm_margin:
+            top_pool = [
+                c
+                for c in scored[: max(2, llm_assist_max_candidates)]
+                if c.total_score >= max(_MIN_SELECT_SCORE, llm_assist_min_score)
+                and (scored[0].total_score - c.total_score) <= effective_llm_margin
+            ]
+            is_complex, complexity_reason = is_complex_selection_query(question, signals, top_pool)
+            if not llm_assist_enabled or llm_selector_callback is None:
+                llm_assist.skipped_reason = "llm_selector_disabled_or_unavailable"
+            elif not is_complex:
+                llm_assist.skipped_reason = complexity_reason
+            elif any(c.dataset_id in open_entity_dataset_ids for c in top_pool):
+                llm_assist.skipped_reason = "open_entity_present"
+            elif domain_obj is not None and domain_obj.no_egress:
+                llm_assist.skipped_reason = "no_egress_domain"
+            else:
+                # Verify NONE of the competing candidates or their domains/datasources forbid egress
+                ds_ids_pool = {c.datasource_id for c in top_pool}
+                dsource_map = {
+                    ds_row.id: ds_row
+                    for ds_row in (
+                        await session.execute(
+                            select(DataSource).where(DataSource.id.in_(ds_ids_pool))
+                        )
+                    ).scalars()
+                }
+                any_no_egress = False
+                dlp_candidates: list[str] = []
+                for c in top_pool:
+                    ds_obj = eligible_datasets[c.dataset_id]
+                    dom_obj = all_domains.get(ds_obj.domain_id)
+                    src_obj = dsource_map.get(ds_obj.datasource_id)
+                    if (
+                        ds_obj.no_egress
+                        or (dom_obj is not None and dom_obj.no_egress)
+                        or (
+                            src_obj is not None
+                            and (src_obj.connection_meta_json or {}).get("no_egress")
+                        )
+                    ):
+                        any_no_egress = True
+                        break
+                    dlp_candidates.append(ds_obj.egress_dlp_level or "L1")
+                    if dom_obj is not None and dom_obj.egress_dlp_level:
+                        dlp_candidates.append(dom_obj.egress_dlp_level)
+                if any_no_egress:
+                    llm_assist.skipped_reason = "no_egress_candidate"
+                else:
+                    # Schema-only compliant candidate summaries (zero rows; sensitive/CLS stripped)
+                    cls_rows = (
+                        await session.execute(
+                            select(CLSPolicy).where(
+                                CLSPolicy.dataset_id.in_([c.dataset_id for c in top_pool]),
+                                CLSPolicy.is_active.is_(True),
+                            )
+                        )
+                    ).scalars()
+                    cls_restricted_by_ds: dict[uuid.UUID, set[str]] = {}
+                    for cr in cls_rows:
+                        if cr.action != "allow":
+                            cls_restricted_by_ds.setdefault(cr.dataset_id, set()).add(
+                                cr.column_name.casefold()
+                            )
+                    cand_summaries: list[dict[str, Any]] = []
+                    for c in top_pool:
+                        ds_obj = eligible_datasets[c.dataset_id]
+                        restricted_c = cls_restricted_by_ds.get(c.dataset_id, set())
+                        safe_cols = [
+                            {
+                                "name": str(col["name"]),
+                                "type": str(col.get("type") or col.get("data_type") or "unknown"),
+                                "comment": str(col.get("comment") or col.get("description") or ""),
+                            }
+                            for col in (ds_obj.columns_json or [])[:30]
+                            if isinstance(col, dict)
+                            and col.get("name")
+                            and str(col["name"]).casefold() not in restricted_c
+                            and str(col.get("role") or "").strip().lower() not in _PII_COL_ROLES
+                        ]
+                        time_dims_c = [
+                            {
+                                "code": d.code,
+                                "default_granularity": d.default_time_granularity,
+                                "allowed_granularities": list(d.allowed_granularities_json or []),
+                            }
+                            for d in dims_by_ds.get(c.dataset_id, [])
+                            if d.is_active
+                            and (d.is_time_dimension or d.value_mode == "time")
+                            and not d.no_egress
+                            and not d.is_sensitive
+                        ]
+                        cand_summaries.append(
+                            {
+                                "code": c.code,
+                                "name": c.name,
+                                "description": ds_obj.description[:240],
+                                "default_time_column": ds_obj.default_time_column,
+                                "time_dimensions": time_dims_c,
+                                "columns": safe_cols,
+                                "rule_score": round(c.total_score, 4),
+                                "evidence_types": list(c.evidence_types),
+                                "matched_items": [
+                                    {
+                                        "type": it.get("type"),
+                                        "code": it.get("code"),
+                                        "name": it.get("name"),
+                                        "score": it.get("score"),
+                                    }
+                                    for it in c.matched_items[:6]
+                                    if it.get("type") != "open_entity"
+                                ],
+                                "granularity_compatible": c.granularity_compatible,
+                            }
+                        )
+                    allowed_code_map = {c.code.casefold(): c for c in top_pool}
+                    llm_assist.triggered = True
+                    llm_assist.trigger_reason = (
+                        f"complex_close_score:{complexity_reason}:gap={score_gap:.3f}"
+                    )
+                    llm_assist.allowed_candidates = [c.code for c in top_pool]
+                    eff_dlp = min(
+                        (lv for lv in dlp_candidates if lv in _LEVEL_ORDER),
+                        key=lambda lv: _LEVEL_ORDER[lv],
+                        default="L1",
+                    )
+                    ref_tables = [c.source_table for c in top_pool]
+                    cand_dom_ids = list({c.domain_id for c in top_pool})
+                    cand_ds_ids = [c.dataset_id for c in top_pool]
+                    llm_out, err_code, err_msg = await llm_selector_callback(
+                        cand_summaries,
+                        signals.to_dict(),
+                        ref_tables,
+                        eff_dlp,
+                        cand_dom_ids,
+                        cand_ds_ids,
+                    )
+                    if llm_out is None:
+                        llm_assist.validation_passed = False
+                        llm_assist.rejected_reason = err_code or "llm_selector_failed"
+                        if err_msg:
+                            llm_assist.reason = _truncate(err_msg, 120)
+                    else:
+                        llm_assist.decision = llm_out.decision
+                        llm_assist.confidence = llm_out.confidence
+                        llm_assist.reason = llm_out.reason
+                        picked_raw = (llm_out.selected_dataset_code or "").strip()
+                        if llm_out.decision == "clarify":
+                            llm_assist.validation_passed = True
+                            llm_assist.rejected_reason = "llm_requested_clarification"
+                        elif not picked_raw or picked_raw.casefold() not in allowed_code_map:
+                            llm_assist.validation_passed = False
+                            llm_assist.rejected_reason = "candidate_out_of_scope"
+                        elif llm_out.confidence < llm_assist_min_confidence:
+                            llm_assist.validation_passed = False
+                            llm_assist.rejected_reason = (
+                                f"low_confidence({llm_out.confidence:.2f}"
+                                f"<{llm_assist_min_confidence:.2f})"
+                            )
+                        else:
+                            picked = allowed_code_map[picked_raw.casefold()]
+                            llm_assist.validation_passed = True
+                            llm_assist.selected_code = picked.code
+                            picked.status = "selected"
+                            picked.reasons.append(
+                                f"受限 LLM 辅助选表确认（confidence={llm_out.confidence:.2f}）"
+                            )
+                            for c in scored:
+                                if c.dataset_id != picked.dataset_id:
+                                    c.status = "eliminated"
+                                    c.elimination_reasons.insert(
+                                        0, f"受限 LLM 辅助选表选择 {picked.code}"
+                                    )
+                            bundle = await resolve_dataset_bundle(
+                                session,
+                                user_ctx=user_ctx,
+                                dataset_id=picked.dataset_id,
+                                datasource_id=datasource_id,
+                                require_datasource_ready=False,
+                            )
+                            # Intra-table metric caliber ambiguity STILL clarifies!
+                            winner_m_hits = [
+                                h
+                                for h in grouped_hits.get(picked.dataset_id, [])
+                                if h.entity_type == "metric"
+                            ]
+                            conflict = _detect_metric_conflict(
+                                question=question,
+                                metric_hits=winner_m_hits,
+                                metrics=bundle.metrics,
+                            )
+                            if conflict is not None:
+                                m1, m2 = conflict
+                                short_q = _truncate(question, 30)
+                                clar = ClarificationEvent(
+                                    question=(
+                                        f"“{short_q}”在数据集 {bundle.dataset.name} 中"
+                                        "命中多个不同口径指标，请选择："
+                                    ),
+                                    options=[
+                                        ClarificationOption(
+                                            label=_truncate(f"{m1.name}（{m1.code}）", 60),
+                                            value=f"{question}（按 {m1.name} {m1.code} 口径）",
+                                        ),
+                                        ClarificationOption(
+                                            label=_truncate(f"{m2.name}（{m2.code}）", 60),
+                                            value=f"{question}（按 {m2.name} {m2.code} 口径）",
+                                        ),
+                                    ],
+                                )
+                                return TableSelectionDecision(
+                                    branch="clarification_metric_conflict",
+                                    selected_bundle=bundle,
+                                    candidates=scored,
+                                    filtered_out_summary=filter_summary,
+                                    signals=signals,
+                                    clarification=clar,
+                                    clarification_reason=f"指标口径冲突: {m1.code} vs {m2.code}",
+                                    notes=[
+                                        f"受限 LLM 辅助选定 {picked.code}，但存在指标口径冲突需澄清"
+                                    ],
+                                    llm_assist=llm_assist,
+                                )
+                            return TableSelectionDecision(
+                                branch="llm_assisted_selection",
+                                selected_bundle=bundle,
+                                candidates=scored,
+                                filtered_out_summary=filter_summary,
+                                signals=signals,
+                                notes=[
+                                    f"复杂近分合规候选经受限 LLM 辅助选定 {picked.code} "
+                                    f"(confidence={llm_out.confidence:.2f})"
+                                ],
+                                llm_assist=llm_assist,
+                            )
+
+    # Check competing top candidates
+    force_clarify_after_llm = llm_assist.triggered and llm_assist.rejected_reason in {
+        "llm_requested_clarification",
+        "candidate_out_of_scope",
+    }
+    if (
+        len(scored) >= 2
+        and scored[1].total_score >= _MIN_SELECT_SCORE
+        and (
+            (scored[0].total_score - scored[1].total_score) <= _TIE_MARGIN
+            or force_clarify_after_llm
+        )
+        and not clarification_selected
+    ):
+        clar_margin = effective_llm_margin if force_clarify_after_llm else _TIE_MARGIN
         top_tied = [
             c
             for c in scored[:3]
             if c.total_score >= _MIN_SELECT_SCORE
-            and (scored[0].total_score - c.total_score) <= _TIE_MARGIN
+            and (scored[0].total_score - c.total_score) <= clar_margin
         ]
         for c in scored:
             if c in top_tied:
@@ -859,8 +1228,11 @@ async def select_candidate_table(
             clarification_reason=(
                 f"Top 候选综合分差 {scored[0].total_score - scored[1].total_score:.3f} "
                 f"<= 阈值 {_TIE_MARGIN:.2f}"
+                if not force_clarify_after_llm
+                else f"受限 LLM 辅助选表未决 ({llm_assist.rejected_reason})，转人工澄清"
             ),
             notes=["多候选表综合分接近，已触发澄清卡片"],
+            llm_assist=llm_assist,
         )
 
     # Winner selected! Record elimination reasons for all remaining candidates.
@@ -916,6 +1288,7 @@ async def select_candidate_table(
                 clarification=clar,
                 clarification_reason=f"指标口径冲突: {m1.code} vs {m2.code}",
                 notes=[f"已选中数据集 {winner.code}，但存在指标口径冲突需澄清"],
+                llm_assist=llm_assist,
             )
 
     return TableSelectionDecision(
@@ -925,4 +1298,5 @@ async def select_candidate_table(
         filtered_out_summary=filter_summary,
         signals=signals,
         notes=[f"多维综合评分选定 {winner.code} (total={winner.total_score:.3f})"],
+        llm_assist=llm_assist,
     )

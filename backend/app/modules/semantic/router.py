@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 import uuid
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Response, status
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import Settings, get_settings
+from app.core.errors import ServiceUnavailableError
 from app.db.session import get_db_session
 from app.modules.auth.dependencies import get_current_user_context, require_roles
 from app.modules.datasources.resolver import ConnectorResolver, get_connector_resolver
 from app.modules.query_guard.contracts import UserSecurityContext
+from app.modules.semantic.embeddings import (
+    SemanticEmbeddingIndexer,
+    SyncMode,
+    get_embedding_index_status,
+    invalidate_entity_embeddings,
+    resolve_embedding_provider,
+)
 from app.modules.semantic.repository import SemanticRepository
 from app.modules.semantic.schemas import (
     BusinessRuleCreate,
@@ -60,10 +69,28 @@ class SeedDemoRequest(BaseModel):
     datasource_id: uuid.UUID | None = None
 
 
+class EmbeddingSyncRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: SyncMode = "incremental"
+    domain_id: uuid.UUID | None = None
+    dry_run: bool = False
+    deactivate_other_profiles: bool = False
+
+
+class EmbeddingInvalidateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    entity_type: Literal["dataset", "metric", "dimension", "business_rule", "golden_sql"]
+    entity_id: uuid.UUID
+    delete_rows: bool = False
+
+
 def get_semantic_service(
     session: AsyncSession = Depends(get_db_session),
+    settings: Settings = Depends(get_settings),
 ) -> SemanticService:
-    return SemanticService(SemanticRepository(session))
+    return SemanticService(SemanticRepository(session), settings=settings)
 
 
 # ---------------------------------------------------------------------------
@@ -509,3 +536,55 @@ async def trigger_sales_demo_seed(
         owner_id=ctx.user_id,
         datasource_id=payload.datasource_id if payload else None,
     )
+
+
+# ---------------------------------------------------------------------------
+# Semantic Embedding Index Governance (local-first; zero keys/vectors exposed)
+# ---------------------------------------------------------------------------
+@router.get("/embeddings/status")
+async def get_embeddings_status(
+    domain_id: uuid.UUID | None = Query(default=None),
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
+    session: AsyncSession = Depends(get_db_session),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    return await get_embedding_index_status(session, settings, domain_id=domain_id)
+
+
+@router.post("/embeddings/sync")
+async def sync_embeddings_index(
+    payload: EmbeddingSyncRequest,
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
+    session: AsyncSession = Depends(get_db_session),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    _profile, provider, err_code, err_reason = resolve_embedding_provider(settings)
+    if provider is None:
+        raise ServiceUnavailableError(
+            err_reason or "Embedding 服务未就绪",
+            code=err_code or "EMBEDDING_NOT_CONFIGURED",
+        )
+    indexer = SemanticEmbeddingIndexer(session=session, provider=provider)
+    report = await indexer.sync(
+        mode=payload.mode,
+        domain_id=payload.domain_id,
+        dry_run=payload.dry_run,
+        deactivate_other_profiles=payload.deactivate_other_profiles,
+    )
+    return report.to_dict()
+
+
+@router.post("/embeddings/invalidate")
+async def invalidate_embeddings_entry(
+    payload: EmbeddingInvalidateRequest,
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    count = await invalidate_entity_embeddings(
+        session,
+        entity_type=payload.entity_type,
+        entity_id=payload.entity_id,
+        delete_rows=payload.delete_rows,
+    )
+    await session.commit()
+    return {"ok": True, "affected": count}

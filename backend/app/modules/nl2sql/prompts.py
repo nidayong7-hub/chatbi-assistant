@@ -283,3 +283,35 @@ def build_repair_messages(
         {"role": "system", "content": system},
         {"role": "user", "content": json.dumps(ctx, ensure_ascii=False)},
     ]
+
+
+def build_table_selection_messages(
+    *,
+    question: str,
+    candidates: list[dict[str, Any]],
+    signals: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Schema-only prompt for bounded LLM-assisted single-table selection."""
+    candidate_codes = [str(c["code"]) for c in candidates if c.get("code")]
+    system = (
+        "你是企业级 ChatBI 的受限单表选表器。"
+        "你只能从提供的 candidate_codes 中最多选择 1 个数据集，禁止编造表名、字段或 SQL。\n"
+        f"合法 candidate_codes: {json.dumps(candidate_codes, ensure_ascii=False)}\n"
+        "判断准则：\n"
+        "1. 结合提问结构（指标、维度、筛选、时间粒度）与候选表字段/指标/时间粒度匹配"
+        "最贴切的单表。\n"
+        "2. 若多个候选仍难以区分、缺少关键区分依据、或可能存在业务口径歧义，"
+        '必须返回 decision="clarify"。\n'
+        "只输出严格 JSON："
+        '{"decision": "select" | "clarify", "selected_dataset_code": string | null, '
+        '"confidence": 0.0..1.0, "reason": "简短中文理由"}。'
+    )
+    ctx = {
+        "question": question,
+        "signals": signals,
+        "candidates": candidates,
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(ctx, ensure_ascii=False)},
+    ]

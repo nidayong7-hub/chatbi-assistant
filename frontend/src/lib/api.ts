@@ -84,6 +84,9 @@ import type {
   TraceSpanCandidateScore,
   TraceSpanContextDecision,
   TraceSpanContextMeta,
+  TraceSpanFusionSummary,
+  TraceSpanLLMAssistMeta,
+  TraceSpanRetrievalChannel,
   TraceSpanRetrieverMatch,
   TraceSpanRetrieverMeta,
   TraceSpanSelectionMeta,
@@ -495,6 +498,133 @@ function asStringArray(val: unknown): string[] {
   return Array.isArray(val) ? val.map((x) => String(x)) : [];
 }
 
+const FORBIDDEN_TRACE_KEYS = new Set([
+  "embedding",
+  "embeddings",
+  "query_embedding",
+  "vector",
+  "raw_vector",
+  "vectors",
+  "siliconflow_api_key",
+  "embedding_api_key",
+  "llm_api_key",
+  "api_key",
+]);
+
+function scrubSensitiveTraceData(val: unknown, depth = 0): unknown {
+  if (depth > 8 || val === null || val === undefined) return val;
+  if (Array.isArray(val)) return val.map((item) => scrubSensitiveTraceData(item, depth + 1));
+  if (isRecord(val)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (FORBIDDEN_TRACE_KEYS.has(k.toLowerCase())) {
+        out[k] = "[REDACTED]";
+      } else {
+        out[k] = scrubSensitiveTraceData(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return val;
+}
+
+function parseChannelDiagnostics(raw: unknown): TraceSpanRetrievalChannel[] {
+  const list = Array.isArray(raw) ? raw : isRecord(raw) && raw.channel ? [raw] : [];
+  return list.filter(isRecord).map((c) => ({
+    channel: String(c.channel ?? "unknown"),
+    engine: String(c.engine ?? "unknown"),
+    invoked: Boolean(c.invoked),
+    status: String(c.status ?? "skipped"),
+    latencyMs: Number.isFinite(Number(c.latency_ms)) ? Number(c.latency_ms) : 0,
+    hitCount: Number.isFinite(Number(c.hit_count)) ? Number(c.hit_count) : 0,
+    errorCode: c.error_code ? String(c.error_code) : null,
+    reason: c.reason ? String(c.reason) : null,
+    modelName: c.model_name ? String(c.model_name) : null,
+    modelVersion: c.model_version ? String(c.model_version) : null,
+    dimension:
+      c.dimension !== undefined && c.dimension !== null && Number.isFinite(Number(c.dimension))
+        ? Number(c.dimension)
+        : null,
+    indexCoverage:
+      c.index_coverage !== undefined &&
+      c.index_coverage !== null &&
+      Number.isFinite(Number(c.index_coverage))
+        ? Number(c.index_coverage)
+        : null,
+    indexedCount:
+      c.indexed_count !== undefined &&
+      c.indexed_count !== null &&
+      Number.isFinite(Number(c.indexed_count))
+        ? Number(c.indexed_count)
+        : null,
+    eligibleCount:
+      c.eligible_count !== undefined &&
+      c.eligible_count !== null &&
+      Number.isFinite(Number(c.eligible_count))
+        ? Number(c.eligible_count)
+        : null,
+  }));
+}
+
+function parseFusionSummary(raw: unknown): TraceSpanFusionSummary | null {
+  if (!isRecord(raw)) return null;
+  return {
+    method: String(raw.method ?? "rrf"),
+    rrfK: Number.isFinite(Number(raw.rrf_k)) ? Number(raw.rrf_k) : undefined,
+    weights: isRecord(raw.weights) ? asNumberRecord(raw.weights) : undefined,
+    activeChannels: asStringArray(raw.active_channels),
+    preDedup: Number.isFinite(Number(raw.pre_dedup)) ? Number(raw.pre_dedup) : undefined,
+    postDedup: Number.isFinite(Number(raw.post_dedup)) ? Number(raw.post_dedup) : undefined,
+    rerankedCount: Number.isFinite(Number(raw.reranked_count))
+      ? Number(raw.reranked_count)
+      : undefined,
+    finalHits: Number.isFinite(Number(raw.final_hits)) ? Number(raw.final_hits) : undefined,
+    fusionLatencyMs: Number.isFinite(Number(raw.fusion_latency_ms))
+      ? Number(raw.fusion_latency_ms)
+      : undefined,
+  };
+}
+
+function parseRetrieverMatches(raw: unknown): TraceSpanRetrieverMatch[] {
+  const rawMatches = Array.isArray(raw) ? raw : [];
+  return rawMatches.filter(isRecord).map((m) => {
+    const entityType = m.type ? String(m.type) : undefined;
+    const code = m.code ? String(m.code) : undefined;
+    const matchSource = m.match_source ? String(m.match_source) : undefined;
+    const matchReason = m.match_reason ? String(m.match_reason) : undefined;
+    const parts = [entityType, code, matchSource].filter(Boolean);
+    return {
+      name: String(m.name ?? code ?? "未命名对象"),
+      score: Number.isFinite(Number(m.score)) ? Number(m.score) : 0,
+      note: parts.length > 0 ? parts.join(" · ") : undefined,
+      entityType,
+      code,
+      matchSource,
+      matchReason,
+      channelScores: isRecord(m.channel_scores) ? asNumberRecord(m.channel_scores) : undefined,
+      channelRanks: isRecord(m.channel_ranks) ? asNumberRecord(m.channel_ranks) : undefined,
+      rrfScore:
+        m.rrf_score !== undefined && m.rrf_score !== null && Number.isFinite(Number(m.rrf_score))
+          ? Number(m.rrf_score)
+          : undefined,
+      rrfNorm:
+        m.rrf_norm !== undefined && m.rrf_norm !== null && Number.isFinite(Number(m.rrf_norm))
+          ? Number(m.rrf_norm)
+          : undefined,
+      rrfContributions: isRecord(m.rrf_contributions)
+        ? asNumberRecord(m.rrf_contributions)
+        : undefined,
+      rerankDelta:
+        m.rerank_delta !== undefined &&
+        m.rerank_delta !== null &&
+        Number.isFinite(Number(m.rerank_delta))
+          ? Number(m.rerank_delta)
+          : undefined,
+      rerankReasons: asStringArray(m.rerank_reasons),
+    };
+  });
+}
+
 function parseRetrieverMeta(
   output: unknown,
   attrs: Record<string, unknown>
@@ -503,10 +633,11 @@ function parseRetrieverMeta(
   const hasAny =
     Object.keys(out).length > 0 ||
     attrs.backend !== undefined ||
+    attrs.engine !== undefined ||
     attrs.per_type_counts !== undefined;
   if (!hasAny) return undefined;
 
-  const engine = String(out.backend ?? attrs.backend ?? "unknown");
+  const engine = String(out.backend ?? out.engine ?? attrs.backend ?? attrs.engine ?? "unknown");
   const visibleTables = asStringArray(out.visible_tables);
   const prunedTables = asStringArray(out.pruned_tables);
   const perTypeCounts = isRecord(out.per_type_counts)
@@ -518,25 +649,30 @@ function parseRetrieverMeta(
     ? asNumberRecord(out.filtered_out_summary)
     : undefined;
 
-  const rawMatches = Array.isArray(out.matches) ? out.matches : [];
-  const matches: TraceSpanRetrieverMatch[] = rawMatches
-    .filter(isRecord)
-    .map((m) => {
-      const entityType = m.type ? String(m.type) : undefined;
-      const code = m.code ? String(m.code) : undefined;
-      const matchSource = m.match_source ? String(m.match_source) : undefined;
-      const matchReason = m.match_reason ? String(m.match_reason) : undefined;
-      const parts = [entityType, code, matchSource].filter(Boolean);
-      return {
-        name: String(m.name ?? code ?? "未命名对象"),
-        score: Number.isFinite(Number(m.score)) ? Number(m.score) : 0,
-        note: parts.length > 0 ? parts.join(" · ") : undefined,
-        entityType,
-        code,
-        matchSource,
-        matchReason,
-      };
-    });
+  const matches = parseRetrieverMatches(out.matches);
+  const channels = parseChannelDiagnostics(out.channels ?? (out.channel ? out : []));
+  const fusionSummary = parseFusionSummary(out.fusion_summary);
+  const vectorStatus =
+    typeof out.vector_status === "string"
+      ? out.vector_status
+      : typeof attrs.vector_status === "string"
+      ? attrs.vector_status
+      : undefined;
+  const degradationReason =
+    typeof out.degradation_reason === "string"
+      ? out.degradation_reason
+      : typeof out.error_code === "string"
+      ? out.error_code
+      : typeof attrs.degradation_reason === "string"
+      ? attrs.degradation_reason
+      : null;
+  const degradationMessage =
+    typeof out.degradation_message === "string"
+      ? out.degradation_message
+      : typeof out.reason === "string"
+      ? out.reason
+      : null;
+  const vectorProfile = isRecord(out.vector_profile) ? out.vector_profile : null;
 
   const entities: string[] = [];
   if (perTypeCounts) {
@@ -562,6 +698,34 @@ function parseRetrieverMeta(
     entities,
     perTypeCounts,
     filteredOutSummary,
+    vectorStatus,
+    degradationReason,
+    degradationMessage,
+    vectorProfile,
+    channels: channels.length > 0 ? channels : undefined,
+    fusionSummary,
+  };
+}
+
+function parseLLMAssistMeta(raw: unknown): TraceSpanLLMAssistMeta | null {
+  if (!isRecord(raw)) return null;
+  return {
+    triggered: Boolean(raw.triggered),
+    triggerReason: typeof raw.trigger_reason === "string" ? raw.trigger_reason : null,
+    skippedReason: typeof raw.skipped_reason === "string" ? raw.skipped_reason : null,
+    allowedCandidates: asStringArray(raw.allowed_candidates),
+    decision: typeof raw.decision === "string" ? raw.decision : null,
+    selectedCode: typeof raw.selected_code === "string" ? raw.selected_code : null,
+    confidence:
+      raw.confidence !== undefined &&
+      raw.confidence !== null &&
+      Number.isFinite(Number(raw.confidence))
+        ? Number(raw.confidence)
+        : null,
+    reason: typeof raw.reason === "string" ? raw.reason : null,
+    validationPassed:
+      typeof raw.validation_passed === "boolean" ? raw.validation_passed : null,
+    rejectedReason: typeof raw.rejected_reason === "string" ? raw.rejected_reason : null,
   };
 }
 
@@ -613,6 +777,7 @@ function parseSelectionMeta(output: unknown): TraceSpanSelectionMeta | undefined
         ? output.clarification_reason
         : null,
     notes: asStringArray(output.notes),
+    llmAssist: parseLLMAssistMeta(output.llm_assist),
   };
 }
 
@@ -746,8 +911,8 @@ export function normalizeAuditTraceDetail(
     if (isLlm) llmSeq += 1;
 
     const dlpMasks = includeDevFields ? s.dlp_masks ?? [] : undefined;
-    const rawOutputVal = includeDevFields ? s.output_payload : undefined;
-    const rawInputVal = includeDevFields ? s.input_payload : undefined;
+    const rawOutputVal = includeDevFields ? scrubSensitiveTraceData(s.output_payload) : undefined;
+    const rawInputVal = includeDevFields ? scrubSensitiveTraceData(s.input_payload) : undefined;
     const outputStr =
       !includeDevFields
         ? undefined
@@ -757,10 +922,12 @@ export function normalizeAuditTraceDetail(
         ? JSON.stringify(rawOutputVal, null, 2)
         : undefined;
 
-    const safeAttrs = includeDevFields ? s.attributes ?? {} : {};
+    const safeAttrs = includeDevFields
+      ? ((scrubSensitiveTraceData(s.attributes ?? {}) as Record<string, unknown>) ?? {})
+      : {};
     const stageName = s.stage ?? undefined;
     const retrieverMeta =
-      includeDevFields && kind === "RETRIEVER"
+      includeDevFields && (kind === "RETRIEVER" || stageName === "retrieve_fusion")
         ? parseRetrieverMeta(rawOutputVal, safeAttrs)
         : undefined;
     const selectionMeta =

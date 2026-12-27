@@ -46,6 +46,41 @@ _SAFE_SPAN_TITLE: dict[str, str] = {
     "CHAIN": "本地处理",
 }
 
+_FORBIDDEN_TRACE_KEYS: frozenset[str] = frozenset(
+    {
+        "embedding",
+        "embeddings",
+        "query_embedding",
+        "vector",
+        "raw_vector",
+        "vectors",
+        "siliconflow_api_key",
+        "embedding_api_key",
+        "llm_api_key",
+        "api_key",
+    }
+)
+
+
+def _scrub_trace_payload(value: Any, *, _depth: int = 0) -> Any:
+    """Strip raw vectors and credentials even in privileged dev traces."""
+    if _depth > 10:
+        return "[TRUNCATED]"
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            k_str = str(k)
+            if k_str.lower() in _FORBIDDEN_TRACE_KEYS:
+                cleaned[k_str] = "[REDACTED]"
+            else:
+                cleaned[k_str] = _scrub_trace_payload(v, _depth=_depth + 1)
+        return cleaned
+    if isinstance(value, list):
+        return [_scrub_trace_payload(item, _depth=_depth + 1) for item in value]
+    if isinstance(value, tuple):
+        return [_scrub_trace_payload(item, _depth=_depth + 1) for item in value]
+    return value
+
 
 def can_view_dev_trace(user_ctx: UserSecurityContext) -> bool:
     """Only privileged admin/dev/auditor roles receive SQL diffs, prompts, and raw errors."""
@@ -94,7 +129,7 @@ def _project_step(step: QueryTraceStep, *, include_dev: bool) -> AuditTraceStepS
                 )
             )
 
-    safe_attrs = redact_value(step.attributes_json or {})
+    safe_attrs = _scrub_trace_payload(redact_value(step.attributes_json or {}))
     attrs_dict: dict[str, Any] = safe_attrs if isinstance(safe_attrs, dict) else {}
     is_private_sql = attrs_dict.get("private_sql") is True
 
@@ -123,10 +158,10 @@ def _project_step(step: QueryTraceStep, *, include_dev: bool) -> AuditTraceStepS
         redaction_count=step.redaction_count,
         summary=redact_text(step.summary or ""),
         messages=messages,
-        input_payload=redact_value(step.input_payload_json)
+        input_payload=_scrub_trace_payload(redact_value(step.input_payload_json))
         if step.input_payload_json is not None
         else None,
-        output_payload=redact_value(step.output_payload_json)
+        output_payload=_scrub_trace_payload(redact_value(step.output_payload_json))
         if step.output_payload_json is not None
         else None,
         output_format=step.output_format,

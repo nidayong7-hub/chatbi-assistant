@@ -42,6 +42,23 @@ const FILTER_REASON_LABELS: Record<string, string> = {
   datasource_mismatch: "非当前数据源",
   inactive_datasource: "数据源停用",
   inaccessible_datasource: "数据源无权",
+  dataset_mismatch: "非目标表",
+  uncertified_python_metric: "未认证 Python 指标",
+  ineligible_golden_sql: "未验证标准问答",
+  embedding_skipped_no_egress: "禁出网跳过向量",
+};
+
+const CHANNEL_LABELS: Record<string, string> = {
+  keyword: "关键词召回",
+  fuzzy: "模糊文本召回",
+  vector: "向量语义召回",
+};
+
+const CHANNEL_STATUS_CLS: Record<string, string> = {
+  ok: "border-emerald-300 bg-emerald-50 text-emerald-800",
+  fallback: "border-amber-300 bg-amber-50 text-amber-800",
+  skipped: "border-slate-300 bg-slate-100 text-slate-600",
+  error: "border-rose-300 bg-rose-50 text-rose-800",
 };
 
 function PayloadBlock({
@@ -99,6 +116,67 @@ function SelectionDecisionPanel({ meta }: { meta: TraceSpanSelectionMeta }) {
       {meta.clarificationReason && (
         <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-[11.5px] font-medium text-amber-900">
           ⚠ 触发澄清/降级原因：{meta.clarificationReason}
+        </div>
+      )}
+
+      {meta.llmAssist && (
+        <div
+          className={cn(
+            "rounded-lg border px-3 py-2 text-[11.5px]",
+            meta.llmAssist.triggered
+              ? meta.llmAssist.validationPassed
+                ? "border-purple-200 bg-purple-50 text-purple-950"
+                : "border-amber-300 bg-amber-50 text-amber-950"
+              : "border-slate-200 bg-slate-50 text-slate-700"
+          )}
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <strong>受限 LLM 辅助选表：</strong>
+            <span className="rounded border bg-white px-1.5 py-[1px] font-mono text-[10px] font-bold">
+              {meta.llmAssist.triggered ? "已触发" : "未触发（0 LLM）"}
+            </span>
+            {meta.llmAssist.decision && (
+              <span className="font-mono text-[10.5px]">
+                decision={meta.llmAssist.decision}
+              </span>
+            )}
+            {meta.llmAssist.selectedCode && (
+              <span className="font-mono text-[10.5px] font-bold text-emerald-700">
+                → {meta.llmAssist.selectedCode}
+              </span>
+            )}
+            {meta.llmAssist.confidence !== null &&
+              meta.llmAssist.confidence !== undefined && (
+                <span className="tabular font-mono text-[10.5px]">
+                  conf={meta.llmAssist.confidence.toFixed(2)}
+                </span>
+              )}
+          </div>
+          {meta.llmAssist.triggerReason && (
+            <div className="mt-1 text-[10.5px] opacity-85">
+              触发依据：{meta.llmAssist.triggerReason}
+            </div>
+          )}
+          {meta.llmAssist.skippedReason && (
+            <div className="mt-1 text-[10.5px] opacity-85">
+              跳过原因：{meta.llmAssist.skippedReason}
+            </div>
+          )}
+          {meta.llmAssist.allowedCandidates.length > 0 && (
+            <div className="mt-1 text-[10.5px] opacity-85">
+              候选范围：{meta.llmAssist.allowedCandidates.join(", ")}
+            </div>
+          )}
+          {meta.llmAssist.rejectedReason && (
+            <div className="mt-1 text-[10.5px] font-semibold text-amber-900">
+              校验/回退：{meta.llmAssist.rejectedReason}
+            </div>
+          )}
+          {meta.llmAssist.reason && (
+            <div className="mt-1 text-[10.5px] opacity-90">
+              说明：{meta.llmAssist.reason}
+            </div>
+          )}
         </div>
       )}
 
@@ -793,9 +871,98 @@ export function LangfuseSpanInspector({
                 <strong>⌕ 权限裁剪与语义检索（0 LLM）：</strong>引擎{" "}
                 <code className="font-mono">
                   {span.retrieverMeta?.engine ?? "unknown"}
-                </code>{" "}
-                · 内网本地执行。
+                </code>
+                {span.retrieverMeta?.vectorStatus && (
+                  <>
+                    {" "}
+                    · 向量状态{" "}
+                    <code className="font-mono font-semibold">
+                      {span.retrieverMeta.vectorStatus}
+                    </code>
+                  </>
+                )}{" "}
+                · 内网本地编排执行。
               </div>
+              {span.retrieverMeta?.degradationReason && (
+                <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11.5px] text-amber-950">
+                  <strong>⚠ 降级/隔离说明：</strong>
+                  <code className="mr-1 rounded border border-amber-300 bg-white px-1 py-[0.5px] font-mono text-[10px] font-bold">
+                    {span.retrieverMeta.degradationReason}
+                  </code>
+                  <span>
+                    {span.retrieverMeta.degradationMessage ??
+                      "向量通道未生效，已按真实原因回退文本检索。"}
+                  </span>
+                </div>
+              )}
+              {(span.retrieverMeta?.channels ?? []).length > 0 && (
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                  {span.retrieverMeta!.channels!.map((ch, idx) => (
+                    <div
+                      key={`${ch.channel}-${idx}`}
+                      className="rounded-md border border-cb-border bg-cb-surface px-2.5 py-2 text-[11px]"
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <strong className="text-cb-text">
+                          {CHANNEL_LABELS[ch.channel] ?? ch.channel}
+                        </strong>
+                        <span
+                          className={cn(
+                            "rounded border px-1 py-[0.5px] font-mono text-[9.5px] font-bold",
+                            CHANNEL_STATUS_CLS[ch.status] ??
+                              CHANNEL_STATUS_CLS.skipped
+                          )}
+                        >
+                          {ch.status}
+                        </span>
+                      </div>
+                      <div className="mt-1 space-y-0.5 font-mono text-[10px] text-cb-text-3">
+                        <div>engine: {ch.engine}</div>
+                        <div>
+                          hits: {ch.hitCount} · {ch.latencyMs}ms ·{" "}
+                          {ch.invoked ? "已调用" : "未调用"}
+                        </div>
+                        {ch.modelName && (
+                          <div className="truncate text-sky-800">
+                            {ch.modelName}@{ch.modelVersion ?? "v1"}(
+                            {ch.dimension ?? "?"}d)
+                          </div>
+                        )}
+                        {ch.indexCoverage !== null &&
+                          ch.indexCoverage !== undefined && (
+                            <div>
+                              索引覆盖: {(ch.indexCoverage * 100).toFixed(0)}% (
+                              {ch.indexedCount ?? 0}/{ch.eligibleCount ?? 0})
+                            </div>
+                          )}
+                        {ch.errorCode && (
+                          <div className="text-amber-800">{ch.errorCode}</div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {span.retrieverMeta?.fusionSummary && (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-1.5 text-[11px] text-indigo-950">
+                  <strong>RRF 融合：</strong>
+                  <span className="font-mono">
+                    k={span.retrieverMeta.fusionSummary.rrfK ?? 60}
+                  </span>
+                  {span.retrieverMeta.fusionSummary.activeChannels && (
+                    <span className="font-mono">
+                      通道: {span.retrieverMeta.fusionSummary.activeChannels.join("+")}
+                    </span>
+                  )}
+                  <span className="font-mono">
+                    去重: {span.retrieverMeta.fusionSummary.preDedup ?? 0}→
+                    {span.retrieverMeta.fusionSummary.postDedup ?? 0}
+                  </span>
+                  <span className="font-mono">
+                    重排: {span.retrieverMeta.fusionSummary.rerankedCount ?? 0}
+                  </span>
+                </div>
+              )}
               <p className="text-[12.5px] leading-relaxed text-cb-text-2">
                 <strong className="text-cb-text">检索结论：</strong>
                 {span.summary}
@@ -859,25 +1026,67 @@ export function LangfuseSpanInspector({
                     {span.retrieverMeta!.matches.map((m, idx) => (
                       <div
                         key={idx}
-                        className="flex items-center gap-2 rounded-md border border-cb-border bg-cb-bg px-2.5 py-1.5 text-[12px]"
+                        className="rounded-md border border-cb-border bg-cb-bg px-2.5 py-1.5 text-[12px]"
                       >
-                        <strong className="min-w-0 flex-1 truncate text-cb-text">
-                          {m.name}
-                        </strong>
-                        {m.note && (
-                          <span className="hidden text-[11px] text-cb-text-3 sm:inline">
-                            {m.note}
+                        <div className="flex items-center gap-2">
+                          <strong className="min-w-0 flex-1 truncate text-cb-text">
+                            {m.name}
+                          </strong>
+                          {m.note && (
+                            <span className="hidden text-[11px] text-cb-text-3 sm:inline">
+                              {m.note}
+                            </span>
+                          )}
+                          <div className="h-1.5 w-[72px] shrink-0 overflow-hidden rounded-full bg-slate-200">
+                            <div
+                              className="h-full rounded-full bg-sky-600"
+                              style={{
+                                width: `${Math.min(100, Math.round(m.score * 100))}%`,
+                              }}
+                            />
+                          </div>
+                          <span className="tabular font-mono text-[11px] font-bold text-sky-700">
+                            {m.score.toFixed(2)}
                           </span>
-                        )}
-                        <div className="h-1.5 w-[72px] shrink-0 overflow-hidden rounded-full bg-slate-200">
-                          <div
-                            className="h-full rounded-full bg-sky-600"
-                            style={{ width: `${Math.round(m.score * 100)}%` }}
-                          />
                         </div>
-                        <span className="tabular font-mono text-[11px] font-bold text-sky-700">
-                          {m.score.toFixed(2)}
-                        </span>
+                        {(m.channelScores ||
+                          m.rrfScore !== undefined ||
+                          (m.rerankReasons ?? []).length > 0) && (
+                          <div className="mt-1 flex flex-wrap gap-1 font-mono text-[9.5px] text-cb-text-3">
+                            {m.channelScores &&
+                              Object.entries(m.channelScores).map(([ck, cv]) => (
+                                <span
+                                  key={ck}
+                                  className="rounded border border-slate-200 bg-white px-1 py-[0.5px]"
+                                >
+                                  {ck}:{cv.toFixed(2)}
+                                  {m.channelRanks?.[ck] !== undefined
+                                    ? `(#${m.channelRanks[ck]})`
+                                    : ""}
+                                </span>
+                              ))}
+                            {m.rrfScore !== undefined && (
+                              <span className="rounded border border-indigo-200 bg-indigo-50 px-1 py-[0.5px] text-indigo-800">
+                                rrf:{m.rrfScore.toFixed(4)}
+                              </span>
+                            )}
+                            {m.rerankDelta !== undefined &&
+                              m.rerankDelta !== 0 && (
+                                <span className="rounded border border-emerald-200 bg-emerald-50 px-1 py-[0.5px] text-emerald-800">
+                                  重排:{m.rerankDelta > 0 ? "+" : ""}
+                                  {m.rerankDelta.toFixed(2)}
+                                </span>
+                              )}
+                            {(m.rerankReasons ?? []).map((rr) => (
+                              <span
+                                key={rr}
+                                className="rounded border border-amber-200 bg-amber-50 px-1 py-[0.5px] text-amber-800"
+                              >
+                                {rr}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -922,6 +1131,55 @@ export function LangfuseSpanInspector({
               {span.contextMeta && (
                 <ContextAssemblyPanel meta={span.contextMeta} />
               )}
+              {span.stage === "retrieve_fusion" &&
+                span.retrieverMeta?.fusionSummary && (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-[11.5px] text-indigo-950">
+                      <strong>RRF 去重融合与业务重排：</strong>
+                      <span className="font-mono">
+                        k={span.retrieverMeta.fusionSummary.rrfK ?? 60}
+                      </span>
+                      <span className="font-mono">
+                        去重 {span.retrieverMeta.fusionSummary.preDedup ?? 0}→
+                        {span.retrieverMeta.fusionSummary.postDedup ?? 0}
+                      </span>
+                      <span className="font-mono">
+                        重排 {span.retrieverMeta.fusionSummary.rerankedCount ?? 0}
+                      </span>
+                    </div>
+                    {(span.retrieverMeta.matches ?? []).length > 0 && (
+                      <div className="space-y-1">
+                        {span.retrieverMeta.matches.map((m, i) => (
+                          <div
+                            key={`${m.code ?? m.name}-${i}`}
+                            className="flex flex-wrap items-center gap-1.5 rounded border border-cb-border bg-cb-bg px-2 py-1 font-mono text-[10.5px]"
+                          >
+                            <strong className="text-cb-text">{m.name}</strong>
+                            <span className="text-sky-700">
+                              score={m.score.toFixed(2)}
+                            </span>
+                            {m.rrfScore !== undefined && (
+                              <span className="text-indigo-700">
+                                rrf={m.rrfScore.toFixed(4)}
+                              </span>
+                            )}
+                            {m.channelRanks &&
+                              Object.entries(m.channelRanks).map(([ck, rv]) => (
+                                <span key={ck} className="text-cb-text-3">
+                                  {ck}#{rv}
+                                </span>
+                              ))}
+                            {(m.rerankReasons ?? []).length > 0 && (
+                              <span className="text-amber-700">
+                                {m.rerankReasons!.join(", ")}
+                              </span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               <PayloadBlock
                 title="Input · 步骤输入（已脱敏）"
                 value={span.inputPayload}

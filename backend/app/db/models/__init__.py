@@ -15,6 +15,8 @@ from app.db.models.semantic import (
     Domain,
     GoldenSQL,
     Metric,
+    SemanticEmbedding,
+    SemanticEmbeddingProfile,
 )
 
 __all__ = [
@@ -41,6 +43,8 @@ __all__ = [
     "RLSPolicy",
     "RefreshToken",
     "Role",
+    "SemanticEmbedding",
+    "SemanticEmbeddingProfile",
     "UploadedFile",
     "User",
     "UserFeedback",

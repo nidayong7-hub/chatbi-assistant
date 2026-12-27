@@ -255,3 +255,88 @@ class GoldenSQL(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
     )
+
+
+class SemanticEmbeddingProfile(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    """Tracks readiness and stats for an isolated (model_name, model_version, dimension) index."""
+
+    __tablename__ = "semantic_embedding_profiles"
+    __table_args__ = (
+        UniqueConstraint(
+            "model_name",
+            "model_version",
+            "dimension",
+            name="uq_semantic_emb_profile",
+        ),
+    )
+
+    provider: Mapped[str] = mapped_column(String(48), nullable=False)
+    model_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    model_version: Mapped[str] = mapped_column(String(64), nullable=False, default="v1")
+    dimension: Mapped[int] = mapped_column(Integer, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # empty | building | ready | partial | stale | failed
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="empty", index=True)
+    total_assets: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    indexed_assets: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    skipped_no_egress: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    failed_assets: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_indexed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class SemanticEmbedding(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    """Dimension-flexible embedding store isolated by (model_name, model_version, dimension).
+
+    Legacy vector(1536) columns on datasets/metrics/golden_sqls remain untouched for compatibility.
+    """
+
+    __tablename__ = "semantic_embeddings"
+    __table_args__ = (
+        UniqueConstraint(
+            "entity_type",
+            "entity_id",
+            "model_name",
+            "model_version",
+            "dimension",
+            name="uq_semantic_emb_entity_profile",
+        ),
+        Index(
+            "ix_semantic_emb_profile_status",
+            "model_name",
+            "model_version",
+            "dimension",
+            "status",
+            "entity_type",
+        ),
+    )
+
+    entity_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    entity_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False, index=True)
+    domain_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("domains.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    dataset_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("datasets.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    provider: Mapped[str] = mapped_column(String(48), nullable=False)
+    model_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    model_version: Mapped[str] = mapped_column(String(64), nullable=False, default="v1")
+    dimension: Mapped[int] = mapped_column(Integer, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    # ready | stale | invalidated | blocked_no_egress | failed
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="ready", index=True)
+    no_egress: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_sensitive: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Untyped pgvector column on PG so 768/1024/1536/2560 coexist with strict profile filtering
+    embedding: Mapped[list[float] | None] = mapped_column(EmbeddingVector(None), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    indexed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

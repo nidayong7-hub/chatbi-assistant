@@ -1920,6 +1920,7 @@ def test_both_prompts_only_include_clean_small_authorized_enums() -> None:
         data = json.loads(msgs[1]["content"])["dimensions"]
         assert len(data[0]["enum_values"]) == 50 and data[0]["enum_values"][0] == "华东"
         assert data[-1]["enum_values"] == ["ok"]
+    assert "禁止传 0" in build_track1_spec_messages(**args)[0]["content"]
 
 
 @pytest.mark.parametrize("sensitive", [False, True])

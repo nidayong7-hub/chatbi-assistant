@@ -6,7 +6,9 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from app.modules.python_metrics.config import PythonConfig
 
 DlpLevel = Literal["L1", "L2", "L3"]
 MetricStatus = Literal["draft", "certified", "deprecated"]
@@ -121,14 +123,46 @@ class DatasetResponse(BaseModel):
 # ---------------------------------------------------------------------------
 # Metric
 # ---------------------------------------------------------------------------
-class MetricCreate(BaseModel):
+class MetricDefinition(BaseModel):
+    compute_mode: Literal["sql", "python"] = "sql"
+    python_config: PythonConfig | None = None
+    expression_sql: str = Field(default="", max_length=4000)
+
+    @model_validator(mode="after")
+    def validate_definition(self) -> MetricDefinition:
+        if self.compute_mode == "python":
+            if not self.python_config or self.expression_sql.strip():
+                raise ValueError("Python 指标需要 python_config 且不能含 SQL 表达式")
+        elif not self.expression_sql.strip() or self.python_config is not None:
+            raise ValueError("SQL 指标必须提供 SQL 表达式且不能含 Python 脚本")
+        return self
+
+
+class MetricTrialRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    dataset_id: uuid.UUID
+    code: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+    python_config: PythonConfig
+    mode: Literal["mock", "real"]
+    group_cols: list[str] = Field(default_factory=list, max_length=12)
+    rows: list[dict[str, Any]] = Field(default_factory=list, max_length=1000)
+
+
+class MetricTrialResult(BaseModel):
+    status: Literal["passed"] = "passed"
+    duration_ms: int
+    input_rows: int
+    columns: list[str]
+    rows: list[list[Any]]
+
+
+class MetricCreate(MetricDefinition):
     model_config = ConfigDict(extra="forbid")
 
     dataset_id: uuid.UUID
     code: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$")
     name: str = Field(min_length=1, max_length=120)
     description: str = Field(default="", max_length=2000)
-    expression_sql: str = Field(min_length=1, max_length=4000)
     agg_type: str = Field(default="custom", max_length=32)
     unit: str | None = Field(default=None, max_length=32)
     status: MetricStatus = "draft"
@@ -144,7 +178,9 @@ class MetricUpdate(BaseModel):
 
     name: str | None = Field(default=None, min_length=1, max_length=120)
     description: str | None = Field(default=None, max_length=2000)
-    expression_sql: str | None = Field(default=None, min_length=1, max_length=4000)
+    expression_sql: str | None = Field(default=None, max_length=4000)
+    compute_mode: Literal["sql", "python"] | None = None
+    python_config: PythonConfig | None = None
     agg_type: str | None = Field(default=None, max_length=32)
     unit: str | None = Field(default=None, max_length=32)
     version: str | None = Field(default=None, max_length=32)
@@ -171,6 +207,9 @@ class MetricResponse(BaseModel):
     code: str
     name: str
     description: str
+    compute_mode: Literal["sql", "python"]
+    python_config: PythonConfig | None = None
+    history_json: list[dict[str, Any]] = Field(default_factory=list)
     expression_sql: str
     agg_type: str
     unit: str | None = None
@@ -366,13 +405,12 @@ class DeleteResponse(BaseModel):
 # ---------------------------------------------------------------------------
 # Declarative YAML Import / Export schemas
 # ---------------------------------------------------------------------------
-class YamlMetricItem(BaseModel):
+class YamlMetricItem(MetricDefinition):
     model_config = ConfigDict(extra="forbid")
 
     code: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$")
     name: str = Field(min_length=1, max_length=120)
     description: str = ""
-    expression_sql: str = Field(min_length=1)
     agg_type: str = "custom"
     unit: str | None = None
     status: MetricStatus = "draft"
@@ -553,6 +591,10 @@ class UiGoldenSqlRef(BaseModel):
 
 
 class UiSemanticMetric(BaseModel):
+    recordId: str
+    datasetId: str
+    compute_mode: str
+    python_config: PythonConfig | None = None
     code: str
     aliases: list[str] = Field(default_factory=list)
     name: str

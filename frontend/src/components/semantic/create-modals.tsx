@@ -19,7 +19,6 @@ import type {
   BusinessRuleType,
   DimensionType,
   DomainKey,
-  MetricStatus,
   SemanticDimension,
 } from "@/types/contracts";
 
@@ -146,9 +145,8 @@ export function DimensionDetailSheet({
   );
 }
 
-// -------------------- Metric / Dimension / Rule / Golden SQL Create Modal --------------------
+// -------------------- Dimension / Rule / Golden SQL Create Modal --------------------
 export type CreateModalMode =
-  | "metrics"
   | "dimensions"
   | "business_rules"
   | "golden_sqls"
@@ -161,7 +159,7 @@ export function SemanticCreateModal({
   mode: CreateModalMode;
   onClose: () => void;
 }) {
-  const { setMetrics, setDimensions, setRules, setGoldenSqls, toast } = useApp();
+  const { setDimensions, setRules, setGoldenSqls, toast } = useApp();
 
   // Common form state
   const [name, setName] = React.useState("");
@@ -170,7 +168,6 @@ export function SemanticCreateModal({
   const [table, setTable] = React.useState("dw_sales.dws_sales_order_day");
   const [desc, setDesc] = React.useState("");
   const [sqlExpr, setSqlExpr] = React.useState("");
-  const [status, setStatus] = React.useState<MetricStatus>("草稿");
   const [noEgress, setNoEgress] = React.useState(false);
   const [dimType, setDimType] = React.useState<DimensionType>("enum");
   const [ruleType, setRuleType] =
@@ -188,12 +185,10 @@ export function SemanticCreateModal({
       setSqlExpr("");
       setSynonymsText("");
       setNoEgress(false);
-      setStatus("草稿");
     }
   }, [mode]);
 
   const titles: Record<Exclude<CreateModalMode, null>, string> = {
-    metrics: "新建语义指标定义",
     dimensions: "新建下钻维度",
     business_rules: "新建业务规则",
     golden_sqls: "新建标准问答 (Golden SQL)",
@@ -211,42 +206,7 @@ export function SemanticCreateModal({
       .map((s) => s.trim())
       .filter(Boolean);
 
-    if (mode === "metrics") {
-      const mCode =
-        code.trim().toLowerCase().replace(/[^a-z0-9_]/g, "_") ||
-        `custom_metric_${Date.now().toString().slice(-4)}`;
-      setMetrics((prev) => [
-        {
-          code: mCode,
-          aliases: [],
-          name: name.trim(),
-          domain,
-          domainKey,
-          status,
-          version: "v1.0",
-          noEgress,
-          unit: "万元",
-          table,
-          timeField: "order_date",
-          timeDesc: "新建自定义口径",
-          synonyms: syns,
-          bizDef: desc.trim() || "新建业务指标口径说明",
-          formula: desc.trim() || sqlExpr.trim(),
-          expr: sqlExpr.trim() || "SUM(paid_amt)",
-          defaultFilter: "order_status NOT IN ('test', 'canceled')",
-          dims: ["大区", "城市", "订单日期"],
-          owner: "王明",
-          team: "商业分析组",
-          updatedAt: today,
-          changeNote: "通过语义层工作台新建",
-          confusedWith: [],
-          goldenSqls: [],
-          sampleSeries: [],
-        },
-        ...prev,
-      ]);
-      toast(`已新建指标「${name.trim()}」`);
-    } else if (mode === "dimensions") {
+    if (mode === "dimensions") {
       const dCode =
         code.trim().toLowerCase().replace(/[^a-z0-9_]/g, "_") ||
         `dim_${Date.now().toString().slice(-4)}`;
@@ -377,22 +337,6 @@ export function SemanticCreateModal({
               </select>
             </div>
 
-            {mode === "metrics" && (
-              <div>
-                <label className="mb-1 block text-[12px] font-semibold text-cb-text-2">
-                  认证状态
-                </label>
-                <select
-                  value={status}
-                  onChange={(e) => setStatus(e.target.value as MetricStatus)}
-                  className="w-full rounded-[7px] border border-cb-border-strong bg-cb-surface px-2.5 py-1.5 outline-none"
-                >
-                  <option value="草稿">草稿</option>
-                  <option value="已认证">已认证</option>
-                </select>
-              </div>
-            )}
-
             {mode === "dimensions" && (
               <div>
                 <label className="mb-1 block text-[12px] font-semibold text-cb-text-2">
@@ -447,7 +391,7 @@ export function SemanticCreateModal({
               </>
             )}
 
-            {(mode === "metrics" || mode === "dimensions") && (
+            {mode === "dimensions" && (
               <div className="sm:col-span-2">
                 <label className="mb-1 block text-[12px] font-semibold text-cb-text-2">
                   物理来源表
@@ -514,7 +458,7 @@ export function SemanticCreateModal({
             </div>
           )}
 
-          {(mode === "metrics" || mode === "dimensions") && (
+          {mode === "dimensions" && (
             <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-cb-rose-border bg-cb-rose-bg px-3 py-2 text-[12px] font-semibold text-cb-rose">
               <input
                 type="checkbox"

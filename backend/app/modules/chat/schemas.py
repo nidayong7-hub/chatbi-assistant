@@ -79,8 +79,9 @@ class RecomputeRowItem(BaseModel):
     val: float
     target: float = 0.0
     achievePct: float = 0.0  # noqa: N815
-    yoy: float = 0.0
-    mom: float = 0.0
+    yoy: float | None = 0.0
+    mom: float | None = 0.0
+    share: float | None = None
 
 
 class RecomputeResponse(BaseModel):

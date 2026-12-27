@@ -82,6 +82,11 @@ class Metric(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     code: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    compute_mode: Mapped[str] = mapped_column(String(12), default="sql", server_default="sql")
+    python_config: Mapped[dict[str, Any] | None] = mapped_column(JSONType, nullable=True)
+    history_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONType, default=list, server_default="[]"
+    )
     expression_sql: Mapped[str] = mapped_column(Text, nullable=False)
     agg_type: Mapped[str] = mapped_column(String(32), nullable=False, default="custom")
     unit: Mapped[str | None] = mapped_column(String(32), nullable=True)
@@ -93,6 +98,17 @@ class Metric(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
     embedding: Mapped[list[float] | None] = mapped_column(EmbeddingVector(1536), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+class MetricTrial(Base):
+    """Only a server-generated fingerprint is persisted. Never sample rows or results."""
+
+    __tablename__ = "metric_trials"
+    dataset_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("datasets.id", ondelete="CASCADE"), primary_key=True
+    )
+    code: Mapped[str] = mapped_column(String(64), primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64))
 
 
 class Dimension(Base, UUIDPrimaryKeyMixin, TimestampMixin):

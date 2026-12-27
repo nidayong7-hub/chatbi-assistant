@@ -131,6 +131,9 @@ class SemanticQuerySpec(BaseModel):
     time_range: TimeRangeSpec | None = None
     order_by: list[OrderBySpec] = Field(default_factory=list, max_length=10)
     limit: int = Field(default=100, ge=1, le=10000)
+    top_n: int | None = Field(None, ge=1, le=10000)
+    comparisons: list[Literal["yoy", "mom"]] = Field(default_factory=list, max_length=2)
+    share: bool = False
 
     @field_validator("dataset")
     @classmethod
@@ -149,6 +152,14 @@ class SemanticQuerySpec(BaseModel):
 
     @model_validator(mode="after")
     def _check_non_empty_selection(self) -> SemanticQuerySpec:
+        if (self.comparisons or self.share or self.top_n) and not self.metrics:
+            raise ValueError("BI calculations require metrics")
+        if self.comparisons and (
+            len(set(self.comparisons)) != len(self.comparisons)
+            or not self.time_range
+            or not (self.time_range.relative or (self.time_range.start and self.time_range.end))
+        ):
+            raise ValueError("Comparisons require unique periods and bounded time_range")
         if not self.metrics and not self.dimensions:
             raise ValueError("SemanticQuerySpec must request at least one metric or dimension")
         return self

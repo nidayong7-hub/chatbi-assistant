@@ -9,7 +9,13 @@ import time
 import uuid
 from typing import Any
 
-from app.core.errors import BadRequestError, ForbiddenError, NotFoundError, ServiceUnavailableError
+from app.core.errors import (
+    AppError,
+    BadRequestError,
+    ForbiddenError,
+    NotFoundError,
+    ServiceUnavailableError,
+)
 from app.core.logging import get_request_id
 from app.db.models.audit import QueryTrace, QueryTraceStep
 from app.db.models.chat import ChatMessage, ChatSession
@@ -25,6 +31,7 @@ from app.modules.chat.schemas import (
 )
 from app.modules.nl2sql.compiler import compile_semantic_spec
 from app.modules.nl2sql.contracts import SemanticQuerySpec
+from app.modules.nl2sql.execution import execute_inputs, guard_inputs
 from app.modules.nl2sql.orchestrator import ConnectorResolver
 from app.modules.nl2sql.policy_loader import (
     resolve_dataset_bundle,
@@ -236,14 +243,19 @@ class ChatService:
         comp_ms = max(0, int((time.perf_counter() - t_comp) * 1000))
 
         # Step 2: Mandatory QueryGuardrail (read-only + RLS + CLS + LIMIT)
-        guard_cfg = bundle.build_guard_config(max_rows=spec.limit)
+        guard_cfg = bundle.build_guard_config(max_rows=spec.top_n or spec.limit)
         t_gr = time.perf_counter()
         try:
-            guarded = self._guardrail.validate_and_rewrite(
-                compiled.sql,
-                user_ctx=user_ctx,
-                dataset_cfg=guard_cfg,
-                source_dialect=bundle.dialect,
+            inputs = guard_inputs(compiled, bundle, user_ctx, self._guardrail)
+            guarded = (
+                inputs[0]
+                if inputs
+                else self._guardrail.validate_and_rewrite(
+                    compiled.sql,
+                    user_ctx=user_ctx,
+                    dataset_cfg=guard_cfg,
+                    source_dialect=bundle.dialect,
+                )
             )
             gr_ms = max(0, int((time.perf_counter() - t_gr) * 1000))
         except QueryGuardError as exc:
@@ -293,11 +305,18 @@ class ChatService:
         # Step 3: Execute on read-only datasource connector
         connector = self._connector_resolver(bundle.datasource)
         t_db = time.perf_counter()
+        spans: list[QueryTraceStep] = []
         try:
-            qres = await connector.execute_sync(
-                guarded.guarded_sql,
-                timeout_seconds=min(bundle.datasource.default_timeout_seconds, 30),
-                max_rows=guarded.enforced_limit,
+            qres = (
+                await execute_inputs(
+                    compiled, spec, bundle, connector, inputs, spans, comp_ms + gr_ms
+                )
+                if inputs
+                else await connector.execute_sync(
+                    guarded.guarded_sql,
+                    timeout_seconds=min(bundle.datasource.default_timeout_seconds, 30),
+                    max_rows=guarded.enforced_limit,
+                )
             )
             db_ms = max(0, int((time.perf_counter() - t_db) * 1000))
         except Exception as exc:
@@ -322,11 +341,20 @@ class ChatService:
                 duration_ms=total_ms,
                 llm_call_count=0,
                 is_recompute=True,
-                error_code="QUERY_EXECUTION_FAILED",
+                error_code=exc.code
+                if inputs and isinstance(exc, AppError)
+                else "QUERY_EXECUTION_FAILED",
                 error_message=f"Recompute execution failed ({type(exc).__name__})",
             )
             self._repo.session.add(trace)
+            await self._repo.session.flush()
+            for i, span in enumerate(spans, start=1):
+                span.query_trace_id = trace.id
+                span.step_order = i
+                self._repo.session.add(span)
             await self._repo.commit()
+            if inputs and isinstance(exc, AppError):
+                raise
             raise ServiceUnavailableError(
                 "Query execution failed on target datasource",
                 code="QUERY_EXECUTION_FAILED",
@@ -430,7 +458,7 @@ class ChatService:
                 QueryTraceStep(
                     query_trace_id=trace.id,
                     span_kind="CHAIN",
-                    step_order=4,
+                    step_order=4 + len(spans),
                     name="本地规则摘要生成（0 行明细出网）",
                     stage="summary",
                     status="ok",
@@ -441,6 +469,10 @@ class ChatService:
                 ),
             ]
         )
+        for i, span in enumerate(spans, start=4):
+            span.query_trace_id = trace.id
+            span.step_order = i
+            self._repo.session.add(span)
         await self._repo.commit()
 
         # Project result rows into frontend Track1Row shape
@@ -475,6 +507,13 @@ class ChatService:
         if val_idx is None and metric_code.strip().lower() in lower_cols:
             val_idx = lower_cols.index(metric_code.strip().lower())
 
+        def percentage(row: list[Any], suffix: str) -> float | None:
+            col = f"{metric_code}_{suffix}".lower()
+            if col not in lower_cols:
+                return 0.0
+            value = row[lower_cols.index(col)]
+            return None if value is None else round(_as_float(value) * 100, 2)
+
         projected_rows: list[RecomputeRowItem] = []
         for r in safe_rows:
             name_val = (
@@ -490,11 +529,13 @@ class ChatService:
                     val=num_val,
                     target=0.0,
                     achievePct=0.0,
-                    yoy=0.0,
-                    mom=0.0,
+                    yoy=percentage(r, "yoy"),
+                    mom=percentage(r, "mom"),
+                    share=percentage(r, "share"),
                 )
             )
         total_val = round(sum(item.val for item in projected_rows), 2)
+        yoy_values = [item.yoy for item in projected_rows if item.yoy is not None]
         range_label = (
             spec.time_range.relative
             if spec.time_range and spec.time_range.relative
@@ -515,7 +556,7 @@ class ChatService:
             totalVal=total_val,
             totalTarget=0.0,
             totalAchievePct=0.0,
-            avgYoy=0.0,
+            avgYoy=round(sum(yoy_values) / len(yoy_values), 2) if yoy_values else 0.0,
             trendLabels=[item.name for item in projected_rows[:12]],
             trendValues=[item.val for item in projected_rows[:12]],
             summaryText=summary_text,

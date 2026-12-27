@@ -32,6 +32,7 @@ _SAFE_SPAN_SUMMARY: dict[str, str] = {
     "LLM": "已完成语义查询规划（未发送明细行数据）。",
     "RETRIEVER": "已完成授权语义口径检索与范围裁剪。",
     "GUARDRAIL": "已完成只读安全校验与权限范围应用。",
+    "PYTHON_COMPUTE": "已在隔离环境中完成计算。",
     "DB": "已在只读数据源完成查询并返回结果。",
     "CHAIN": "已完成本地流程处理。",
 }
@@ -40,6 +41,7 @@ _SAFE_SPAN_TITLE: dict[str, str] = {
     "LLM": "语义规划",
     "RETRIEVER": "口径检索",
     "GUARDRAIL": "安全校验",
+    "PYTHON_COMPUTE": "Python 指标计算",
     "DB": "只读查询",
     "CHAIN": "本地处理",
 }

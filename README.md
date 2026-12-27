@@ -19,6 +19,8 @@
 - **Track 1（优先）**：大模型生成强类型 `SemanticQuerySpec` JSON → 由后端编译器确定性生成方言 SQL。
 - **Track 2（兜底）**：在白名单语义视图与受控 schema 上生成 SQL → 经 `sqlglot` AST 安全网关校验与改写后执行。
 
+Track 1 的 Python 指标配置、试跑与认证、TopN、同比环比和占比示例见[单表计算指南](docs/single-table-wave2.md)。
+
 ## 目录结构
 
 ```text

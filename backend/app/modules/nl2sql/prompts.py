@@ -104,7 +104,12 @@ def build_track1_spec_messages(
         "JSON 字段：dataset (string), metrics (string[]), dimensions (string[]), "
         "filters ([{field, op, value}]), "
         "time_range ({column, start?, end?, relative?, granularity?} | null), "
-        "order_by ([{field, direction}]), limit (1..10000)。\n"
+        "order_by ([{field, direction}]), limit (1..10000), top_n (前N名整数), "
+        "comparisons (同比 ['yoy']、环比 ['mom'] 或两者，必须指定完整 time_range)，"
+        "share (占比布尔值，分母为筛选后排名前全部分组之和)。"
+        "时间序列同环比按日或月分组。排序可引用指标编码加 _yoy/_mom/_share。"
+        "Python 指标仅引用编码。"
+        "自由 CTE、复杂子查询、自定义窗口和明细应请求 Track 2。\n"
         '若规范无法准确表达问题，仅输出 {"needs_track2":true,"fallback_reason":"简述能力限制"}。'
         "不得省略条件。优先使用 enum_values 中的存储值，__LOCAL_ 前缀占位值须原样保留。"
         "枚举约束："
@@ -133,7 +138,9 @@ def build_track1_spec_messages(
                 "synonyms": list(m.synonyms_json or []),
             }
             for m in metrics
-            if m.is_active and not m.no_egress
+            if m.is_active
+            and not m.no_egress
+            and (m.compute_mode != "python" or m.status == "certified")
         ],
         "dimensions": _dimension_context(dimensions, restricted_columns or set()),
         "business_rules": [
@@ -185,7 +192,7 @@ def build_track2_sql_messages(
         "metrics_ref": [
             {"code": m.code, "name": m.name, "expression": m.expression_sql}
             for m in metrics
-            if m.is_active and not m.no_egress
+            if m.is_active and not m.no_egress and m.compute_mode != "python"
         ],
         "business_rules": [
             {"title": r.title, "rule_text": r.rule_text} for r in rules if r.is_active

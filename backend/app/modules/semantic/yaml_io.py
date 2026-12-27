@@ -8,7 +8,16 @@ import yaml
 from pydantic import ValidationError
 
 from app.core.errors import BadRequestError, ConflictError, NotFoundError, ValidationDomainError
-from app.db.models.semantic import BusinessRule, Dataset, Dimension, Domain, GoldenSQL, Metric
+from app.db.models.semantic import (
+    BusinessRule,
+    Dataset,
+    Dimension,
+    Domain,
+    GoldenSQL,
+    Metric,
+)
+from app.modules.python_metrics.config import PythonConfig
+from app.modules.python_metrics.governance import check_columns, revoke_trial, snapshot
 from app.modules.semantic.repository import SemanticRepository
 from app.modules.semantic.schemas import (
     SemanticYamlBundle,
@@ -78,6 +87,9 @@ def parse_yaml_bundle(yaml_content: str) -> SemanticYamlBundle:
                     code="YAML_DUPLICATE_CODE",
                 )
             seen_m.add(m.code)
+            if m.python_config:
+                check_columns(m.code, m.python_config, ds.columns)
+                m.status = "draft"
 
         seen_d: set[str] = set()
         for dim in ds.dimensions:
@@ -273,6 +285,9 @@ async def import_yaml_bundle(
             _bump(updated if changed else unchanged, "datasets")
 
         for m_item in ds_item.metrics:
+            config = m_item.python_config.model_dump() if m_item.python_config else None
+            if config and dataset is not None and not dry_run:
+                await revoke_trial(repo.session, dataset, m_item.code)
             metric = (
                 await repo.get_metric_by_dataset_code(dataset.id, m_item.code)
                 if dataset is not None
@@ -288,6 +303,8 @@ async def import_yaml_bundle(
                         name=m_item.name,
                         description=m_item.description,
                         expression_sql=m_item.expression_sql,
+                        compute_mode=m_item.compute_mode,
+                        python_config=config,
                         agg_type=m_item.agg_type,
                         unit=m_item.unit,
                         status=m_item.status,
@@ -300,6 +317,12 @@ async def import_yaml_bundle(
                     repo.add(metric)
             else:
                 changed = False
+                if metric.compute_mode == "python" or config:
+                    changed = metric.status != "draft"
+                    snapshot(metric)
+                    m_item.status = "draft"
+                changed |= _set_if_changed(metric, "compute_mode", m_item.compute_mode)
+                changed |= _set_if_changed(metric, "python_config", config)
                 changed |= _set_if_changed(metric, "name", m_item.name)
                 changed |= _set_if_changed(metric, "description", m_item.description)
                 changed |= _set_if_changed(metric, "expression_sql", m_item.expression_sql)
@@ -502,6 +525,10 @@ async def export_domain_yaml(
                         name=m.name,
                         description=m.description,
                         expression_sql=m.expression_sql,
+                        compute_mode=m.compute_mode,
+                        python_config=PythonConfig.model_validate(m.python_config)
+                        if m.python_config
+                        else None,
                         agg_type=m.agg_type,
                         unit=m.unit,
                         status=m.status,

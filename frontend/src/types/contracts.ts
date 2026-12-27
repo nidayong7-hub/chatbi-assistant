@@ -84,6 +84,9 @@ export interface SemanticQuerySpec {
   filters: SemanticFilter[];
   time_range?: TimeRangeSpec | null;
   order_by: OrderBySpec[];
+  top_n?: number | null;
+  comparisons?: ("yoy" | "mom")[];
+  share?: boolean;
   limit: number;
 }
 
@@ -198,8 +201,9 @@ export interface Track1Row {
   val: number;
   target: number;
   achievePct: number;
-  yoy: number;
-  mom: number;
+  yoy: number | null;
+  mom: number | null;
+  share?: number | null;
 }
 
 export interface RecomputeResponse {
@@ -305,7 +309,7 @@ export type TraceStatus =
   | "disliked"
   | "recompute";
 export type TraceStepStatus = "ok" | "repair" | "blocked" | "error";
-export type SpanKind = "LLM" | "RETRIEVER" | "GUARDRAIL" | "DB" | "CHAIN";
+export type SpanKind = "LLM" | "RETRIEVER" | "GUARDRAIL" | "DB" | "PYTHON_COMPUTE" | "CHAIN";
 export type TraceStepCategory =
   | "prep"
   | "retrieval"
@@ -647,7 +651,40 @@ export interface MetricSamplePoint {
   target: number;
 }
 
+export type Aggregate = "sum" | "avg" | "min" | "max" | "count";
+
+export interface PythonMetricConfig {
+  python_source_type: "custom" | "template";
+  python_template_id?: string | null;
+  scope: "group" | "table";
+  dependencies: string[];
+  pre_aggregate: Record<string, Aggregate>;
+  pre_filter?: string | null;
+  code: string;
+  max_input_rows: number;
+}
+
+export interface MetricDataset {
+  id: string;
+  name: string;
+  source_table: string;
+  source_schema?: string | null;
+  columns_json: { name: string }[];
+}
+
+export interface MetricTrialResult {
+  status: "passed";
+  duration_ms: number;
+  input_rows: number;
+  columns: string[];
+  rows: unknown[][];
+}
+
 export interface SemanticMetric {
+  recordId?: string;
+  datasetId?: string;
+  compute_mode?: "sql" | "python";
+  python_config?: PythonMetricConfig | null;
   code: string;
   aliases: string[];
   name: string;

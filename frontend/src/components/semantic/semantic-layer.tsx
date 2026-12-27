@@ -21,16 +21,16 @@ import { TrustBadge } from "@/components/shared/trust-badge";
 import { Switch } from "@/components/ui/switch";
 import { SqlCodeBlock } from "@/components/shared/sql-viewer";
 import { MetricStatusBadge } from "@/components/shared/metric-quick-popover";
+import { MetricDialog } from "@/components/semantic/metric-dialog";
 import { YamlModal } from "@/components/semantic/yaml-modal";
 import {
   DimensionDetailSheet,
   SemanticCreateModal,
-  type CreateModalMode,
 } from "@/components/semantic/create-modals";
 import { api, getSessionEpoch, isAbortError, USE_MOCK } from "@/lib/api";
 import { formatSafeErrorForUser } from "@/lib/authz";
 import { cn } from "@/lib/utils";
-import type { SemanticDimension, SemanticDomainItem } from "@/types/contracts";
+import type { SemanticMetric, SemanticDimension, SemanticDomainItem } from "@/types/contracts";
 
 type SemanticTab = "metrics" | "dimensions" | "business_rules" | "golden_sqls";
 
@@ -53,7 +53,8 @@ export function SemanticLayer() {
 
   const [tab, setTab] = React.useState<SemanticTab>("metrics");
   const [yamlOpen, setYamlOpen] = React.useState(false);
-  const [createMode, setCreateMode] = React.useState<CreateModalMode>(null);
+  const [editing, setEditing] = React.useState<SemanticMetric | null>(null);
+  const [createMode, setCreateMode] = React.useState<SemanticTab | null>(null);
   const [detailDim, setDetailDim] = React.useState<SemanticDimension | null>(
     null
   );
@@ -522,8 +523,8 @@ export function SemanticLayer() {
                   <tbody>
                     {filteredMetrics.map((m) => (
                       <tr
-                        key={m.code}
-                        onClick={() => openMetricDrawer(m.code)}
+                        key={m.recordId ?? m.code}
+                        onClick={() => openMetricDrawer(m.recordId ?? m.code)}
                         className={cn(
                           "cursor-pointer border-t border-slate-100 transition hover:bg-[#F5F9FF]",
                           m.status === "已废弃" && "opacity-70"
@@ -546,6 +547,7 @@ export function SemanticLayer() {
                         <td className="px-3 py-2.5">
                           <div className="flex flex-wrap gap-1">
                             <MetricStatusBadge status={m.status} />
+                            {m.compute_mode === "python" && <TrustBadge variant="indigo">Python</TrustBadge>}
                             {m.noEgress && (
                               <TrustBadge variant="rose">no_egress</TrustBadge>
                             )}
@@ -577,7 +579,11 @@ export function SemanticLayer() {
                             {m.table}
                           </button>
                         </td>
-                        <td className="px-3 py-2.5 text-right">
+                        <td className="whitespace-nowrap px-3 py-2.5 text-right">
+                          <Button size="xs" variant="outline" className="mr-1.5"
+                            onClick={(e) => { e.stopPropagation(); setEditing(m); setCreateMode("metrics"); }}>
+                            编辑
+                          </Button>
                           <Button
                             variant="outline"
                             size="xs"
@@ -1185,10 +1191,16 @@ export function SemanticLayer() {
         dimension={detailDim}
         onClose={() => setDetailDim(null)}
       />
-      <SemanticCreateModal
-        mode={createMode}
-        onClose={() => setCreateMode(null)}
-      />
+      {createMode === "metrics" ? (
+        <MetricDialog
+          metric={editing}
+          domain={domains.find((d) => d.code === activeDomainCode)}
+          onClose={() => { setEditing(null); setCreateMode(null); }}
+          onSaved={() => void loadSemanticWorkspace(activeDomainCode)}
+        />
+      ) : (
+        <SemanticCreateModal mode={createMode} onClose={() => setCreateMode(null)} />
+      )}
     </div>
   );
 }

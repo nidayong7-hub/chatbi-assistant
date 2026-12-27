@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db_session
 from app.modules.auth.dependencies import get_current_user_context, require_roles
+from app.modules.datasources.resolver import ConnectorResolver, get_connector_resolver
 from app.modules.query_guard.contracts import UserSecurityContext
 from app.modules.semantic.repository import SemanticRepository
 from app.modules.semantic.schemas import (
@@ -34,6 +35,8 @@ from app.modules.semantic.schemas import (
     MetricCreate,
     MetricResponse,
     MetricStatusUpdate,
+    MetricTrialRequest,
+    MetricTrialResult,
     MetricUpdate,
     SemanticSearchRequest,
     SemanticSearchResponse,
@@ -44,6 +47,7 @@ from app.modules.semantic.schemas import (
 )
 from app.modules.semantic.seed import seed_sales_demo_pack
 from app.modules.semantic.service import SemanticService
+from app.modules.semantic.trials import trial
 
 router = APIRouter(prefix="/semantic", tags=["semantic"])
 
@@ -183,6 +187,16 @@ async def list_metrics(
         ctx, domain_id=domain_id, dataset_id=dataset_id, status=metric_status
     )
     return [MetricResponse.model_validate(r) for r in rows]
+
+
+@router.post("/metrics/trial", response_model=MetricTrialResult)
+async def trial_metric(
+    payload: MetricTrialRequest,
+    ctx: UserSecurityContext = Depends(get_current_user_context),
+    session: AsyncSession = Depends(get_db_session),
+    resolver: ConnectorResolver = Depends(get_connector_resolver),
+) -> MetricTrialResult:
+    return await trial(payload, ctx, session, resolver)
 
 
 @router.post("/metrics", response_model=MetricResponse, status_code=status.HTTP_201_CREATED)

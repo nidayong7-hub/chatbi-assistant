@@ -19,6 +19,12 @@ from app.db.models.semantic import (
 from app.modules.python_metrics.config import PythonConfig
 from app.modules.python_metrics.governance import check_columns, revoke_trial, snapshot
 from app.modules.semantic.dimensions import options, reset_index, validate_options
+from app.modules.semantic.embeddings import (
+    invalidate_dataset_embeddings,
+    invalidate_domain_embeddings,
+    invalidate_entity_embeddings,
+    mark_entity_stale,
+)
 from app.modules.semantic.repository import SemanticRepository
 from app.modules.semantic.schemas import (
     DimensionMetadata,
@@ -225,6 +231,8 @@ async def import_yaml_bundle(
         changed |= _set_if_changed(domain, "egress_dlp_level", bundle.domain.egress_dlp_level)
         changed |= _set_if_changed(domain, "no_egress", bundle.domain.no_egress)
         changed |= _set_if_changed(domain, "is_active", bundle.domain.is_active)
+        if changed and not dry_run and (not domain.is_active or domain.no_egress):
+            await invalidate_domain_embeddings(repo.session, domain_id=domain.id)
         _bump(updated if changed else unchanged, "domain")
 
     # 2. Upsert Datasets + nested Metrics / Dimensions / GoldenSQLs
@@ -294,6 +302,13 @@ async def import_yaml_bundle(
             changed |= _set_if_changed(dataset, "no_egress", ds_item.no_egress)
             changed |= _set_if_changed(dataset, "columns_json", ds_item.columns)
             changed |= _set_if_changed(dataset, "is_active", ds_item.is_active)
+            if changed and not dry_run:
+                if not dataset.is_active or dataset.no_egress:
+                    await invalidate_dataset_embeddings(repo.session, dataset_id=dataset.id)
+                else:
+                    await mark_entity_stale(
+                        repo.session, entity_type="dataset", entity_id=dataset.id
+                    )
             _bump(updated if changed else unchanged, "datasets")
 
         for m_item in ds_item.metrics:
@@ -346,6 +361,19 @@ async def import_yaml_bundle(
                 changed |= _set_if_changed(metric, "synonyms_json", m_item.synonyms)
                 changed |= _set_if_changed(metric, "metadata_json", m_item.metadata)
                 changed |= _set_if_changed(metric, "is_active", m_item.is_active)
+                if changed and not dry_run:
+                    if (
+                        not metric.is_active
+                        or metric.no_egress
+                        or (metric.compute_mode == "python" and metric.status != "certified")
+                    ):
+                        await invalidate_entity_embeddings(
+                            repo.session, entity_type="metric", entity_id=metric.id
+                        )
+                    else:
+                        await mark_entity_stale(
+                            repo.session, entity_type="metric", entity_id=metric.id
+                        )
                 _bump(updated if changed else unchanged, "metrics")
 
         for dim_item in ds_item.dimensions:
@@ -417,6 +445,15 @@ async def import_yaml_bundle(
                 changed |= _set_if_changed(dim, "synonyms_json", dim_item.synonyms)
                 changed |= _set_if_changed(dim, "metadata_json", dim_item.metadata)
                 changed |= _set_if_changed(dim, "is_active", dim_item.is_active)
+                if changed and not dry_run:
+                    if not dim.is_active or dim.no_egress or dim.is_sensitive:
+                        await invalidate_entity_embeddings(
+                            repo.session, entity_type="dimension", entity_id=dim.id
+                        )
+                    else:
+                        await mark_entity_stale(
+                            repo.session, entity_type="dimension", entity_id=dim.id
+                        )
                 _bump(updated if changed else unchanged, "dimensions")
 
         for g_item in ds_item.golden_sqls:
@@ -461,6 +498,20 @@ async def import_yaml_bundle(
                 changed |= _set_if_changed(gs, "source", g_item.source)
                 changed |= _set_if_changed(gs, "status", g_item.status)
                 changed |= _set_if_changed(gs, "is_verified", g_item.is_verified)
+                if changed and not dry_run:
+                    if not gs.is_verified or str(gs.status).casefold() in {
+                        "draft",
+                        "pending_review",
+                        "deprecated",
+                        "rejected",
+                    }:
+                        await invalidate_entity_embeddings(
+                            repo.session, entity_type="golden_sql", entity_id=gs.id
+                        )
+                    else:
+                        await mark_entity_stale(
+                            repo.session, entity_type="golden_sql", entity_id=gs.id
+                        )
                 _bump(updated if changed else unchanged, "golden_sqls")
 
     # 3. Upsert BusinessRules
@@ -506,6 +557,15 @@ async def import_yaml_bundle(
             changed |= _set_if_changed(rule, "metadata_json", r_item.metadata)
             changed |= _set_if_changed(rule, "priority", r_item.priority)
             changed |= _set_if_changed(rule, "is_active", r_item.is_active)
+            if changed and not dry_run:
+                if not rule.is_active:
+                    await invalidate_entity_embeddings(
+                        repo.session, entity_type="business_rule", entity_id=rule.id
+                    )
+                else:
+                    await mark_entity_stale(
+                        repo.session, entity_type="business_rule", entity_id=rule.id
+                    )
             _bump(updated if changed else unchanged, "business_rules")
 
     if not dry_run:

@@ -13,6 +13,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 AppEnv = Literal["development", "test", "staging", "production"]
 SameSitePolicy = Literal["lax", "strict", "none"]
 EgressMode = Literal["strict", "summary", "approved"]
+EmbeddingProviderName = Literal[
+    "disabled",
+    "local_openai_compatible",
+    "ollama",
+    "siliconflow",
+    "openai_compatible",
+]
 
 _PLACEHOLDER_PREFIX = "replace_with_"
 
@@ -85,6 +92,32 @@ class Settings(BaseSettings):
     llm_model_sql: str = ""
     llm_model_summary: str = ""
     llm_request_timeout_seconds: int = Field(default=60, ge=5, le=300)
+
+    # Local-first configurable Embedding service (isolated from LLM credentials & legacy 1536)
+    embedding_provider: EmbeddingProviderName = "disabled"
+    embedding_api_base_url: str = ""
+    embedding_api_key: str = ""
+    # Dedicated backend-only credential for SiliconFlow; never falls back to LLM_API_KEY
+    siliconflow_api_key: str = ""
+    embedding_model: str = ""
+    embedding_model_version: str = "v1"
+    embedding_dim: int = Field(default=1024, ge=1, le=8192)
+    embedding_send_dimensions_param: bool = True
+    # Fail-closed: external embedding endpoints are blocked unless explicitly authorized
+    embedding_allow_external: bool = False
+    embedding_allowed_local_hosts: list[str] = Field(
+        default_factory=lambda: ["localhost", "127.0.0.1", "::1"]
+    )
+    embedding_timeout_seconds: float = Field(default=10.0, gt=0.1, le=120.0)
+    embedding_batch_size: int = Field(default=32, ge=1, le=256)
+    embedding_max_retries: int = Field(default=1, ge=0, le=3)
+
+    # Bounded LLM-assisted table selection (only for complex, close-score compliant candidates)
+    table_selector_llm_enabled: bool = True
+    table_selector_llm_margin: float = Field(default=0.10, ge=0.0, le=0.5)
+    table_selector_llm_min_score: float = Field(default=0.15, ge=0.0, le=1.0)
+    table_selector_llm_max_candidates: int = Field(default=5, ge=2, le=10)
+    table_selector_llm_min_confidence: float = Field(default=0.70, ge=0.5, le=1.0)
 
     @field_validator("refresh_cookie_domain", mode="before")
     @classmethod

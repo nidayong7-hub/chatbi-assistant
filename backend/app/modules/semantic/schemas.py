@@ -594,11 +594,37 @@ class SemanticSearchHit(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class RetrievalChannelDiagnostic(BaseModel):
+    """Per-channel observability metadata (NEVER contains raw vectors or API keys)."""
+
+    channel: Literal["keyword", "fuzzy", "vector"]
+    engine: str
+    invoked: bool = False
+    status: Literal["ok", "skipped", "fallback", "error"] = "skipped"
+    latency_ms: int = 0
+    hit_count: int = 0
+    error_code: str | None = None
+    reason: str | None = None
+    model_name: str | None = None
+    model_version: str | None = None
+    dimension: int | None = None
+    index_coverage: float | None = None
+    indexed_count: int | None = None
+    eligible_count: int | None = None
+
+
 class SemanticSearchResponse(BaseModel):
     query: str
     backend: str
     hits: list[SemanticSearchHit]
     total: int
+    vector_status: Literal["used", "fallback_text", "skipped", "legacy_param"] = "skipped"
+    degradation_reason: str | None = None
+    degradation_message: str | None = None
+    vector_profile: dict[str, Any] | None = None
+    channels: list[RetrievalChannelDiagnostic] = Field(default_factory=list)
+    fusion_summary: dict[str, Any] = Field(default_factory=dict)
+    filter_stats: dict[str, int] = Field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------

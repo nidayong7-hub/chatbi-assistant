@@ -353,6 +353,42 @@ export interface TraceSpanRetrieverMatch {
   code?: string;
   matchSource?: string;
   matchReason?: string;
+  channelScores?: Record<string, number>;
+  channelRanks?: Record<string, number>;
+  rrfScore?: number;
+  rrfNorm?: number;
+  rrfContributions?: Record<string, number>;
+  rerankDelta?: number;
+  rerankReasons?: string[];
+}
+
+export interface TraceSpanRetrievalChannel {
+  channel: string;
+  engine: string;
+  invoked: boolean;
+  status: string;
+  latencyMs: number;
+  hitCount: number;
+  errorCode?: string | null;
+  reason?: string | null;
+  modelName?: string | null;
+  modelVersion?: string | null;
+  dimension?: number | null;
+  indexCoverage?: number | null;
+  indexedCount?: number | null;
+  eligibleCount?: number | null;
+}
+
+export interface TraceSpanFusionSummary {
+  method: string;
+  rrfK?: number;
+  weights?: Record<string, number>;
+  activeChannels?: string[];
+  preDedup?: number;
+  postDedup?: number;
+  rerankedCount?: number;
+  finalHits?: number;
+  fusionLatencyMs?: number;
 }
 
 export interface TraceSpanRetrieverMeta {
@@ -363,6 +399,25 @@ export interface TraceSpanRetrieverMeta {
   entities: string[];
   perTypeCounts?: Record<string, number>;
   filteredOutSummary?: Record<string, number>;
+  vectorStatus?: string;
+  degradationReason?: string | null;
+  degradationMessage?: string | null;
+  vectorProfile?: Record<string, unknown> | null;
+  channels?: TraceSpanRetrievalChannel[];
+  fusionSummary?: TraceSpanFusionSummary | null;
+}
+
+export interface TraceSpanLLMAssistMeta {
+  triggered: boolean;
+  triggerReason?: string | null;
+  skippedReason?: string | null;
+  allowedCandidates: string[];
+  decision?: string | null;
+  selectedCode?: string | null;
+  confidence?: number | null;
+  reason?: string | null;
+  validationPassed?: boolean | null;
+  rejectedReason?: string | null;
 }
 
 export interface TraceSpanCandidateScore {
@@ -395,6 +450,7 @@ export interface TraceSpanSelectionMeta {
   candidates: TraceSpanCandidateScore[];
   clarificationReason?: string | null;
   notes?: string[];
+  llmAssist?: TraceSpanLLMAssistMeta | null;
 }
 
 export interface TraceSpanContextDecision {

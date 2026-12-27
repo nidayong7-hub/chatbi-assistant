@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import Settings
 from app.core.errors import AppError, BadRequestError, ForbiddenError, ServiceUnavailableError
 from app.core.logging import get_request_id, redact_text
 from app.db.models.audit import LLMEgressAudit, QueryTrace, QueryTraceStep
@@ -63,12 +64,17 @@ from app.modules.nl2sql.policy_loader import (
 from app.modules.nl2sql.prompts import (
     build_repair_messages,
     build_rewrite_messages,
+    build_table_selection_messages,
     build_track1_spec_messages,
     build_track2_sql_messages,
 )
 from app.modules.nl2sql.summarizer import generate_local_summary, recommend_chart_spec
 from app.modules.nl2sql.switch import alternatives
-from app.modules.nl2sql.table_selector import load_authorized_datasources, select_candidate_table
+from app.modules.nl2sql.table_selector import (
+    TableSelectionLLMOutput,
+    load_authorized_datasources,
+    select_candidate_table,
+)
 from app.modules.nl2sql.value_linker import link_filter_values, local_literals, mask_literals
 from app.modules.query_guard import (
     QueryGuardError,
@@ -77,6 +83,7 @@ from app.modules.query_guard import (
 )
 from app.modules.semantic.authz import allowed_domain_filter
 from app.modules.semantic.dimensions import normalize as normalize_term
+from app.modules.semantic.embeddings.provider import EmbeddingProvider
 from app.modules.semantic.retrieval import hybrid_search
 from app.modules.semantic.schemas import SearchEntityType, SemanticSearchHit, SemanticSearchRequest
 
@@ -520,6 +527,8 @@ class NL2SQLOrchestrator:
         guardrail: SqlGlotQueryGuardrail | None = None,
         llm_configured: bool = False,
         sql_model: str = "",
+        settings: Settings | None = None,
+        embedding_provider: EmbeddingProvider | None = None,
     ) -> None:
         self._session = session
         self._connector_resolver = connector_resolver
@@ -527,6 +536,8 @@ class NL2SQLOrchestrator:
         self._guardrail = guardrail or SqlGlotQueryGuardrail()
         self._llm_configured = llm_configured
         self._sql_model = sql_model
+        self._settings = settings
+        self._embedding_provider = embedding_provider
 
     async def _next_step_order(self, trace_id: uuid.UUID) -> int:
         val = (
@@ -867,6 +878,9 @@ class NL2SQLOrchestrator:
                 allowed_datasource_ids=allowed_ds_ids,
                 per_type_limits=per_type_limits,
                 filter_stats=search_filter_stats,
+                settings=self._settings,
+                embedding_provider=self._embedding_provider,
+                query_no_egress=bool(domain_obj and domain_obj.no_egress),
             )
             hits = search_resp.hits
             metric_hits = [h for h in hits if h.entity_type == "metric"]
@@ -884,6 +898,81 @@ class NL2SQLOrchestrator:
                     datasource_id=datasource_id,
                     allowed_datasource_ids=allowed_ds_ids,
                 )
+
+            selector_llm_records: list[tuple[GatewayResult, int]] = []
+            selector_enabled = (
+                bool(self._settings.table_selector_llm_enabled)
+                if self._settings is not None
+                else True
+            )
+            selector_margin = (
+                float(self._settings.table_selector_llm_margin)
+                if self._settings is not None
+                else 0.10
+            )
+            selector_min_score = (
+                float(self._settings.table_selector_llm_min_score)
+                if self._settings is not None
+                else 0.15
+            )
+            selector_max_cands = (
+                int(self._settings.table_selector_llm_max_candidates)
+                if self._settings is not None
+                else 5
+            )
+            selector_min_conf = (
+                float(self._settings.table_selector_llm_min_confidence)
+                if self._settings is not None
+                else 0.70
+            )
+
+            async def _llm_select_callback(
+                cand_summaries: list[dict[str, Any]],
+                signals_dict: dict[str, Any],
+                ref_tables: list[str],
+                eff_dlp: str,
+                cand_dom_ids: list[uuid.UUID],
+                cand_ds_ids: list[uuid.UUID],
+            ) -> tuple[TableSelectionLLMOutput | None, str | None, str | None]:
+                nonlocal calls_used
+                if (
+                    self._llm is None
+                    or not self._llm_configured
+                    or calls_used >= MAX_LLM_CALLS_PER_ASK
+                ):
+                    return None, "LLM_UNAVAILABLE_OR_BUDGET", "模型不可用或调用预算已用尽"
+                sel_t0 = _offset()
+                calls_used += 1
+                safe_dlp: DlpLevel = (
+                    eff_dlp  # type: ignore[assignment]
+                    if eff_dlp in ("L1", "L2", "L3")
+                    else "L1"
+                )
+                sel_msgs = build_table_selection_messages(
+                    question=rewritten_question[:500],
+                    candidates=cand_summaries,
+                    signals=signals_dict,
+                )
+                try:
+                    sel_out, sel_gw = await self._llm.structured_json(
+                        response_model=TableSelectionLLMOutput,
+                        messages=sel_msgs,
+                        dlp_level=safe_dlp,
+                        domain_id=cand_dom_ids[0] if len(cand_dom_ids) == 1 else None,
+                        dataset_id=cand_ds_ids[0] if len(cand_ds_ids) == 1 else None,
+                        referenced_tables=ref_tables,
+                        metadata={"content_kind": "schema"},
+                        user_id=user_ctx.user_id,
+                        query_trace_id=trace.id,
+                        stage="table_selection_llm",
+                        step_name="受限大模型辅助选表（仅候选范围）",
+                        request_id=req_id,
+                        max_retries=0,
+                    )
+                except (EgressBlockedError, LLMProviderError, ServiceUnavailableError) as exc:
+                    return None, exc.code, redact_text(exc.detail)
+                selector_llm_records.append((sel_gw, sel_t0))
+                return sel_out, None, None
 
             selection = await select_candidate_table(
                 self._session,
@@ -905,6 +994,16 @@ class NL2SQLOrchestrator:
                 ),
                 clarification_selected=clarification_selected,
                 ds_filter_stats=ds_filter_stats,
+                llm_assist_enabled=bool(
+                    selector_enabled and self._llm is not None and self._llm_configured
+                ),
+                llm_assist_margin=selector_margin,
+                llm_assist_min_score=selector_min_score,
+                llm_assist_max_candidates=selector_max_cands,
+                llm_assist_min_confidence=selector_min_conf,
+                llm_selector_callback=_llm_select_callback
+                if (selector_enabled and self._llm is not None and self._llm_configured)
+                else None,
             )
             bundle = selection.selected_bundle
             s2_dur = max(1, _offset() - s2_start)
@@ -928,17 +1027,47 @@ class NL2SQLOrchestrator:
                     ]
                 )
             )
+            combined_filter_stats = dict(selection.filtered_out_summary)
+            for fk, fv in (search_resp.filter_stats or {}).items():
+                combined_filter_stats.setdefault(fk, fv)
+            channels_payload = [c.model_dump(mode="json") for c in search_resp.channels]
+            matches_payload = [
+                {
+                    "type": h.entity_type,
+                    "code": h.code,
+                    "name": "[敏感维度]"
+                    if (h.entity_type == "dimension" and h.metadata.get("is_sensitive"))
+                    else h.name,
+                    "score": h.score,
+                    "match_source": h.match_source,
+                    "match_reason": h.metadata.get("match_reason"),
+                    "channel_scores": h.metadata.get("channel_scores"),
+                    "channel_ranks": h.metadata.get("channel_ranks"),
+                    "rrf_score": h.metadata.get("rrf_score"),
+                    "rrf_norm": h.metadata.get("rrf_norm"),
+                    "rrf_contributions": h.metadata.get("rrf_contributions"),
+                    "rerank_delta": h.metadata.get("rerank_delta"),
+                    "rerank_reasons": h.metadata.get("rerank_reasons"),
+                }
+                for h in hits[:16]
+            ]
+            degrade_suffix = (
+                f" · degrade={search_resp.degradation_reason}"
+                if search_resp.degradation_reason
+                else ""
+            )
             ret_step = await self._add_step(
                 trace.id,
                 parent_step_id=root_step.id,
                 span_kind="RETRIEVER",
-                name="混合语义检索（分类型召回与归集）",
+                name="混合语义检索（三路召回与 RRF 融合）",
                 stage="retrieve",
                 status="ok",
                 start_offset_ms=s2_start,
                 duration_ms=s2_dur,
                 summary=(
-                    f"backend={search_resp.backend} · hits={len(hits)} "
+                    f"backend={search_resp.backend} · vec={search_resp.vector_status}"
+                    f"{degrade_suffix} · hits={len(hits)} "
                     f"(T={len(dataset_hits)}, M={len(metric_hits)}, D={len(dim_hits)}, "
                     f"R={len(rule_hits)}, G={len(golden_hits)})"
                 ),
@@ -948,32 +1077,29 @@ class NL2SQLOrchestrator:
                     "datasource_id": str(datasource_id) if datasource_id else None,
                     "per_type_limits": dict(per_type_limits),
                     "open_entity_candidate_count": len(open_entity_ds_ids),
+                    "query_no_egress": bool(domain_obj and domain_obj.no_egress),
                 }
                 if include_dev
                 else None,
                 output_payload={
                     "backend": search_resp.backend,
+                    "vector_status": search_resp.vector_status,
+                    "degradation_reason": search_resp.degradation_reason,
+                    "degradation_message": search_resp.degradation_message,
+                    "vector_profile": search_resp.vector_profile,
+                    "channels": channels_payload,
+                    "fusion_summary": search_resp.fusion_summary,
                     "per_type_counts": per_type_counts,
                     "visible_tables": visible_tables,
-                    "filtered_out_summary": selection.filtered_out_summary,
-                    "matches": [
-                        {
-                            "type": h.entity_type,
-                            "code": h.code,
-                            "name": "[敏感维度]"
-                            if (h.entity_type == "dimension" and h.metadata.get("is_sensitive"))
-                            else h.name,
-                            "score": h.score,
-                            "match_source": h.match_source,
-                            "match_reason": h.metadata.get("match_reason"),
-                        }
-                        for h in hits[:16]
-                    ],
+                    "filtered_out_summary": combined_filter_stats,
+                    "matches": matches_payload,
                 }
                 if include_dev
                 else None,
                 attributes={
                     "backend": search_resp.backend,
+                    "vector_status": search_resp.vector_status,
+                    "degradation_reason": search_resp.degradation_reason,
                     "total_hits": len(hits),
                     "per_type_counts": per_type_counts,
                     "candidate_count": len(selection.candidates),
@@ -983,17 +1109,105 @@ class NL2SQLOrchestrator:
                 step_id=ret_step.id,
                 num=step_num,
                 span_kind="RETRIEVER",
-                name="权限裁剪与语义检索",
+                name="权限裁剪与混合检索",
                 category="retrieval",
                 start_ms=s2_start,
                 dur_ms=s2_dur,
                 status="ok",
                 summary=(
-                    f"命中 {len(hits)} 条授权语义资产（候选表 {len(selection.candidates)} 张）"
+                    f"命中 {len(hits)} 条授权语义资产（vec={search_resp.vector_status}"
+                    f"{degrade_suffix}）"
                     if include_dev
                     else "已完成授权语义口径检索与范围裁剪。"
                 ),
                 include_dev=include_dev,
+            )
+
+            # Nested per-channel retrieval child spans + RRF fusion span
+            ch_offset = s2_start + int(search_resp.fusion_summary.get("prep_latency_ms") or 0)
+            ch_labels = {
+                "keyword": "关键词召回通道",
+                "fuzzy": "模糊文本召回通道",
+                "vector": "向量语义召回通道",
+            }
+            for ch in search_resp.channels:
+                step_num += 1
+                ch_dict = ch.model_dump(mode="json")
+                ch_span_status = "error" if ch.status == "error" else "ok"
+                ch_summary = (
+                    f"engine={ch.engine} · status={ch.status} · hits={ch.hit_count} · "
+                    f"{ch.latency_ms}ms" + (f" · {ch.error_code}" if ch.error_code else "")
+                )
+                await self._add_step(
+                    trace.id,
+                    parent_step_id=ret_step.id,
+                    span_kind="RETRIEVER",
+                    name=ch_labels.get(ch.channel, f"{ch.channel} 召回"),
+                    stage="retrieve_channel",
+                    status=ch_span_status,
+                    start_offset_ms=ch_offset,
+                    duration_ms=max(1, ch.latency_ms),
+                    summary=ch_summary,
+                    error_code=ch.error_code if ch.status == "error" else None,
+                    error_message=ch.reason if ch.status == "error" else None,
+                    input_payload={
+                        "channel": ch.channel,
+                        "engine": ch.engine,
+                        "invoked": ch.invoked,
+                        "model_name": ch.model_name,
+                        "model_version": ch.model_version,
+                        "dimension": ch.dimension,
+                    }
+                    if include_dev
+                    else None,
+                    output_payload=ch_dict if include_dev else None,
+                    attributes={
+                        "channel": ch.channel,
+                        "engine": ch.engine,
+                        "invoked": ch.invoked,
+                        "channel_status": ch.status,
+                        "hit_count": ch.hit_count,
+                        "degradation_reason": ch.error_code,
+                    },
+                )
+                ch_offset += ch.latency_ms
+
+            step_num += 1
+            fs_sum = search_resp.fusion_summary
+            await self._add_step(
+                trace.id,
+                parent_step_id=ret_step.id,
+                span_kind="CHAIN",
+                name="RRF 去重融合与业务重排",
+                stage="retrieve_fusion",
+                status="ok",
+                start_offset_ms=ch_offset,
+                duration_ms=max(1, int(fs_sum.get("fusion_latency_ms") or 0)),
+                summary=(
+                    f"method=rrf(k={fs_sum.get('rrf_k', 60)}) · "
+                    f"dedup={fs_sum.get('pre_dedup', 0)}->{fs_sum.get('post_dedup', 0)} · "
+                    f"reranked={fs_sum.get('reranked_count', 0)}"
+                ),
+                input_payload={
+                    "active_channels": fs_sum.get("active_channels", []),
+                    "weights": fs_sum.get("weights", {}),
+                    "channel_floors": fs_sum.get("channel_floors", {}),
+                }
+                if include_dev
+                else None,
+                output_payload={
+                    "fusion_summary": fs_sum,
+                    "matches": matches_payload,
+                }
+                if include_dev
+                else None,
+                attributes={
+                    "method": "rrf",
+                    "rrf_k": fs_sum.get("rrf_k", 60),
+                    "pre_dedup": fs_sum.get("pre_dedup", 0),
+                    "post_dedup": fs_sum.get("post_dedup", 0),
+                    "reranked_count": fs_sum.get("reranked_count", 0),
+                },
             )
 
             # Nested table selection decision & candidate breakdown span
@@ -1012,6 +1226,7 @@ class NL2SQLOrchestrator:
                     f"branch={selection.branch} · "
                     f"selected={bundle.dataset.code if bundle else 'none'} · "
                     f"candidates={len(selection.candidates)}"
+                    + (" · llm_assist=triggered" if selection.llm_assist.triggered else "")
                 ),
                 input_payload={
                     "has_anchored_table": bool(anchored_table),
@@ -1028,8 +1243,14 @@ class NL2SQLOrchestrator:
                     "branch": selection.branch,
                     "candidate_count": len(selection.candidates),
                     "clarification_reason": selection.clarification_reason,
+                    "llm_assist_triggered": selection.llm_assist.triggered,
+                    "llm_assist_skipped_reason": selection.llm_assist.skipped_reason,
                 },
             )
+            for sel_gw, sel_t0 in selector_llm_records:
+                await self._enrich_llm_step(
+                    sel_gw, start_offset_ms=sel_t0, parent_step_id=sel_step.id
+                )
             yield _step_event(
                 step_id=sel_step.id,
                 num=step_num,

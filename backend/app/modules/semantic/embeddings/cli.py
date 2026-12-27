@@ -1,0 +1,108 @@
+"""Manual CLI for inspecting and syncing isolated semantic embedding indexes.
+
+Usage:
+  python -m app.modules.semantic.embeddings.cli status
+  python -m app.modules.semantic.embeddings.cli sync --mode incremental --dry-run
+  python -m app.modules.semantic.embeddings.cli sync --mode build
+  python -m app.modules.semantic.embeddings.cli sync --mode rebuild --deactivate-others
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+import uuid
+
+from sqlalchemy import select
+
+from app.core.config import get_settings
+from app.db.models.semantic import Domain
+from app.db.session import dispose_db, get_session_factory, init_db
+from app.modules.semantic.embeddings.indexer import (
+    SemanticEmbeddingIndexer,
+    SyncMode,
+    get_embedding_index_status,
+)
+from app.modules.semantic.embeddings.provider import resolve_embedding_provider
+
+
+async def _run(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    init_db(settings)
+    try:
+        async with get_session_factory()() as session:
+            domain_id: uuid.UUID | None = None
+            if getattr(args, "domain", None):
+                dom = (
+                    await session.execute(select(Domain).where(Domain.code == args.domain))
+                ).scalar_one_or_none()
+                if dom is None:
+                    print(json.dumps({"error": f"domain '{args.domain}' not found"}))
+                    return 2
+                domain_id = dom.id
+
+            if args.command == "status":
+                status_payload = await get_embedding_index_status(
+                    session, settings, domain_id=domain_id
+                )
+                print(json.dumps(status_payload, ensure_ascii=False, indent=2))
+                return 0
+
+            _profile, provider, err_code, err_reason = resolve_embedding_provider(settings)
+            if provider is None:
+                print(
+                    json.dumps(
+                        {
+                            "status": "not_configured",
+                            "error_code": err_code,
+                            "error_reason": err_reason,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 1
+
+            indexer = SemanticEmbeddingIndexer(session=session, provider=provider)
+            mode: SyncMode = args.mode
+            report = await indexer.sync(
+                mode=mode,
+                domain_id=domain_id,
+                dry_run=args.dry_run,
+                deactivate_other_profiles=args.deactivate_others,
+            )
+            print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+            return 0 if report.failed_count == 0 else 1
+    finally:
+        await dispose_db()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Manage isolated semantic embedding indexes")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_status = sub.add_parser("status", help="Show embedding configuration & index readiness")
+    p_status.add_argument("--domain", type=str, default=None, help="Filter by domain code")
+
+    p_sync = sub.add_parser("sync", help="Run initial build, incremental sync, or rebuild")
+    p_sync.add_argument(
+        "--mode",
+        choices=["incremental", "build", "rebuild"],
+        default="incremental",
+    )
+    p_sync.add_argument("--domain", type=str, default=None, help="Limit to a single domain code")
+    p_sync.add_argument("--dry-run", action="store_true", help="Preview counts without calling API")
+    p_sync.add_argument(
+        "--deactivate-others",
+        action="store_true",
+        help="Mark other (model, version, dim) profiles inactive after rebuild",
+    )
+
+    args = parser.parse_args()
+    sys.exit(asyncio.run(_run(args)))
+
+
+if __name__ == "__main__":
+    main()

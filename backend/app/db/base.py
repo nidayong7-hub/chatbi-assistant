@@ -24,9 +24,10 @@ NAMING_CONVENTION: dict[str, str] = {
 JSONType: JSON = JSON().with_variant(JSONB(), "postgresql")
 
 
-def EmbeddingVector(dim: int = 1536) -> TypeEngine[Any]:  # noqa: N802
-    """Native pgvector Vector(dim) on PostgreSQL (with cosine_distance), JSON on SQLite."""
-    return Vector(dim).with_variant(JSON(), "sqlite")
+def EmbeddingVector(dim: int | None = 1536) -> TypeEngine[Any]:  # noqa: N802
+    """Native pgvector Vector(dim or untyped) on PostgreSQL, JSON on SQLite."""
+    vec_type = Vector() if dim is None else Vector(dim)
+    return vec_type.with_variant(JSON(), "sqlite")
 
 
 class Base(DeclarativeBase):

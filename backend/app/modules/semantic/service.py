@@ -6,10 +6,14 @@ import uuid
 from typing import Literal
 
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from app.core.config import Settings
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
+from app.db.models.datasources import DataSource
 from app.db.models.semantic import BusinessRule, Dataset, Dimension, Domain, GoldenSQL, Metric
+from app.modules.datasources.service import can_access_datasource
 from app.modules.python_metrics.config import PythonConfig
 from app.modules.python_metrics.governance import (
     check_columns,
@@ -25,6 +29,12 @@ from app.modules.semantic.authz import (
     assert_domain_read,
 )
 from app.modules.semantic.dimensions import conflicts, options, reset_index, validate_options
+from app.modules.semantic.embeddings import (
+    invalidate_dataset_embeddings,
+    invalidate_domain_embeddings,
+    invalidate_entity_embeddings,
+    mark_entity_stale,
+)
 from app.modules.semantic.repository import SemanticRepository
 from app.modules.semantic.retrieval import hybrid_search
 from app.modules.semantic.schemas import (
@@ -92,8 +102,9 @@ def _priority_label(priority: int) -> Literal["P0 强制", "P1 高", "P2 中"]:
 
 
 class SemanticService:
-    def __init__(self, repo: SemanticRepository) -> None:
+    def __init__(self, repo: SemanticRepository, *, settings: Settings | None = None) -> None:
         self._repo = repo
+        self._settings = settings
 
     # ------------------------------------------------------------------
     # Helpers
@@ -157,6 +168,8 @@ class SemanticService:
             val = getattr(payload, field)
             if val is not None:
                 setattr(domain, field, val)
+        if payload.is_active is False or payload.no_egress is True:
+            await invalidate_domain_embeddings(self._repo.session, domain_id=domain.id)
         await self._repo.commit()
         await self._repo.refresh(domain)
         return domain
@@ -174,6 +187,9 @@ class SemanticService:
                 f"{len(rules)} business rule(s). Pass force=true to cascade delete.",
                 code="DOMAIN_NOT_EMPTY",
             )
+        await invalidate_domain_embeddings(
+            self._repo.session, domain_id=domain.id, delete_rows=True
+        )
         if force:
             # Explicit ORM cascade so SQLite (without PRAGMA foreign_keys) behaves like PG.
             for rule in rules:
@@ -298,6 +314,10 @@ class SemanticService:
             val = getattr(payload, field)
             if val is not None:
                 setattr(ds, field, val)
+        if payload.is_active is False or payload.no_egress is True:
+            await invalidate_dataset_embeddings(self._repo.session, dataset_id=ds.id)
+        else:
+            await mark_entity_stale(self._repo.session, entity_type="dataset", entity_id=ds.id)
         await self._repo.commit()
         await self._repo.refresh(ds)
         return ds
@@ -305,6 +325,7 @@ class SemanticService:
     async def delete_dataset(self, dataset_id: uuid.UUID, ctx: UserSecurityContext) -> None:
         ds = await self._require_dataset(dataset_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
+        await invalidate_dataset_embeddings(self._repo.session, dataset_id=ds.id, delete_rows=True)
         await self._repo.delete(ds)
         await self._repo.commit()
 
@@ -423,6 +444,12 @@ class SemanticService:
             val = getattr(payload, field)
             if val is not None:
                 setattr(m, field, val)
+        if payload.is_active is False or payload.no_egress is True:
+            await invalidate_entity_embeddings(
+                self._repo.session, entity_type="metric", entity_id=m.id
+            )
+        else:
+            await mark_entity_stale(self._repo.session, entity_type="metric", entity_id=m.id)
         await self._repo.commit()
         await self._repo.refresh(m)
         return m
@@ -448,6 +475,12 @@ class SemanticService:
         if payload.replaced_by is not None:
             meta["replaced_by"] = payload.replaced_by
         m.metadata_json = meta
+        if m.compute_mode == "python" and payload.status != "certified":
+            await invalidate_entity_embeddings(
+                self._repo.session, entity_type="metric", entity_id=m.id
+            )
+        else:
+            await mark_entity_stale(self._repo.session, entity_type="metric", entity_id=m.id)
         await self._repo.commit()
         await self._repo.refresh(m)
         return m
@@ -459,6 +492,9 @@ class SemanticService:
         ds = await self._require_dataset(m.dataset_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
         await revoke_trial(self._repo.session, ds, m.code)
+        await invalidate_entity_embeddings(
+            self._repo.session, entity_type="metric", entity_id=m.id, delete_rows=True
+        )
         await self._repo.delete(m)
         await self._repo.commit()
 
@@ -570,6 +606,12 @@ class SemanticService:
             dim.enum_values_json = []
             dim.metadata_json = {k: v for k, v in dim.metadata_json.items() if k != "enum_items"}
         validate_options(DimensionOptions.model_validate(dim, from_attributes=True).model_dump())
+        if dim.is_active is False or dim.no_egress is True or dim.is_sensitive is True:
+            await invalidate_entity_embeddings(
+                self._repo.session, entity_type="dimension", entity_id=dim.id
+            )
+        else:
+            await mark_entity_stale(self._repo.session, entity_type="dimension", entity_id=dim.id)
         await self._repo.commit()
         await self._repo.refresh(dim)
         return dim
@@ -588,6 +630,9 @@ class SemanticService:
             raise NotFoundError("Dimension not found", code="DIMENSION_NOT_FOUND")
         ds = await self._require_dataset(dim.dataset_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
+        await invalidate_entity_embeddings(
+            self._repo.session, entity_type="dimension", entity_id=dim.id, delete_rows=True
+        )
         await self._repo.delete(dim)
         await self._repo.commit()
 
@@ -689,6 +734,14 @@ class SemanticService:
             val = getattr(payload, field)
             if val is not None:
                 setattr(rule, field, val)
+        if payload.is_active is False:
+            await invalidate_entity_embeddings(
+                self._repo.session, entity_type="business_rule", entity_id=rule.id
+            )
+        else:
+            await mark_entity_stale(
+                self._repo.session, entity_type="business_rule", entity_id=rule.id
+            )
         await self._repo.commit()
         await self._repo.refresh(rule)
         return rule
@@ -698,6 +751,9 @@ class SemanticService:
         if rule is None:
             raise NotFoundError("Business rule not found", code="RULE_NOT_FOUND")
         await assert_domain_manage(self._repo.session, ctx, rule.domain_id)
+        await invalidate_entity_embeddings(
+            self._repo.session, entity_type="business_rule", entity_id=rule.id, delete_rows=True
+        )
         await self._repo.delete(rule)
         await self._repo.commit()
 
@@ -790,6 +846,7 @@ class SemanticService:
             val = getattr(payload, field)
             if val is not None:
                 setattr(gs, field, val)
+        await mark_entity_stale(self._repo.session, entity_type="golden_sql", entity_id=gs.id)
         await self._repo.commit()
         await self._repo.refresh(gs)
         return gs
@@ -806,6 +863,12 @@ class SemanticService:
             raise NotFoundError("Golden SQL not found", code="GOLDEN_SQL_NOT_FOUND")
         gs.is_verified = payload.is_verified
         gs.status = payload.status or ("verified" if payload.is_verified else "pending_review")
+        if not gs.is_verified or gs.status in {"draft", "pending_review", "deprecated", "rejected"}:
+            await invalidate_entity_embeddings(
+                self._repo.session, entity_type="golden_sql", entity_id=gs.id
+            )
+        else:
+            await mark_entity_stale(self._repo.session, entity_type="golden_sql", entity_id=gs.id)
         await self._repo.commit()
         await self._repo.refresh(gs)
         return gs
@@ -816,6 +879,9 @@ class SemanticService:
             raise NotFoundError("Golden SQL not found", code="GOLDEN_SQL_NOT_FOUND")
         ds = await self._require_dataset(gs.dataset_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
+        await invalidate_entity_embeddings(
+            self._repo.session, entity_type="golden_sql", entity_id=gs.id, delete_rows=True
+        )
         await self._repo.delete(gs)
         await self._repo.commit()
 
@@ -853,10 +919,19 @@ class SemanticService:
         if payload.dataset_id is not None:
             ds = await self._require_dataset(payload.dataset_id)
             assert_domain_read(ctx, ds.domain_id)
+        all_ds = list((await self._repo.session.execute(select(DataSource))).scalars().all())
+        allowed_ds_ids = {
+            ds.id
+            for ds in all_ds
+            if can_access_datasource(ds, ctx)
+            and (ds.is_active or (ds.connection_meta_json or {}).get("seed_placeholder") is True)
+        }
         return await hybrid_search(
             self._repo.session,
             payload,
             allowed_domain_ids=allowed_domain_filter(ctx),
+            allowed_datasource_ids=allowed_ds_ids,
+            settings=self._settings,
         )
 
     # ------------------------------------------------------------------

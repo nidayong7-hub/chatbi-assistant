@@ -69,6 +69,7 @@ def get_nl2sql_orchestrator(
         llm_gateway=llm_gateway,
         llm_configured=llm_configured,
         sql_model=settings.llm_model_sql,
+        settings=settings,
     )
 
 

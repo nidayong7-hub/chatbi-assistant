@@ -139,10 +139,11 @@ def _keyword_score_detail(
             inter = len(q_bi & c_bi)
             if inter == 0:
                 continue
-            # Require either >=2 overlapping bigrams or strong coverage of short candidate phrase
+            # Require >=2 overlapping bigrams and strong candidate coverage so a stray 2-char
+            # token never inflates unrelated queries.
             cand_cov = inter / len(c_bi)
             q_cov = inter / len(q_bi)
-            if (inter >= 2 and cand_cov >= 0.45) or (len(c_bi) == 1 and q_cov >= 0.12):
+            if inter >= 2 and cand_cov >= 0.45:
                 bi_score = min(0.58, 0.48 * cand_cov + 0.18 * q_cov)
                 if bi_score > score:
                     score = bi_score

@@ -1641,7 +1641,6 @@ class NL2SQLOrchestrator:
                             attributes={
                                 "filters": len(compiled_spec.filters),
                                 "aligned": changes,
-                                "private_sql": private_sql,
                             },
                         )
                         yield _step_event(

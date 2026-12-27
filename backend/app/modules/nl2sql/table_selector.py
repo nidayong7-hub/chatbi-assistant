@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError
 from app.db.models.datasources import DataSource
-from app.db.models.semantic import BusinessRule, Dataset, Dimension, Domain, Metric
+from app.db.models.semantic import Dataset, Dimension, Domain, Metric
 from app.modules.datasources.service import can_access_datasource
 from app.modules.nl2sql.contracts import ClarificationEvent, ClarificationOption
 from app.modules.nl2sql.policy_loader import ResolvedDatasetBundle, resolve_dataset_bundle
@@ -537,9 +537,8 @@ async def select_candidate_table(
 
     candidate_ids = list(grouped_hits.keys())
 
-    # 4. Preload dimensions / table-specific rules for candidate tables
+    # 4. Preload dimensions for candidate tables
     dims_by_ds: dict[uuid.UUID, list[Dimension]] = {}
-    rules_by_ds: dict[uuid.UUID, list[BusinessRule]] = {}
     if candidate_ids:
         for d in (
             await session.execute(
@@ -549,16 +548,6 @@ async def select_candidate_table(
             )
         ).scalars():
             dims_by_ds.setdefault(d.dataset_id, []).append(d)
-        for r in (
-            await session.execute(
-                select(BusinessRule).where(
-                    BusinessRule.dataset_id.in_(candidate_ids),
-                    BusinessRule.is_active.is_(True),
-                )
-            )
-        ).scalars():
-            if r.dataset_id is not None:
-                rules_by_ds.setdefault(r.dataset_id, []).append(r)
 
     # 5. Score every candidate table across all 6 explicit evidence dimensions
     # Missing evidence ALWAYS scores 0.0 (never inflated!).
@@ -567,7 +556,6 @@ async def select_candidate_table(
         ds = eligible_datasets[ds_id]
         ds_hits = grouped_hits[ds_id]
         ds_dims = dims_by_ds.get(ds_id, [])
-        ds_rules = rules_by_ds.get(ds_id, [])
         col_texts = _col_names_and_comments(ds)
 
         m_hits = [h for h in ds_hits if h.entity_type == "metric"]
@@ -581,11 +569,18 @@ async def select_candidate_table(
         reasons: list[str] = []
         penalties: list[str] = []
 
-        # (a) Metric score: 0.0 if no metric hit
+        # (a) Metric score: 0.0 if no reliable metric hit.
+        # Ignore weak trigram-only noise (e.g. partial 2-char overlap against a table name)
+        # so missing metric evidence never inflates score or triggers authority bonuses.
         metric_score = 0.0
         has_certified_metric_hit = False
-        if m_hits:
-            m_sorted = sorted(m_hits, key=lambda x: x.score, reverse=True)
+        reliable_m_hits = [
+            h
+            for h in m_hits
+            if not (h.metadata.get("match_reason") == "trigram" and h.score < 0.40)
+        ]
+        if reliable_m_hits:
+            m_sorted = sorted(reliable_m_hits, key=lambda x: x.score, reverse=True)
             top_m = m_sorted[0].score
             # Small breadth credit for covering multiple distinct metrics (capped at +0.15)
             breadth = min(0.15, 0.075 * (len({h.id for h in m_sorted}) - 1))
@@ -735,7 +730,8 @@ async def select_candidate_table(
             evidence_types.append("table_rule")
             reasons.append(f"命中表级规则 {best_r.code or best_r.name} ({best_r.score:.2f})")
 
-        # (e) Authority score: STRICTLY 0.0 if there is NO positive relevance evidence!
+        # (e) Authority score: STRICTLY 0.0 unless backed by matched authority evidence!
+        # Never award points merely for having unrelated rule rows on the table.
         base_relevance = metric_score + dim_score + time_score + semantic_score
         authority_score = 0.0
         if base_relevance > 0:
@@ -745,8 +741,9 @@ async def select_candidate_table(
             if has_valid_golden_hit:
                 authority_score += 0.35
                 reasons.append("权威加分：命中含结构化 spec 的已验证标准问答")
-            if ds_rules:
+            if r_hits:
                 authority_score += 0.20
+                reasons.append("权威加分：命中表级业务规则")
             authority_score = min(1.0, authority_score)
 
         # (f) Weighted total

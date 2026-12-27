@@ -24,6 +24,7 @@ from app.modules.chat.schemas import (
     CreateChatSessionRequest,
     DeleteChatSessionResponse,
     RecomputeResponse,
+    SwitchDimension,
     UpdateChatSessionRequest,
 )
 from app.modules.chat.service import ChatService
@@ -31,6 +32,7 @@ from app.modules.datasources.resolver import get_connector_resolver
 from app.modules.llm_gateway.gateway import LLMGateway
 from app.modules.nl2sql.contracts import SemanticQuerySpec, format_sse_event
 from app.modules.nl2sql.orchestrator import ConnectorResolver, NL2SQLOrchestrator
+from app.modules.nl2sql.switch import read_plan
 from app.modules.query_guard.contracts import UserSecurityContext
 
 router = APIRouter(prefix="/chat", tags=["chat"])
@@ -166,9 +168,17 @@ async def _stream_ask_response(
     # Load latest conversation history for coreference rewrite (chronological order)
     prior_msgs = await repo.list_recent_messages(chat_sess.id, limit=6)
     history = [
-        {"role": m.role, "content": m.content}
+        {
+            "role": m.role,
+            "content": m.content
+            if m.role == "user" or not m.metadata_json
+            else " ".join((m.metadata_json or {}).get("dimension_anchors", [])),
+            "dataset_id": str((m.metadata_json or {}).get("dataset_id") or ""),
+        }
         for m in prior_msgs
-        if m.role == "user" or not m.metadata_json
+        if m.role == "user"
+        or not m.metadata_json
+        or (m.metadata_json or {}).get("dimension_anchors")
     ]
 
     # Persist user message immediately
@@ -221,6 +231,7 @@ async def _stream_ask_response(
             track_hint=track_hint,
             history=history,
             clarification_selected=payload.clarification_selected,
+            bindings=payload.bindings,
             on_complete=_save_assistant,
         ):
             yield format_sse_event(evt)
@@ -278,10 +289,13 @@ async def ask_chat_in_session(
 # ---------------------------------------------------------------------------
 @router.post("/recompute", response_model=RecomputeResponse)
 async def recompute_track1(
-    spec: SemanticQuerySpec,
+    spec: SemanticQuerySpec | SwitchDimension,
     ctx: UserSecurityContext = Depends(get_current_user_context),
     service: ChatService = Depends(get_chat_service),
 ) -> RecomputeResponse:
+    if isinstance(spec, SwitchDimension):
+        plan = read_plan(spec.recompute_token, ctx.user_id)
+        return await service.recompute_spec(plan.spec, ctx, dataset_id=plan.dataset_id)
     return await service.recompute_spec(spec, ctx)
 
 

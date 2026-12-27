@@ -3,12 +3,30 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.db.base import Base, EmbeddingVector, JSONType, TimestampMixin, UUIDPrimaryKeyMixin
+from app.db.base import (
+    Base,
+    EmbeddingVector,
+    JSONType,
+    TimestampMixin,
+    UUIDPrimaryKeyMixin,
+    utc_now,
+)
 
 
 class Domain(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -133,6 +151,51 @@ class Dimension(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     synonyms_json: Mapped[list[str]] = mapped_column(JSONType, nullable=False, default=list)
     metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+    def __init__(self, **kwargs: Any) -> None:
+        # SQLAlchemy column defaults run only on flush. Keep transient definitions safe too.
+        kwargs.setdefault("value_mode", "time" if kwargs.get("is_time_dimension") else "enum")
+        kwargs["is_time_dimension"] = kwargs["value_mode"] == "time"
+        super().__init__(**kwargs)
+
+    value_mode: Mapped[str] = mapped_column(String(16), default="enum", server_default="enum")
+    default_time_granularity: Mapped[str | None] = mapped_column(String(12))
+    allowed_granularities_json: Mapped[list[str]] = mapped_column(
+        JSONType, default=list, server_default="[]"
+    )
+    multi_match_policy: Mapped[str] = mapped_column(
+        String(12), default="contains", server_default="contains"
+    )
+    ambiguity_policy: Mapped[str] = mapped_column(
+        String(20), default="force_clarify", server_default="force_clarify"
+    )
+    disambiguation_priority: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    sync_source_table: Mapped[str | None] = mapped_column(String(384))
+    sync_source_column: Mapped[str | None] = mapped_column(String(128))
+    sync_max_values: Mapped[int] = mapped_column(Integer, default=20000, server_default="20000")
+    synced_value_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    sync_status: Mapped[str] = mapped_column(String(24), default="idle", server_default="idle")
+    sync_error: Mapped[str | None] = mapped_column(Text)
+
+
+class DimensionValueEntry(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    __tablename__ = "dimension_value_entries"
+    __table_args__ = (
+        UniqueConstraint("dimension_id", "canonical_value", name="uq_dimension_canonical"),
+        Index(
+            "ix_dimension_values_trgm",
+            "normalized_value",
+            postgresql_using="gin",
+            postgresql_ops={"normalized_value": "gin_trgm_ops"},
+        ).ddl_if(dialect="postgresql"),
+    )
+    dimension_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("dimensions.id", ondelete="CASCADE"))
+    canonical_value: Mapped[str] = mapped_column(Text)
+    normalized_value: Mapped[str] = mapped_column(Text)
+    aliases_json: Mapped[list[str]] = mapped_column(JSONType, default=list, server_default="[]")
+    hit_weight: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
 class BusinessRule(Base, UUIDPrimaryKeyMixin, TimestampMixin):

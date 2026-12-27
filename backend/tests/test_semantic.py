@@ -346,7 +346,7 @@ business_rules:
     assert first.status_code == 200
     assert first.json()["created"]["datasets"] == 1
     assert first.json()["created"]["metrics"] == 4
-    assert first.json()["created"]["dimensions"] == 6
+    assert first.json()["created"]["dimensions"] == 5
     assert first.json()["created"]["business_rules"] == 3
     assert first.json()["created"]["golden_sqls"] == 2
 
@@ -391,8 +391,8 @@ business_rules:
     assert len(ws_data["metrics"]) == 4
     assert ws_data["metrics"][0]["status"] == "已认证"
     assert "noEgress" in ws_data["metrics"][0]
-    assert len(ws_data["dimensions"]) == 6
-    assert any(d["code"] == "customer_phone" and d["noEgressEntity"] for d in ws_data["dimensions"])
+    assert len(ws_data["dimensions"]) == 5
+    assert all(d["code"] != "customer_phone" for d in ws_data["dimensions"])
     assert len(ws_data["rules"]) == 3
     assert ws_data["rules"][0]["priority"] == "P0 强制"
     assert len(ws_data["goldenSqls"]) == 2

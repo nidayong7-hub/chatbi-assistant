@@ -41,12 +41,14 @@ from app.modules.semantic.schemas import (
     SemanticSearchRequest,
     SemanticSearchResponse,
     SemanticWorkspaceResponse,
+    SyncResult,
     YamlExportJsonResponse,
     YamlImportRequest,
     YamlImportSummary,
 )
 from app.modules.semantic.seed import seed_sales_demo_pack
 from app.modules.semantic.service import SemanticService
+from app.modules.semantic.sync import sync_values
 from app.modules.semantic.trials import trial
 
 router = APIRouter(prefix="/semantic", tags=["semantic"])
@@ -269,7 +271,17 @@ async def create_dimension(
     ctx: UserSecurityContext = Depends(get_current_user_context),
     service: SemanticService = Depends(get_semantic_service),
 ) -> DimensionResponse:
-    return DimensionResponse.model_validate(await service.create_dimension(payload, ctx))
+    return await service.dimension_response(await service.create_dimension(payload, ctx))
+
+
+@router.post("/dimensions/{dimension_id}/sync-values")
+async def sync_dimension_values(
+    dimension_id: uuid.UUID,
+    ctx: UserSecurityContext = Depends(require_roles("admin", "analyst", "data_steward")),
+    session: AsyncSession = Depends(get_db_session),
+    resolver: ConnectorResolver = Depends(get_connector_resolver),
+) -> SyncResult:
+    return await sync_values(session, dimension_id, ctx, resolver)
 
 
 @router.get("/dimensions/{dimension_id}", response_model=DimensionResponse)
@@ -288,7 +300,7 @@ async def update_dimension(
     ctx: UserSecurityContext = Depends(get_current_user_context),
     service: SemanticService = Depends(get_semantic_service),
 ) -> DimensionResponse:
-    return DimensionResponse.model_validate(
+    return await service.dimension_response(
         await service.update_dimension(dimension_id, payload, ctx)
     )
 

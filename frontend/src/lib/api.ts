@@ -70,6 +70,7 @@ import type {
   MetricTrialResult,
   PythonMetricConfig,
   SemanticDimension,
+  DimensionBinding,
   SemanticDomainItem,
   SemanticFilter,
   SemanticMetric,
@@ -916,6 +917,25 @@ export const api = {
   },
 
   // --- Chat Track 1 Recompute (/api/v1/chat/recompute) ---
+  async switchDimension(token: string) {
+    if (USE_MOCK) {
+      await delay(35);
+      return {
+        llm_call_count: 0,
+        columns: ["统计口径", "销售额（万元）"],
+        raw_rows: [[token, token === "服务方式" ? 38.6 : 31.2]],
+        summaryText: "演示数据已按" + token + "重新聚合。",
+        traceId: "",
+        sql: "",
+        truncated: false,
+      };
+    }
+    return apiFetch<RecomputeResponse>("/chat/recompute", {
+      method: "POST",
+      body: JSON.stringify({ recompute_token: token }),
+      signal: getSessionSignal(),
+    });
+  },
   recomputeSpec(spec: SemanticQuerySpec) {
     return apiFetch<RecomputeResponse>("/chat/recompute", {
       method: "POST", body: JSON.stringify(spec), signal: getSessionSignal(),
@@ -937,13 +957,15 @@ export const api = {
   // --- Chat SSE Ask (/api/v1/chat/sessions/{id}/ask) ---
   async *streamAsk(params: {
     sessionId: string;
-    domain: DomainKey;
+    domain: DomainKey | string;
     question: string;
     datasourceId?: string | null;
     anchoredTable?: string | null;
     datasetRef?: string | null;
     track?: "auto" | "track1_spec" | "track2_sql";
     clarificationSelected?: boolean;
+    bindings?: DimensionBinding[];
+    mockDimensions?: SemanticDimension[];
     simulateError?: boolean;
     includeDevFields?: boolean;
     signal?: AbortSignal;
@@ -958,6 +980,8 @@ export const api = {
           track: evt.track,
           caliber_badge: evt.caliber_badge,
           explanation: safeBusinessInterpretation(evt.track),
+          match_notes: evt.match_notes,
+          disambiguation_alternatives: evt.disambiguation_alternatives,
           // Strictly drop sql_preview and spec for non-privileged roles
         };
       }
@@ -998,6 +1022,7 @@ export const api = {
             dataset_ref: params.datasetRef ?? undefined,
             track: params.track ?? "auto",
             clarification_selected: Boolean(params.clarificationSelected),
+            bindings: params.bindings,
           } satisfies ChatAskRequest),
           signal: params.signal,
         }
@@ -1123,6 +1148,67 @@ export const api = {
     }
 
     // Mock 6-step SSE stream with realistic timings + step_trace
+    const dims = params.mockDimensions ?? INITIAL_DIMENSIONS;
+    const delivery = dims
+      .filter(
+        (d) =>
+          ["sales_channel", "service_type"].includes(d.code) &&
+          d.enumValues.some((e) => [e.label, ...e.alias.split("/")].includes("外卖"))
+      )
+      .sort((a, b) => (b.disambiguation_priority ?? 0) - (a.disambiguation_priority ?? 0));
+    const notes: string[] = [];
+    const switches = [];
+    if (params.question.includes("外卖") && delivery.length === 2) {
+      const selected =
+        params.bindings?.find((b) => b.term === "外卖")?.dimension ??
+        (/渠道/.test(params.question)
+          ? "sales_channel"
+          : /服务方式|自提|堂食/.test(params.question)
+            ? "service_type"
+            : null);
+      if (
+        !selected &&
+        (!delivery.every((d) => d.ambiguity_policy === "default_priority") ||
+          (delivery[0].disambiguation_priority ?? 0) === (delivery[1].disambiguation_priority ?? 0))
+      ) {
+        yield {
+          event: "clarification",
+          question: "“外卖”有多种含义，您想按哪个口径筛选？",
+          options: delivery.map((d) => ({
+            label: d.name + " · " + d.desc,
+            value: d.code,
+            binding: { term: "外卖", dimension: d.code },
+          })),
+        };
+        yield { event: "done", status: "clarification_required" };
+        return;
+      }
+      const target = delivery.find((d) => d.code === selected) ?? delivery[0];
+      notes.push("已按" + target.name + "筛选");
+      if (!selected)
+        switches.push({
+          dimension: delivery[1].code,
+          label: delivery[1].name,
+          recompute_token: delivery[1].name,
+        });
+    }
+    if (/iphone 16 pro/i.test(params.question)) {
+      const selected = params.bindings?.find((b) => b.dimension === "sku")?.canonical_value;
+      if (!selected && dims.find((d) => d.code === "sku")?.multi_match_policy === "clarify") {
+        yield {
+          event: "clarification",
+          question: "商品匹配到多个值，请选择具体规格。",
+          options: ["iPhone 16 Pro 128GB", "iPhone 16 Pro 256GB"].map((label) => ({
+            label,
+            value: label,
+            binding: { term: "iPhone 16 Pro", dimension: "sku", canonical_value: label },
+          })),
+        };
+        yield { event: "done", status: "clarification_required" };
+        return;
+      }
+      notes.push(selected ? "已按所选规格筛选" : "商品已按包含匹配聚合");
+    }
     const stages = [
       { stage: "retrieve", message: "权限裁剪与语义检索", kind: "RETRIEVER" as SpanKind, dur: 150 },
       { stage: "rewrite", message: "意图识别与多轮指代改写", kind: "LLM" as SpanKind, dur: 110 },
@@ -1193,6 +1279,7 @@ export const api = {
 
     yield projectEvent({
       event: "interpretation",
+      match_notes:notes,disambiguation_alternatives:switches,
       caliber_badge: isExcel ? null : "certified",
       track: isExcel ? "file_sandbox" : "track1_spec",
       explanation: isFinance
@@ -1644,24 +1731,28 @@ export const api = {
     });
   },
 
-  async updateSemanticDimension(
-    dimensionId: string,
-    payload: {
-      name?: string;
-      description?: string;
-      metadata_json?: Record<string, unknown>;
-      is_active?: boolean;
-    }
-  ): Promise<Record<string, unknown>> {
-    return apiFetch<Record<string, unknown>>(
-      `/semantic/dimensions/${encodeURIComponent(dimensionId)}`,
+  saveDimension(id: string | undefined, payload: Record<string, unknown>) {
+    return apiFetch<{ id: string }>(
+      id ? `/semantic/dimensions/${encodeURIComponent(id)}` : "/semantic/dimensions",
       {
-        method: "PATCH",
+        method: id ? "PATCH" : "POST",
         body: JSON.stringify(payload),
+        signal: getSessionSignal(),
       }
     );
   },
-
+  syncDimension(id: string) {
+    return apiFetch<{
+      sample: string[];
+      sync_status: string;
+      synced_value_count: number;
+      last_synced_at: string;
+      truncated: boolean;
+    }>(`/semantic/dimensions/${encodeURIComponent(id)}/sync-values`, {
+      method: "POST",
+      signal: getSessionSignal(),
+    });
+  },
   async updateSemanticRule(
     ruleId: string,
     payload: {

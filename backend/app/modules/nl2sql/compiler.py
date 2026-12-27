@@ -327,6 +327,14 @@ def _build_filter_expr(
         return exp.LT(this=col, expression=_literal_expr(val))
     if op == "lte":
         return exp.LTE(this=col, expression=_literal_expr(val))
+    if op == "contains":
+        if not isinstance(val, str) or not val.strip():
+            raise SpecCompileError("包含匹配需要非空文本", code="SPEC_INVALID_FILTER")
+        escaped = val.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        return exp.Escape(
+            this=exp.ILike(this=col, expression=exp.Literal.string(f"%{escaped}%")),
+            expression=exp.Literal.string("!"),
+        )
     if op == "like":
         return exp.Like(this=col, expression=_literal_expr(val))
     if op == "in":
@@ -459,7 +467,7 @@ def compile_semantic_spec(
 
     time_col_name: str | None = None
     time_bounds: tuple[str | None, str | None] = (None, None)
-    time_granularity = spec.time_range.granularity if spec.time_range else None
+    time_granularity: str | None = spec.time_range.granularity if spec.time_range else None
     time_col_key = (
         spec.time_range.column.split(".")[-1].lower()
         if spec.time_range and spec.time_range.column
@@ -490,6 +498,11 @@ def compile_semantic_spec(
             resolved_dim_codes.append(alias_name)
             resolved_dim_names.append(alias_name)
 
+        if is_time and dim_obj is not None:
+            time_granularity = time_granularity or dim_obj.default_time_granularity
+            allowed = dim_obj.allowed_granularities_json
+            if allowed and time_granularity and time_granularity not in allowed:
+                raise SpecCompileError("该时间维度不支持所选粒度", code="SPEC_TIME_GRAIN")
         if is_time and spec.comparisons:
             if time_index is not None or time_granularity not in {"day", "month"}:
                 raise SpecCompileError("同环比时间序列请按日或月分组", code="SPEC_PERIOD_GRAIN")

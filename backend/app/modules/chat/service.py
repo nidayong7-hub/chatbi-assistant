@@ -217,6 +217,7 @@ class ChatService:
         self,
         spec: SemanticQuerySpec,
         user_ctx: UserSecurityContext,
+        dataset_id: uuid.UUID | None = None,
     ) -> RecomputeResponse:
         """Compile SemanticQuerySpec -> QueryGuardrail -> execute with GUARANTEED 0 LLM calls."""
         t_total = time.perf_counter()
@@ -227,8 +228,26 @@ class ChatService:
             self._repo.session,
             user_ctx=user_ctx,
             dataset_ref=spec.dataset,
+            dataset_id=dataset_id,
             require_datasource_ready=True,
         )
+
+        private = any(
+            d.value_mode == "open_entity"
+            or d.no_egress
+            or d.is_sensitive
+            or len(d.enum_values_json or []) > 50
+            for d in bundle.dimensions
+            if any(
+                f.field.split(".")[-1].casefold()
+                in {d.code.casefold(), d.column_expr.split(".")[-1].casefold()}
+                for f in spec.filters
+            )
+        )
+        public_spec = None if private else spec.model_dump(mode="json")
+
+        def visible(sql: str) -> str:
+            return "[已隐藏本地筛选条件]" if private else sql
 
         # Step 1: Deterministic AST compilation (0 LLM)
         t_comp = time.perf_counter()
@@ -268,8 +287,8 @@ class ChatService:
                 question=f"[免 LLM 重算] {spec.dataset} / {', '.join(spec.metrics)}",
                 track="track1_spec",
                 caliber_badge="certified",
-                spec_json=spec.model_dump(mode="json"),
-                generated_sql=compiled.sql,
+                spec_json=public_spec,
+                generated_sql=visible(compiled.sql),
                 guarded_sql=None,
                 dialect=bundle.dialect,
                 guard_status="blocked",
@@ -295,7 +314,7 @@ class ChatService:
                     start_offset_ms=comp_ms,
                     duration_ms=gr_ms,
                     summary=f"Blocked: {exc.reason_code}",
-                    before_sql=compiled.sql,
+                    before_sql=visible(compiled.sql),
                     error_code=exc.reason_code,
                 )
             )
@@ -330,9 +349,9 @@ class ChatService:
                 question=f"[免 LLM 重算] {spec.dataset} / {', '.join(spec.metrics)}",
                 track="track1_spec",
                 caliber_badge="certified",
-                spec_json=spec.model_dump(mode="json"),
-                generated_sql=compiled.sql,
-                guarded_sql=guarded.guarded_sql,
+                spec_json=public_spec,
+                generated_sql=visible(compiled.sql),
+                guarded_sql=visible(guarded.guarded_sql),
                 dialect=bundle.dialect,
                 guard_status="pass",
                 guard_notes_json=guarded.applied_rls_policies + guarded.warnings,
@@ -391,9 +410,9 @@ class ChatService:
             question=f"[免 LLM 重算] {spec.dataset} / {', '.join(spec.metrics)}",
             track="track1_spec",
             caliber_badge="certified",
-            spec_json=spec.model_dump(mode="json"),
-            generated_sql=compiled.sql,
-            guarded_sql=guarded.guarded_sql,
+            spec_json=public_spec,
+            generated_sql=visible(compiled.sql),
+            guarded_sql=visible(guarded.guarded_sql),
             dialect=bundle.dialect,
             guard_status="pass",
             guard_notes_json=[
@@ -422,7 +441,7 @@ class ChatService:
                     start_offset_ms=0,
                     duration_ms=comp_ms,
                     summary=f"dialect={bundle.dialect} · rules={compiled.applied_rule_codes}",
-                    after_sql=compiled.sql,
+                    after_sql=visible(compiled.sql),
                     attributes_json={"llm_call_count": 0, "is_recompute": True},
                 ),
                 QueryTraceStep(
@@ -438,8 +457,8 @@ class ChatService:
                         f"RLS={len(guarded.applied_rls_policies)} · "
                         f"CLS={len(guarded.applied_cls_columns)}"
                     ),
-                    before_sql=compiled.sql,
-                    after_sql=guarded.guarded_sql,
+                    before_sql=visible(compiled.sql),
+                    after_sql=visible(guarded.guarded_sql),
                     attributes_json={"enforced_limit": guarded.enforced_limit},
                 ),
                 QueryTraceStep(
@@ -452,7 +471,7 @@ class ChatService:
                     start_offset_ms=comp_ms + gr_ms,
                     duration_ms=db_ms,
                     summary=f"返回 {qres.row_count} 行（0 次 LLM）",
-                    after_sql=guarded.guarded_sql,
+                    after_sql=visible(guarded.guarded_sql),
                     attributes_json={"row_count": qres.row_count, "truncated": qres.truncated},
                 ),
                 QueryTraceStep(
@@ -560,7 +579,7 @@ class ChatService:
             trendLabels=[item.name for item in projected_rows[:12]],
             trendValues=[item.val for item in projected_rows[:12]],
             summaryText=summary_text,
-            sql=guarded.guarded_sql if include_dev else "",
+            sql=guarded.guarded_sql if include_dev and not private else "",
             durationMs=total_ms,
             traceId=str(trace.id),
             query_trace_id=str(trace.id),
@@ -571,7 +590,7 @@ class ChatService:
             raw_rows=safe_rows,
             row_count=qres.row_count,
             truncated=qres.truncated,
-            spec=spec,
+            spec=spec if not private and (dataset_id is None or include_dev) else None,
             chart_spec=chart_spec,
         )
 

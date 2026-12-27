@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.modules.nl2sql.contracts import ChartSpec, SemanticQuerySpec
+from app.modules.nl2sql.contracts import ChartSpec, DimensionBinding, SemanticQuerySpec
 
 
 class CreateChatSessionRequest(BaseModel):
@@ -72,6 +72,12 @@ class ChatAskRequest(BaseModel):
     dataset_id: uuid.UUID | None = None
     track: Literal["auto", "track1_spec", "track2_sql"] = "auto"
     clarification_selected: bool = False
+    bindings: list[DimensionBinding] = Field(default_factory=list, max_length=30)
+
+
+class SwitchDimension(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    recompute_token: str = Field(min_length=1, max_length=100000)
 
 
 class RecomputeRowItem(BaseModel):
@@ -114,7 +120,7 @@ class RecomputeResponse(BaseModel):
     raw_rows: list[list[Any]] = Field(default_factory=list)
     row_count: int = 0
     truncated: bool = False
-    spec: SemanticQuerySpec
+    spec: SemanticQuerySpec | None = None
     chart_spec: ChartSpec | None = None
 
 

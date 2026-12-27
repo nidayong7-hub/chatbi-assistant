@@ -22,6 +22,7 @@ FilterOp = Literal[
     "not_in",
     "between",
     "like",
+    "contains",
     "is_null",
     "is_not_null",
 ]
@@ -192,9 +193,23 @@ class StageEvent(BaseModel):
     message: str = Field(min_length=1, max_length=500)
 
 
+class DimensionBinding(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    term: str = Field(min_length=1, max_length=2000)
+    dimension: str = Field(min_length=1, max_length=64)
+    canonical_value: str | None = Field(None, max_length=4096)
+
+
+class Alternative(BaseModel):
+    dimension: str
+    label: str
+    recompute_token: str
+
+
 class ClarificationOption(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    binding: DimensionBinding | None = None
     anchored_table: str | None = None
     datasource_id: str | None = None
     label: str = Field(min_length=1, max_length=120)
@@ -204,6 +219,7 @@ class ClarificationOption(BaseModel):
 class ClarificationEvent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    kind: Literal["dimension", "entity", "unmatched", "general"] = "general"
     event: Literal["clarification"] = "clarification"
     question: str = Field(min_length=1, max_length=500)
     options: list[ClarificationOption] = Field(default_factory=list)
@@ -212,6 +228,8 @@ class ClarificationEvent(BaseModel):
 class InterpretationEvent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    disambiguation_alternatives: list[Alternative] = Field(default_factory=list)
+    match_notes: list[str] = Field(default_factory=list)
     event: Literal["interpretation"] = "interpretation"
     caliber_badge: CaliberBadge | None = None
     track: QueryTrack

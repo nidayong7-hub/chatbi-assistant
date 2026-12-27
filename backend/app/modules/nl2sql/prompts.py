@@ -24,7 +24,10 @@ def _dimension_context(dimensions: list[Dimension], restricted: set[str]) -> lis
             "is_time": d.is_time_dimension,
             "synonyms": [s for s in (d.synonyms_json or []) if "=" not in s],
         }
-        raw = d.enum_values_json or []
+        if d.value_mode == "time" or d.is_time_dimension:
+            entry["default_granularity"] = d.default_time_granularity
+            entry["allowed_granularities"] = d.allowed_granularities_json or []
+        raw = d.enum_values_json or [] if d.value_mode == "enum" and not d.is_time_dimension else []
         if 0 < len(raw) <= 50:
             values = list(
                 dict.fromkeys(
@@ -104,7 +107,8 @@ def build_track1_spec_messages(
         "JSON 字段：dataset (string), metrics (string[]), dimensions (string[]), "
         "filters ([{field, op, value}]), "
         "time_range ({column, start?, end?, relative?, granularity?} | null), "
-        "order_by ([{field, direction}]), limit (1..10000), top_n (前N名整数), "
+        "order_by ([{field, direction}]), limit (1..10000), "
+        "top_n (1..10000 整数 | null，不需要排名时必须传 null 或省略，禁止传 0), "
         "comparisons (同比 ['yoy']、环比 ['mom'] 或两者，必须指定完整 time_range)，"
         "share (占比布尔值，分母为筛选后排名前全部分组之和)。"
         "时间序列同环比按日或月分组。排序可引用指标编码加 _yoy/_mom/_share。"

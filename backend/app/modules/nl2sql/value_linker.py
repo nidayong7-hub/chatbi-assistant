@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import BadRequestError
 from app.db.models.semantic import Dimension
 from app.modules.nl2sql.contracts import SemanticQuerySpec
+from app.modules.semantic.dimensions import enum_terms
 from app.modules.semantic.retrieval import trigram_similarity
 
 
@@ -19,24 +20,16 @@ def _normalize(value: str) -> str:
     return re.sub(r"[\s_-]+", "", value.casefold()).removesuffix("地区").removesuffix("区")
 
 
-def _aliases(dim: Dimension) -> dict[str, str]:
-    # Plain synonyms name the field, not its values. Only explicit alias=value
-    # pairs may map an unrelated label to a storage code.
-    aliases = {}
-    for item in dim.synonyms_json or []:
-        label, sep, code = item.partition("=")
-        if sep and label.strip() and code.strip() in (dim.enum_values_json or []):
-            aliases[label.strip()] = code.strip()
-    return aliases
-
-
 def local_literals(dimensions: list[Dimension], question: str) -> dict[str, str]:
     """Keep literal matches from restricted dictionaries local, including during rewrite."""
     private = {
         v
         for d in dimensions
-        if d.is_sensitive or d.no_egress or len(d.enum_values_json or []) > 50
-        for v in [*(d.enum_values_json or []), *_aliases(d)]
+        if d.value_mode == "open_entity"
+        or d.is_sensitive
+        or d.no_egress
+        or len(d.enum_values_json or []) > 50
+        for v in enum_terms(d)
         if v and v in question
     }
     # Prevent overlapping values from producing unused or partially replaced tokens.
@@ -57,11 +50,13 @@ def mask_literals(value: str, literals: dict[str, str]) -> str:
 
 async def _best_value(session: AsyncSession, dim: Dimension, value: str) -> str:
     choices = list(dict.fromkeys(dim.enum_values_json or []))
-    if not choices or value in choices:
+    if value in choices:
         return value
-    aliases = _aliases(dim)
+    aliases = enum_terms(dim)
     if value in aliases:
         return aliases[value]
+    if not choices:
+        return value
     normalized = _normalize(value)
     if not normalized:
         return value
@@ -114,7 +109,12 @@ async def link_filter_values(
         dim = lookup.get(predicate.field.split(".")[-1].casefold())
         if not dim:
             continue
-        private |= bool(dim.no_egress or dim.is_sensitive or len(dim.enum_values_json or []) > 50)
+        private |= bool(
+            dim.value_mode == "open_entity"
+            or dim.no_egress
+            or dim.is_sensitive
+            or len(dim.enum_values_json or []) > 50
+        )
         sequence = isinstance(predicate.value, list)
         values: list[Any] = predicate.value if sequence else [predicate.value]
         for i, raw in enumerate(values):
@@ -122,10 +122,10 @@ async def link_filter_values(
                 continue
             value = raw
             for token, literal in literals.items():
-                if token in raw and literal in [*(dim.enum_values_json or []), *_aliases(dim)]:
+                if token in raw and literal in enum_terms(dim):
                     value = value.replace(token, literal)
                     consumed.add(token)
-            if predicate.op in {"eq", "neq", "in", "not_in"}:
+            if dim.value_mode != "open_entity" and predicate.op in {"eq", "neq", "in", "not_in"}:
                 value = await _best_value(session, dim, value)
             changed += int(value != raw)
             values[i] = value

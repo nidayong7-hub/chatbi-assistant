@@ -217,7 +217,10 @@ class AuthService:
             secret_key=self._settings.jwt_secret_key,
             algorithm=self._settings.jwt_algorithm,
         )
-        user = await self._repo.get_user_by_id(claims.user_id)
+        return await self.security_context(claims.user_id)
+
+    async def security_context(self, user_id: uuid.UUID) -> UserSecurityContext:
+        user = await self._repo.get_user_by_id(user_id)
         if user is None or not user.is_active:
             raise UnauthorizedError("User is inactive or missing", code="ACCOUNT_DISABLED")
         if claims.sid is not None:

@@ -24,6 +24,7 @@ from app.modules.semantic.authz import (
     assert_domain_manage,
     assert_domain_read,
 )
+from app.modules.semantic.dimensions import conflicts, options, reset_index, validate_options
 from app.modules.semantic.repository import SemanticRepository
 from app.modules.semantic.retrieval import hybrid_search
 from app.modules.semantic.schemas import (
@@ -32,6 +33,9 @@ from app.modules.semantic.schemas import (
     DatasetCreate,
     DatasetUpdate,
     DimensionCreate,
+    DimensionMetadata,
+    DimensionOptions,
+    DimensionResponse,
     DimensionUiType,
     DimensionUpdate,
     DomainCreate,
@@ -254,6 +258,13 @@ class SemanticService:
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
         if payload.no_egress is False and ds.no_egress is True:
             assert_admin(ctx, "disable no_egress protection on a dataset")
+        if any(
+            getattr(payload, field) is not None and getattr(payload, field) != getattr(ds, field)
+            for field in ("datasource_id", "source_table", "source_schema")
+        ):
+            for bound in await self._repo.list_dimensions(dataset_id=ds.id):
+                if bound.value_mode == "open_entity":
+                    await reset_index(self._repo.session, bound)
         if payload.datasource_id is not None:
             if await self._repo.get_datasource_by_id(payload.datasource_id) is None:
                 raise NotFoundError("Datasource not found", code="DATASOURCE_NOT_FOUND")
@@ -490,19 +501,28 @@ class SemanticService:
                 f"Dimension code '{payload.code}' already exists in this dataset",
                 code="DIMENSION_EXISTS",
             )
+        config = options(
+            payload, payload.metadata_json, payload.enum_values_json, payload.is_time_dimension
+        )
+        validate_options(config)
         dim = Dimension(
+            **config,
             dataset_id=ds.id,
             code=payload.code,
             name=payload.name,
             description=payload.description,
             column_expr=payload.column_expr,
             data_type=payload.data_type,
-            is_time_dimension=payload.is_time_dimension,
+            is_time_dimension=config["value_mode"] == "time",
             is_sensitive=payload.is_sensitive,
             no_egress=payload.no_egress,
-            enum_values_json=payload.enum_values_json,
+            enum_values_json=payload.enum_values_json if config["value_mode"] == "enum" else [],
             synonyms_json=payload.synonyms_json,
-            metadata_json=payload.metadata_json,
+            metadata_json={
+                k: v
+                for k, v in payload.metadata_json.items()
+                if config["value_mode"] == "enum" or k != "enum_items"
+            },
             is_active=payload.is_active,
         )
         self._repo.add(dim)
@@ -520,25 +540,47 @@ class SemanticService:
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
         if payload.no_egress is False and dim.no_egress is True:
             assert_admin(ctx, "disable no_egress protection on a dimension")
-        for field in (
-            "name",
-            "description",
-            "column_expr",
-            "data_type",
-            "is_time_dimension",
-            "is_sensitive",
-            "no_egress",
-            "enum_values_json",
-            "synonyms_json",
-            "metadata_json",
-            "is_active",
+        updates = payload.model_dump(exclude_unset=True)
+        if (
+            "value_mode" not in updates
+            and payload.is_time_dimension is not None
+            and (payload.is_time_dimension or dim.value_mode == "time")
         ):
-            val = getattr(payload, field)
-            if val is not None:
+            updates["value_mode"] = "time" if payload.is_time_dimension else "enum"
+        if any(
+            k in updates and updates[k] != getattr(dim, k)
+            for k in (
+                "column_expr",
+                "value_mode",
+                "sync_source_table",
+                "sync_source_column",
+                "sync_max_values",
+            )
+        ):
+            await reset_index(self._repo.session, dim)
+        for field, val in updates.items():
+            if val is not None or field in {
+                "sync_source_table",
+                "sync_source_column",
+                "default_time_granularity",
+            }:
                 setattr(dim, field, val)
+        dim.is_time_dimension = dim.value_mode == "time"
+        if dim.value_mode != "enum":
+            dim.enum_values_json = []
+            dim.metadata_json = {k: v for k, v in dim.metadata_json.items() if k != "enum_items"}
+        validate_options(DimensionOptions.model_validate(dim, from_attributes=True).model_dump())
         await self._repo.commit()
         await self._repo.refresh(dim)
         return dim
+
+    async def dimension_response(self, dim: Dimension) -> DimensionResponse:
+        ds = await self._require_dataset(dim.dataset_id)
+        response = DimensionResponse.model_validate(dim)
+        response.value_conflicts = conflicts(
+            await self._repo.list_dimensions(domain_id=ds.domain_id)
+        )
+        return response
 
     async def delete_dimension(self, dimension_id: uuid.UUID, ctx: UserSecurityContext) -> None:
         dim = await self._repo.get_dimension_by_id(dimension_id)
@@ -937,9 +979,23 @@ class SemanticService:
                     note=str(e.get("note", "")) if isinstance(e, dict) else "",
                 )
                 for e in (meta.get("enum_items") or dim.enum_values_json or [])
+                if dim.value_mode == "enum"
             ]
+            for item in enum_items:
+                if item.label in dim.enum_values_json and item.code not in dim.enum_values_json:
+                    item.code = item.label
+            if dim.value_mode == "enum":
+                enum_items.extend(
+                    UiDimensionEnumItem(code=v, label=v)
+                    for v in dim.enum_values_json
+                    if v not in {e.code for e in enum_items}
+                )
             ui_dims.append(
                 UiSemanticDimension(
+                    **DimensionMetadata.model_validate(dim, from_attributes=True).model_dump(),
+                    dataset_id=dim.dataset_id,
+                    is_sensitive=dim.is_sensitive,
+                    no_egress=dim.no_egress,
                     recordId=str(dim.id),
                     code=dim.code,
                     name=dim.name,
@@ -1011,6 +1067,7 @@ class SemanticService:
             domain=DomainResponse.model_validate(domain),
             metrics=ui_metrics,
             dimensions=ui_dims,
+            value_conflicts=conflicts(dims),
             rules=ui_rules,
             goldenSqls=ui_goldens,
         )

@@ -620,7 +620,7 @@ async def test_me_permissions_multi_role_redaction_and_missing_attr(
     assert any("region" in s for s in na_ds["row_scope_summaries"])
     assert any("销售订单表" in w for w in na_body["summary_warnings"])
 
-    # 3) Admin sees all active domains and bypassed RLS
+    # 3) System administration does not imply a business grant.
     a_login = await client.post(
         "/api/v1/auth/login",
         json={
@@ -636,7 +636,5 @@ async def test_me_permissions_multi_role_redaction_and_missing_attr(
     assert a_resp.status_code == 200
     a_body = a_resp.json()
     assert a_body["is_admin"] is True
-    assert {d["code"] for d in a_body["domains"]} == {"sales", "finance_secret"}
-    assert all(d["access"] == "admin" for d in a_body["domains"])
-    sales_item = next(d for d in a_body["domains"] if d["code"] == "sales")
-    assert sales_item["datasets"][0]["row_scope_status"] == "unrestricted"
+    assert a_body["domains"] == []
+    assert "chat:ask" not in a_body["capabilities"]

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.errors import ForbiddenError
 from app.db.session import get_db_session
 from app.modules.auth.dependencies import require_roles
 from app.modules.governance.repository import GovernanceRepository
@@ -38,7 +39,15 @@ from app.modules.governance.schemas import (
 from app.modules.governance.service import GovernanceService
 from app.modules.query_guard.contracts import UserSecurityContext
 
-router = APIRouter(prefix="/governance", tags=["governance"])
+
+def legacy_read_only(request: Request) -> None:
+    if request.method != "GET":
+        raise ForbiddenError("旧治理接口已只读，请使用用户与权限", code="ACCESS_V2_REQUIRED")
+
+
+router = APIRouter(
+    prefix="/governance", tags=["governance"], dependencies=[Depends(legacy_read_only)]
+)
 
 
 def get_governance_service(

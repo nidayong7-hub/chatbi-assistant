@@ -51,6 +51,9 @@ class UserProfile(BaseModel):
     allowed_domain_ids: list[uuid.UUID] = Field(default_factory=list)
     allowed_domain_codes: list[str] = Field(default_factory=list)
     capabilities: list[str] = Field(default_factory=list)
+    access_revision: int = 0
+    organizations: list[str] = Field(default_factory=list)
+    properties: dict[str, str] = Field(default_factory=dict)
     last_login_at: datetime | None = None
 
 
@@ -94,6 +97,9 @@ class MyPermissionsResponse(BaseModel):
     is_admin: bool = False
     attributes_json: dict[str, Any] = Field(default_factory=dict)
     capabilities: list[str] = Field(default_factory=list)
+    access_revision: int = 0
+    organizations: list[str] = Field(default_factory=list)
+    properties: dict[str, str] = Field(default_factory=dict)
     domains: list[MyDomainAccessItem] = Field(default_factory=list)
     summary_warnings: list[str] = Field(default_factory=list)
 

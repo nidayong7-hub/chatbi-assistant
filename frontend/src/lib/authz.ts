@@ -27,6 +27,7 @@ const DEV_TRACE_ROLES = new Set([
  */
 export function canAccessDevTrace(user: UserProfile | null): boolean {
   if (!user || !Array.isArray(user.roles)) return false;
+  if (user.capabilities) return user.capabilities.includes("trace:view_dev") && user.capabilities.includes("trace:read");
   return user.roles.some((r) => DEV_TRACE_ROLES.has(r.toLowerCase()));
 }
 
@@ -60,20 +61,9 @@ export function roleDisplayLabel(role: string): string {
 
 export function formatActiveRlsBadge(user: UserProfile | null): string {
   if (!user) return "未登录";
-  if (isAdminUser(user)) return "全大区可见 · 治理台";
-  const attrs = user.attributes_json ?? {};
-  const region = attrs.region ?? attrs.region_name;
-  if (Array.isArray(region) && region.length > 0) {
-    return `${region.join("/")} · RLS 生效`;
-  }
-  if (typeof region === "string" && region.trim()) {
-    return `${region.trim()} · RLS 生效`;
-  }
-  const dept = attrs.dept ?? attrs.department;
-  if (typeof dept === "string" && dept.trim()) {
-    return `部门:${dept.trim()} · 缺 region (Fail-Closed)`;
-  }
-  return "未配置大区 · Fail-Closed";
+  const count = user.allowed_domain_ids?.length ?? 0;
+  const primary=user.organizations?.[0];
+  return [primary,count ? count+" 个授权主题域" : "暂无授权主题域"].filter(Boolean).join(" · ");
 }
 
 // Strict ALLOWLIST of pure business KV labels permitted for non-privileged roles.

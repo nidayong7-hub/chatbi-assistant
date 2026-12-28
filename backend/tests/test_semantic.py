@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 
+import pytest
 from app.core.security import hash_password
 from app.db.models import DataSource, Domain, DomainPermission, Role, User, UserRole
 from app.db.models.semantic import Dataset, Metric
@@ -11,6 +12,8 @@ from app.modules.semantic.seed import SALES_DEMO_YAML, seed_sales_demo_pack
 from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+pytestmark = pytest.mark.usefixtures("sales_operator")
 
 
 async def _login(client: AsyncClient, username: str, password: str) -> str:
@@ -424,6 +427,14 @@ async def test_sales_demo_seed_and_hybrid_search_with_authz(
     secret_dom = Domain(code="hr_secret", name="薪酬域", no_egress=True)
     db_session.add(secret_dom)
     await db_session.flush()
+    db_session.add(
+        DomainPermission(
+            domain_id=secret_dom.id,
+            subject_type="user",
+            subject_id=seeded_users["admin"]["id"],
+            permission="read",
+        )
+    )
     secret_ds = Dataset(
         domain_id=secret_dom.id,
         datasource_id=ds.id,
@@ -563,6 +574,14 @@ async def test_domain_delete_protection_and_workspace_dataset_isolation(
     ops_dom = Domain(code="ops_custom", name="运营域")
     db_session.add(ops_dom)
     await db_session.flush()
+    db_session.add(
+        DomainPermission(
+            domain_id=ops_dom.id,
+            subject_type="user",
+            subject_id=seeded_users["admin"]["id"],
+            permission="read",
+        )
+    )
     ds_a = Dataset(
         domain_id=ops_dom.id,
         datasource_id=ds.id,

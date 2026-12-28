@@ -24,6 +24,10 @@ class AuthRepository:
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 
+    @property
+    def session(self) -> AsyncSession:
+        return self._session
+
     async def get_user_by_identifier(self, identifier: str) -> User | None:
         cleaned = identifier.strip()
         stmt = select(User).where(or_(User.username == cleaned, User.email == cleaned.lower()))
@@ -57,6 +61,7 @@ class AuthRepository:
             conditions.append(
                 (DomainPermission.subject_type == "role")
                 & (DomainPermission.subject_id.in_(role_ids))
+                & (DomainPermission.subject_id.not_in(select(Role.id).where(Role.name == "admin")))
             )
         stmt = (
             select(DomainPermission.domain_id)
@@ -175,6 +180,7 @@ class AuthRepository:
             clauses.append(
                 (DomainPermission.subject_type == "role")
                 & (DomainPermission.subject_id.in_(role_ids))
+                & (DomainPermission.subject_id.not_in(select(Role.id).where(Role.name == "admin")))
             )
         perm_stmt = select(DomainPermission.domain_id, DomainPermission.permission).where(
             DomainPermission.is_active.is_(True),

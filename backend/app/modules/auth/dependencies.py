@@ -69,3 +69,15 @@ def require_roles(
         return ctx
 
     return _check_roles
+
+
+def require_operation(
+    op: str,
+) -> Callable[[UserSecurityContext], Coroutine[Any, Any, UserSecurityContext]]:
+    async def check(
+        ctx: UserSecurityContext = Depends(get_current_user_context),
+    ) -> UserSecurityContext:
+        ctx.require(op)
+        return ctx
+
+    return check

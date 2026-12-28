@@ -662,7 +662,9 @@ class NL2SQLOrchestrator:
             stmt = stmt.where(Dataset.datasource_id.in_(allowed_datasource_ids))
         if domain_obj is not None:
             stmt = stmt.where(Dataset.domain_id == domain_obj.id)
-        if not user_ctx.has_role("admin"):
+        if user_ctx.scopes is not None:
+            stmt = stmt.where(Dataset.id.in_(list(user_ctx.scopes)))
+        else:
             if not user_ctx.allowed_domain_ids:
                 return set()
             stmt = stmt.where(Dataset.domain_id.in_(user_ctx.allowed_domain_ids))
@@ -719,6 +721,7 @@ class NL2SQLOrchestrator:
             return max(0, int((time.perf_counter() - t_start) * 1000))
 
         trace = QueryTrace(
+            access_stamp=user_ctx.stamp,
             request_id=req_id,
             user_id=user_ctx.user_id,
             session_id=session_id,
@@ -873,9 +876,7 @@ class NL2SQLOrchestrator:
                 if self._settings is not None
                 else 0.62
             )
-            can_user_unmodeled = user_ctx.has_any_role(
-                ("admin", "analyst")
-            ) and not user_ctx.has_role("viewer")
+            can_user_unmodeled = user_ctx.permits("chat:unmodeled_query")
             allow_unmodeled_fallback = False
             if can_user_unmodeled and not (domain_obj and domain_obj.no_egress) and allowed_ds_ids:
                 ds_unmod_rows = list(
@@ -902,6 +903,9 @@ class NL2SQLOrchestrator:
                     self._session,
                     question=rewritten_question,
                     domain_obj=domain_obj,
+                    allowed_dataset_ids=set(user_ctx.scopes)
+                    if user_ctx.scopes is not None
+                    else None,
                     allowed_domain_ids=allowed_domain_filter(user_ctx),
                     datasource_id=datasource_id,
                     allowed_datasource_ids=allowed_ds_ids,
@@ -909,11 +913,18 @@ class NL2SQLOrchestrator:
                     embedding_provider=self._embedding_provider,
                 )
 
-            stage2_allowed_dataset_ids: set[uuid.UUID] | None = None
+            stage2_allowed_dataset_ids = (
+                set(user_ctx.scopes) if user_ctx.scopes is not None else None
+            )
             skip_stage2_for_cold_start = False
             if stage1_res.catalog_available:
                 if stage1_res.preferred_route == "modeled" and stage1_res.scoped_dataset_ids:
-                    stage2_allowed_dataset_ids = stage1_res.scoped_dataset_ids
+                    if stage2_allowed_dataset_ids is None:
+                        stage2_allowed_dataset_ids = set(stage1_res.scoped_dataset_ids)
+                    else:
+                        stage2_allowed_dataset_ids.intersection_update(
+                            stage1_res.scoped_dataset_ids
+                        )
                 elif stage1_res.preferred_route in ("unmodeled_cold_start", "clarify_scope"):
                     skip_stage2_for_cold_start = True
 

@@ -19,6 +19,9 @@ export interface UserProfile {
   allowed_domain_ids?: string[];
   allowed_domain_codes?: string[];
   capabilities?: string[];
+  access_revision?: number;
+  organizations?: string[];
+  properties?: Record<string,string>;
   last_login_at: string | null;
 }
 
@@ -1322,6 +1325,8 @@ export interface MyPermissionsResponse {
   is_admin: boolean;
   attributes_json: Record<string, unknown>;
   capabilities: string[];
+  organizations?: string[];
+  properties?: Record<string,string>;
   domains: MyDomainAccessItem[];
   summary_warnings: string[];
 }

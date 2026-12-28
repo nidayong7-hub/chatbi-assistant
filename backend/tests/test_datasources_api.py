@@ -162,7 +162,8 @@ async def test_datasources_crud_and_aes_gcm_encryption(
     # List & Get
     lst = await client.get("/api/v1/datasources", headers=viewer_headers)
     assert lst.status_code == 200
-    assert len(lst.json()) == 1
+    assert lst.json() == []  # no registered dataset grant on this source
+    assert len((await client.get("/api/v1/datasources", headers=admin_headers)).json()) == 1
     assert "SuperSecretPgPassword!999" not in lst.text
 
     # Patch updates name & rotates encrypted password (re-verifies read-only)

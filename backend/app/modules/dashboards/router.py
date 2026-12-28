@@ -19,7 +19,7 @@ from app.core.logging import get_request_id
 from app.db.base import utc_now
 from app.db.models import LLMEgressAudit, QueryTrace, QueryTraceStep
 from app.db.session import get_db_session
-from app.modules.auth.dependencies import get_current_user_context
+from app.modules.auth.dependencies import require_operation
 from app.modules.chat.router import get_llm_gateway
 from app.modules.datasources.resolver import ConnectorResolver, get_connector_resolver
 from app.modules.llm_gateway.gateway import LLMGateway
@@ -38,7 +38,7 @@ async def current(
     domain_id: UUID,
     request: Request,
     response: Response,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("dashboard:read")),
     db: AsyncSession = Depends(get_db_session),
 ) -> Board:
     response.headers["Cache-Control"] = "no-store"
@@ -189,6 +189,7 @@ async def audit(
     view: Board, c: Card, action: str, start: float, rows: int, error: str | None = None
 ) -> UUID:
     trace = QueryTrace(
+        access_stamp=view.ctx.stamp,
         id=uuid4(),
         request_id=get_request_id(),
         user_id=view.ctx.user_id,
@@ -249,6 +250,7 @@ def cell(value: Any) -> Any:
 
 @router.post("/cards/{card_key}/export")
 async def export(view: View, card_key: str, payload: Snapshot) -> Response:
+    view.ctx.require("results:export")
     start = time.monotonic()
     c = find(view, payload, card_key)
     data = await read(view, c, payload, payload.result_ref)
@@ -269,6 +271,7 @@ async def export(view: View, card_key: str, payload: Snapshot) -> Response:
 
 @router.post("/cards/{card_key}/drill")
 async def drill(view: View, card_key: str, payload: Drill, request: Request) -> Json:
+    view.ctx.require("chat:ask")
     c = find(view, payload, card_key)
     data = await read(view, c, payload, payload.result_ref)
     conditions = list(data["conditions"])

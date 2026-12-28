@@ -1036,11 +1036,7 @@ async def hybrid_search(
             if ce.is_modeled and (ce_ds is None or not ce_ds.is_active):
                 _bump_stat(local_filter_stats, "inactive_dataset")
                 continue
-            if (
-                allowed_dataset_ids is not None
-                and ce.is_modeled
-                and ce.dataset_id not in allowed_dataset_ids
-            ):
+            if allowed_dataset_ids is not None and ce.dataset_id not in allowed_dataset_ids:
                 _bump_stat(local_filter_stats, "stage1_table_scoped_out")
                 continue
             dom = domains.get(ce.domain_id) if ce.domain_id else None

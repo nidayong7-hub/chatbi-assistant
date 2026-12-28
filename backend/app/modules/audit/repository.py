@@ -39,6 +39,7 @@ class AuditRepository:
         self,
         *,
         user_id: uuid.UUID | None = None,
+        access_stamp: str | None = None,
         execution_status: str | None = None,
         track: str | None = None,
         datasource_id: uuid.UUID | None = None,
@@ -46,6 +47,8 @@ class AuditRepository:
         offset: int = 0,
     ) -> tuple[list[QueryTrace], int]:
         filters = []
+        if access_stamp is not None:
+            filters.append(QueryTrace.access_stamp == access_stamp)
         if user_id is not None:
             filters.append(QueryTrace.user_id == user_id)
         if execution_status:

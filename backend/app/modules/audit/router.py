@@ -12,7 +12,7 @@ from app.db.session import get_db_session
 from app.modules.audit.projection import can_view_dev_trace, project_trace_detail
 from app.modules.audit.repository import AuditRepository
 from app.modules.audit.schemas import AuditTraceDetailResponse, AuditTraceListResponse
-from app.modules.auth.dependencies import get_current_user_context
+from app.modules.auth.dependencies import require_operation
 from app.modules.query_guard.contracts import UserSecurityContext
 
 router = APIRouter(prefix="/audit", tags=["audit"])
@@ -31,14 +31,15 @@ async def list_audit_traces(
     status: str | None = Query(default=None),
     track: str | None = Query(default=None),
     datasource_id: uuid.UUID | None = Query(default=None),
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("trace:read")),
     repo: AuditRepository = Depends(get_audit_repository),
 ) -> AuditTraceListResponse:
     include_dev = can_view_dev_trace(ctx)
-    scoped_user_id = None if include_dev else ctx.user_id
+    scoped_user_id = ctx.user_id
 
     traces, total = await repo.list_traces(
         user_id=scoped_user_id,
+        access_stamp=ctx.stamp,
         execution_status=status,
         track=track,
         datasource_id=datasource_id,
@@ -66,7 +67,7 @@ async def list_audit_traces(
 @router.get("/traces/{trace_id}", response_model=AuditTraceDetailResponse)
 async def get_audit_trace_detail(
     trace_id: uuid.UUID,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("trace:read")),
     repo: AuditRepository = Depends(get_audit_repository),
 ) -> AuditTraceDetailResponse:
     trace = await repo.get_trace_by_id(trace_id)
@@ -74,7 +75,7 @@ async def get_audit_trace_detail(
         raise NotFoundError("Audit trace not found", code="TRACE_NOT_FOUND")
 
     include_dev = can_view_dev_trace(ctx)
-    if not include_dev and trace.user_id != ctx.user_id:
+    if trace.user_id != ctx.user_id or trace.access_stamp != ctx.stamp:
         raise ForbiddenError(
             "You do not have access to this audit trace",
             code="TRACE_FORBIDDEN",

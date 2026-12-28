@@ -411,6 +411,7 @@ async def run_stage1_catalog_retrieval(
     allowed_domain_ids: set[uuid.UUID] | None,
     datasource_id: uuid.UUID | None,
     allowed_datasource_ids: set[uuid.UUID],
+    allowed_dataset_ids: set[uuid.UUID] | None = None,
     settings: Settings | None = None,
     embedding_provider: EmbeddingProvider | None = None,
 ) -> Stage1CatalogResult:
@@ -423,6 +424,8 @@ async def run_stage1_catalog_retrieval(
     cat_stmt = select(TableCatalogEntry).where(TableCatalogEntry.is_active.is_(True))
     if datasource_id is not None:
         cat_stmt = cat_stmt.where(TableCatalogEntry.datasource_id == datasource_id)
+    if allowed_dataset_ids is not None:
+        cat_stmt = cat_stmt.where(TableCatalogEntry.dataset_id.in_(allowed_dataset_ids))
     if allowed_datasource_ids:
         cat_stmt = cat_stmt.where(TableCatalogEntry.datasource_id.in_(allowed_datasource_ids))
     else:
@@ -509,6 +512,7 @@ async def run_stage1_catalog_retrieval(
         allowed_domain_ids=allowed_domain_ids,
         datasource_id=datasource_id,
         allowed_datasource_ids=allowed_datasource_ids,
+        allowed_dataset_ids=allowed_dataset_ids,
         settings=cfg,
         embedding_provider=embedding_provider,
         query_no_egress=bool(domain_obj and domain_obj.no_egress),

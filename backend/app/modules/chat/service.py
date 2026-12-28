@@ -143,7 +143,7 @@ class ChatService:
         limit: int = 50,
         offset: int = 0,
     ) -> list[ChatSession]:
-        scoped_user = None if user_ctx.has_role("admin") else user_ctx.user_id
+        scoped_user = user_ctx.user_id
         return await self._repo.list_sessions(user_id=scoped_user, limit=limit, offset=offset)
 
     async def get_owned_session(
@@ -154,7 +154,7 @@ class ChatService:
         sess = await self._repo.get_session_by_id(session_id)
         if sess is None:
             raise NotFoundError("Chat session not found", code="SESSION_NOT_FOUND")
-        if sess.user_id != user_ctx.user_id and not user_ctx.has_role("admin"):
+        if sess.user_id != user_ctx.user_id:
             raise ForbiddenError("You do not have access to this chat session", code="FORBIDDEN")
         if sess.dashboard_locked:
             if sess.user_id != user_ctx.user_id or not sess.domain_id or not sess.dataset_id:
@@ -203,11 +203,17 @@ class ChatService:
         await self.get_owned_session(session_id, user_ctx)
         include_dev = can_view_dev_trace(user_ctx)
         msgs = await self._repo.list_messages(session_id, limit=limit)
-        if not include_dev:
-            for m in msgs:
-                m.metadata_json = _sanitize_message_metadata(
-                    m.metadata_json or {}, include_dev=False
-                )
+
+        for m in msgs:
+            # Detach so redaction never mutates the stored conversation.
+            self._repo.session.expunge(m)
+            meta = dict(m.metadata_json or {})
+            if m.role != "user" and meta.get("access_stamp") != user_ctx.stamp:
+                m.content = "权限版本已变化，请重新问数。"
+                m.query_trace_id = None
+                meta = {}
+            meta.pop("access_stamp", None)
+            m.metadata_json = _sanitize_message_metadata(meta, include_dev=include_dev)
         return msgs
 
     async def get_owned_message(
@@ -291,6 +297,7 @@ class ChatService:
         except QueryGuardError as exc:
             gr_ms = max(0, int((time.perf_counter() - t_gr) * 1000))
             trace = QueryTrace(
+                access_stamp=user_ctx.stamp,
                 request_id=req_id,
                 user_id=user_ctx.user_id,
                 dataset_id=bundle.dataset.id,
@@ -353,6 +360,7 @@ class ChatService:
             db_ms = max(0, int((time.perf_counter() - t_db) * 1000))
             total_ms = max(0, int((time.perf_counter() - t_total) * 1000))
             trace = QueryTrace(
+                access_stamp=user_ctx.stamp,
                 request_id=req_id,
                 user_id=user_ctx.user_id,
                 dataset_id=bundle.dataset.id,
@@ -414,6 +422,7 @@ class ChatService:
 
         total_ms = max(1, int((time.perf_counter() - t_total) * 1000))
         trace = QueryTrace(
+            access_stamp=user_ctx.stamp,
             request_id=req_id,
             user_id=user_ctx.user_id,
             dataset_id=bundle.dataset.id,
@@ -651,7 +660,10 @@ class ChatService:
     ) -> tuple[str, str, str]:
         """Export stored message query results as formula-safe CSV or JSON."""
         msg = await self.get_owned_message(message_id, user_ctx)
+        user_ctx.require("results:export")
         meta = msg.metadata_json or {}
+        if msg.role != "assistant" or meta.get("access_stamp") != user_ctx.stamp:
+            raise ForbiddenError("历史权限已变化，请重新问数", code="STALE_RESULT")
         columns: list[str] = list(meta.get("columns") or [])
         rows: list[list[Any]] = list(meta.get("rows") or [])
         if not columns:

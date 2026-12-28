@@ -13,6 +13,7 @@ from app.db.base import Base, JSONType, TimestampMixin, UUIDPrimaryKeyMixin
 
 class QueryTrace(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "query_traces"
+    access_stamp: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     request_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     user_id: Mapped[uuid.UUID] = mapped_column(

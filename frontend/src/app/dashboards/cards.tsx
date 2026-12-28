@@ -186,7 +186,7 @@ export function Tile({
   signal: AbortSignal;
   drillLock: { current: boolean };
 }) {
-  const { canViewDevTrace } = useApp(),
+  const { canViewDevTrace,user } = useApp(),
     router = useRouter();
   const [table, setTable] = useState(false),
     [big, setBig] = useState(false),
@@ -271,7 +271,7 @@ export function Tile({
       {state &&
         !c.pending &&
         icon("单卡刷新", <RefreshCw size={15} />, refresh)}
-      {data && icon("导出 CSV", <Download size={15} />, () => act("export"))}
+      {data && user?.capabilities?.includes("results:export") && icon("导出 CSV", <Download size={15} />, () => act("export"))}
       {data && canViewDevTrace && c.actions.includes("trace") && (
         <button className="flat" onClick={() => setTrace(true)}>
           SQL / Trace

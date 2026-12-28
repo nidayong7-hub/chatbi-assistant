@@ -3,7 +3,7 @@
 import * as React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
-  advanceSessionEpoch,
+  advanceSessionEpoch,ApiError,
   api,
   getSessionEpoch,
   setAccessToken,
@@ -216,6 +216,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [resetUserScopedState]
   );
 
+  // Refresh after a role change or revocation in another tab/device.
+  React.useEffect(()=>{
+    if (USE_MOCK || !user) return;
+    const epoch=getSessionEpoch()
+    const abort=new AbortController()
+    async function check(){
+      if(document.hidden || epoch!==getSessionEpoch())return
+      try{
+        const profile=await api.getMe(abort.signal);
+        if (!abort.signal.aborted && epoch===getSessionEpoch() && profile.access_revision!==user?.access_revision) switchUser(profile)
+      }catch(e){
+        if(!abort.signal.aborted && epoch===getSessionEpoch() && e instanceof ApiError && e.status===401){
+          setAccessToken(null,epoch)
+          switchUser(null)
+        }
+      }
+    }
+    const timer=window.setInterval(check,30000)
+    window.addEventListener("focus",check)
+    return ()=>{abort.abort();window.clearInterval(timer);window.removeEventListener("focus",check)}
+  },[user,switchUser])
   // Guard against direct setUser() changes across different account IDs
   React.useEffect(() => {
     const nextId = user?.id ?? null;

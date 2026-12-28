@@ -187,3 +187,27 @@ async def client(test_app: FastAPI) -> AsyncIterator[AsyncClient]:
     transport = ASGITransport(app=test_app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
         yield ac
+
+
+@pytest.fixture
+async def sales_operator(db_session, seeded_users):
+    """Explicit business + own dev-trace grant for suites exercising the sales dataset.
+
+    Keep the ordinary seeded admin pure. No role grants all business domains.
+    """
+    operator = Role(name="developer", description="Test business operator")
+    db_session.add(operator)
+    await db_session.flush()
+    db_session.add_all(
+        [
+            UserRole(user_id=seeded_users["admin"]["id"], role_id=operator.id),
+            DomainPermission(
+                domain_id=seeded_users["viewer"]["domain_id"],
+                subject_type="role",
+                subject_id=operator.id,
+                permission="read",
+            ),
+        ]
+    )
+    await db_session.commit()
+    return operator

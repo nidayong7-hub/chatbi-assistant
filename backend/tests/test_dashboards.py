@@ -20,7 +20,7 @@ from app.modules.datasources.resolver import get_connector_resolver
 
 def test_head_and_csv():
     scripts = ScriptDirectory.from_config(Config("alembic.ini"))
-    assert scripts.get_heads() == ["0010_domain_dashboards"]
+    assert scripts.get_heads() == ["0011_access_v2"]
     assert len(scripts.get_heads()[0]) <= 32
     assert cell(-12) == -12
     for s in ["  =A1", " +1", "\tstart", " \rnow", "@x", "-2"]:
@@ -48,7 +48,7 @@ class Connector:
 
 
 @pytest.fixture
-async def setup_board(db_session, seeded_users, client, test_app):
+async def setup_board(db_session, seeded_users, client, test_app, sales_operator):
     viewer = seeded_users["viewer"]
     did = viewer["domain_id"]
     source = DataSource(
@@ -277,6 +277,7 @@ def test_roundtrip(tmp_path, monkeypatch):
         cfg = Config("alembic.ini")
         command.upgrade(cfg, "head")
         with sqlite3.connect(path) as conn:
+            assert conn.execute("SELECT revision FROM access_state").fetchone() == (0,)
             assert conn.execute("SELECT COUNT(*) FROM domain_dashboard_cards").fetchone() == (0,)
             assert "dashboard_locked" in [
                 r[1] for r in conn.execute("PRAGMA table_info(chat_sessions)")

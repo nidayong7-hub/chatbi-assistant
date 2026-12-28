@@ -98,7 +98,7 @@ async def test_worker_both_scopes_and_kill():
 
 
 @pytest.fixture
-async def sales(test_app, client, db_session, test_settings, seeded_users):
+async def sales(test_app, client, db_session, test_settings, seeded_users, sales_operator):
     seed = await _seed_sales_semantic(
         db_session, test_settings, sales_domain_id=seeded_users["viewer"]["domain_id"]
     )

@@ -29,7 +29,7 @@ PLAN = {"dataset": "dws_sales_orders", "metrics": ["gmv"]}
 
 
 @pytest.fixture
-async def env(db_session, client, test_app, test_settings, seeded_users):
+async def env(db_session, client, test_app, test_settings, seeded_users, sales_operator):
     seed = await _seed_sales_semantic(
         db_session, test_settings, sales_domain_id=seeded_users["viewer"]["domain_id"]
     )
@@ -83,6 +83,14 @@ async def test_refresh_rbac_limits_failure_and_yaml(env, client, db_session, see
     assert result.status_code == 200, result.text
     assert result.json()["synced_value_count"] == 2 and "iPhone" not in result.text
     assert "DISTINCT" in conn.executed_sqls[0] and "LIMIT 100" in conn.executed_sqls[0]
+    exported = await client.get(
+        "/api/v1/semantic/yaml/export?domain_code=sales&format=yaml", headers=h
+    )
+    assert exported.status_code == 403  # a protected domain cannot be exported wholesale
+    from app.db.models import CLSPolicy
+
+    await db_session.execute(delete(CLSPolicy))
+    await db_session.commit()
     exported = await client.get(
         "/api/v1/semantic/yaml/export?domain_code=sales&format=yaml", headers=h
     )

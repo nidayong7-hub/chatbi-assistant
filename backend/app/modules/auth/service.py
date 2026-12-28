@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
+from sqlalchemy import select
+
 from app.core.config import Settings
 from app.core.errors import BadRequestError, UnauthorizedError
 from app.core.security import (
@@ -19,8 +21,11 @@ from app.core.security import (
     password_needs_rehash,
     verify_password,
 )
+from app.db.models import Domain
 from app.db.models.auth import User
 from app.db.models.governance import CLSPolicy, RLSPolicy
+from app.modules.access.engine import build_context, merge_protections, operations, rules_for
+from app.modules.access.models import Config
 from app.modules.auth.repository import AuthRepository
 from app.modules.auth.schemas import (
     MyColumnProtectionItem,
@@ -70,28 +75,7 @@ def _ensure_utc(dt: datetime) -> datetime:
 
 def compute_role_capabilities(roles: list[str] | tuple[str, ...]) -> list[str]:
     """Derive deterministic UI/API capability codes from canonical role names."""
-    role_set = {r.lower() for r in roles}
-    caps: set[str] = {"chat:ask", "semantic:read", "explorer:read_registered"}
-    if "admin" in role_set:
-        caps.update(
-            {
-                "governance:manage",
-                "datasources:manage",
-                "semantic:manage",
-                "explorer:browse_raw",
-                "chat:unmodeled_query",
-                "trace:view_dev",
-            }
-        )
-    if "analyst" in role_set:
-        caps.update({"semantic:edit_authorized"})
-        if "viewer" not in role_set:
-            caps.add("chat:unmodeled_query")
-    if "data_steward" in role_set:
-        caps.update({"semantic:edit_authorized"})
-    if role_set & {"developer", "engineer", "security_auditor", "auditor"}:
-        caps.add("trace:view_dev")
-    return sorted(caps)
+    return sorted({op for role in roles for op in operations(Config(), role)})
 
 
 class AuthService:
@@ -124,22 +108,18 @@ class AuthService:
         )
 
     async def _build_profile(self, user: User, roles: list[str]) -> UserProfile:
-        is_admin = "admin" in roles
-        if is_admin:
-            domain_ids = await self._repo.get_all_active_domain_ids()
-        else:
-            role_ids = await self._repo.get_user_role_ids(user.id)
-            domain_ids = await self._repo.get_allowed_domain_ids(user.id, role_ids)
-        domain_codes = await self._repo.get_allowed_domain_codes(
-            is_admin=is_admin,
-            allowed_domain_ids=domain_ids,
+        ctx = await self.security_context(user.id)
+        codes = await self._repo.get_allowed_domain_codes(
+            is_admin=False, allowed_domain_ids=ctx.allowed_domain_ids
         )
-        return self._to_profile(
-            user,
-            roles,
-            allowed_domain_ids=domain_ids,
-            allowed_domain_codes=domain_codes,
+        profile = self._to_profile(
+            user, roles, allowed_domain_ids=ctx.allowed_domain_ids, allowed_domain_codes=codes
         )
+        profile.capabilities = ctx.capabilities or []
+        profile.access_revision = ctx.revision
+        profile.organizations = ctx.organizations
+        profile.properties = ctx.properties
+        return profile
 
     async def _issue_session(self, user: User, roles: list[str]) -> AuthSessionResult:
         raw_refresh = generate_refresh_token()
@@ -266,14 +246,33 @@ class AuthService:
         roles = await self._repo.get_user_roles(user.id)
         role_ids = await self._repo.get_user_role_ids(user.id)
         allowed_domains = await self._repo.get_allowed_domain_ids(user.id, role_ids)
-        return UserSecurityContext(
-            user_id=user.id,
-            username=user.username,
-            email=user.email,
-            roles=roles,
-            attributes_json=dict(user.attributes_json or {}),
-            allowed_domain_ids=allowed_domains,
-        )
+        ctx = await build_context(self._repo.session, user, roles, allowed_domains)
+        # Include legacy policy content in the history/cache stamp as well. Old rows
+        # can change independently of V2 (for example during an offline import).
+        scopes = ctx.scopes or {}
+        ids = list(scopes)
+        for r in await self._repo.get_applicable_rls_policies(
+            dataset_ids=ids, user_id=user.id, role_ids=role_ids
+        ):
+            scope = scopes[r.dataset_id]
+            pred = r.predicate_json or {}
+            scope.setdefault("legacy_rows", {})[str(r.id)] = pred
+            key = pred.get("attr_key")
+            if (
+                key
+                and ctx.attributes_json.get(key) in (None, "", [])
+                and not set(pred.get("bypass_roles") or []).intersection(roles)
+            ):
+                scope["missing"] = str(key)
+        for c in await self._repo.get_applicable_cls_policies(
+            dataset_ids=ids, user_id=user.id, role_ids=role_ids
+        ):
+            scopes[c.dataset_id].setdefault("legacy_cols", {})[str(c.id)] = [
+                c.column_name,
+                c.action,
+                c.mask_config_json,
+            ]
+        return ctx
 
     async def get_profile(self, user_id: uuid.UUID) -> UserProfile:
         user = await self._repo.get_user_by_id(user_id)
@@ -332,11 +331,13 @@ class AuthService:
         is_admin = "admin" in role_set
         attrs = dict(user.attributes_json or {})
 
-        dom_access_pairs = await self._repo.get_active_domains_with_access(
-            is_admin=is_admin,
-            user_id=user.id,
-            role_ids=role_ids,
-        )
+        ctx = await self.security_context(user.id)
+        dom_access_pairs = [
+            (d, "read")
+            for d in await self._repo.session.scalars(
+                select(Domain).where(Domain.id.in_(ctx.allowed_domain_ids)).order_by(Domain.code)
+            )
+        ]
         domain_ids = [d.id for d, _ in dom_access_pairs]
         datasets = await self._repo.get_active_datasets_for_domains(domain_ids)
         dataset_ids = [ds.id for ds in datasets]
@@ -364,6 +365,10 @@ class AuthService:
         missing_attr_domains: list[str] = []
 
         for ds in datasets:
+            if not ctx.dataset_allowed(ds.id, ds.domain_id):
+                continue
+            scope = (ctx.scopes or {}).get(ds.id, {})
+            extra_rls, extra_cls = rules_for(scope)
             ds_rls = rls_by_ds.get(ds.id, [])
             summaries: list[str] = []
             has_missing_attr = False
@@ -394,6 +399,12 @@ class AuthService:
                     any_applied = True
                     summaries.append("按预设业务范围受控过滤")
 
+            if extra_rls:
+                any_applied = True
+            for g in scope.get("grants", []):
+                summaries.append(g["role"] + " · " + ("按条件授权" if g["groups"] else "全部记录"))
+            for ban in scope.get("bans", []):
+                summaries.append(ban["role"] + " · 显式禁止优先")
             if has_missing_attr:
                 row_scope_status: Literal["unrestricted", "filtered", "restricted_missing_attr"] = (
                     "restricted_missing_attr"
@@ -409,20 +420,32 @@ class AuthService:
 
             # Merge CLS policies affecting THIS user by highest severity;
             # never expose policy IDs, SQL templates, mask configs, or other roles/users.
+            from app.modules.query_guard.contracts import CLSRule
+
+            legacy_cols = cls_by_ds.get(ds.id, [])
+            protections: list[CLSPolicy | CLSRule] = [
+                *merge_protections(
+                    extra_cls,
+                    {c.column_name.casefold() for c in legacy_cols if c.action != "allow"},
+                ),
+                *legacy_cols,
+            ]
             eff_cls: dict[str, str] = {}
-            for cp in cls_by_ds.get(ds.id, []):
-                action = str(cp.action)
+            for protection in protections:
+                action = str(protection.action)
                 if action not in _CLS_SEVERITY:
                     action = "mask_partial"
-                col_key = cp.column_name.strip()
+                col_key = protection.column_name.strip()
                 prev = eff_cls.get(col_key.lower())
                 if prev is None or _CLS_SEVERITY[action] >= _CLS_SEVERITY[prev]:
                     eff_cls[col_key.lower()] = action
 
             # Preserve canonical column casing from first matching rule
             col_casing: dict[str, str] = {}
-            for cp in cls_by_ds.get(ds.id, []):
-                col_casing.setdefault(cp.column_name.strip().lower(), cp.column_name.strip())
+            for protection in protections:
+                col_casing.setdefault(
+                    protection.column_name.strip().lower(), protection.column_name.strip()
+                )
 
             masked_columns: list[MyColumnProtectionItem] = []
             for lower_col, eff_action in eff_cls.items():
@@ -468,7 +491,7 @@ class AuthService:
                 )
             )
 
-        summary_warnings: list[str] = []
+        summary_warnings: list[str] = sorted(set(ctx.rejected.values()))
         if not domain_items:
             summary_warnings.append("当前账号暂未获得任何主题域访问授权，请联系管理员配置。")
         if missing_attr_domains:
@@ -484,7 +507,10 @@ class AuthService:
             roles=roles,
             is_admin=is_admin,
             attributes_json=attrs,
-            capabilities=compute_role_capabilities(roles),
+            capabilities=ctx.capabilities or [],
+            organizations=ctx.organizations,
+            properties=ctx.properties,
+            access_revision=ctx.revision,
             domains=domain_items,
             summary_warnings=summary_warnings,
         )

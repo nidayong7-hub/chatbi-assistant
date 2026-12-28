@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings, get_settings
 from app.core.errors import BadRequestError
 from app.db.session import get_db_session
-from app.modules.auth.dependencies import get_current_user_context, require_roles
+from app.modules.auth.dependencies import require_operation, require_roles
 from app.modules.files.schemas import (
     CleanupExpiredResponse,
     FileUploadResponse,
@@ -54,7 +54,7 @@ async def _read_upload_bounded(file: UploadFile, *, max_bytes: int, max_mb: int)
 async def upload_file(
     file: UploadFile = File(...),
     ttl_hours: int = Form(default=24),
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("files:upload")),
     settings: Settings = Depends(get_settings),
     service: FileUploadService = Depends(get_file_upload_service),
 ) -> FileUploadResponse:
@@ -72,7 +72,7 @@ async def upload_file(
 
 @router.get("", response_model=list[UploadedFileItem])
 async def list_uploaded_files(
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("files:upload")),
     service: FileUploadService = Depends(get_file_upload_service),
 ) -> list[UploadedFileItem]:
     return await service.list_files(ctx)
@@ -81,7 +81,7 @@ async def list_uploaded_files(
 @router.delete("/{file_id}")
 async def delete_uploaded_file(
     file_id: uuid.UUID,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("files:upload")),
     service: FileUploadService = Depends(get_file_upload_service),
 ) -> dict[str, object]:
     await service.delete_file(file_id, ctx)

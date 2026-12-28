@@ -51,6 +51,7 @@ class Settings(BaseSettings):
     database_max_overflow: int = 20
 
     # Redis & ARQ
+    dashboard_redis_url: str | None = None  # Dedicated, non-persistent aggregate cache
     redis_url: str = "redis://localhost:6379/0"
     arq_queue_name: str = "chatbi:default"
 

@@ -6,11 +6,12 @@ import uuid
 from typing import Literal
 
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 
 from app.core.config import Settings
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
+from app.db.models.dashboards import Dashboard, DashboardCard
 from app.db.models.datasources import DataSource
 from app.db.models.semantic import BusinessRule, Dataset, Dimension, Domain, GoldenSQL, Metric
 from app.modules.datasources.service import can_access_datasource
@@ -187,6 +188,12 @@ class SemanticService:
                 f"{len(rules)} business rule(s). Pass force=true to cascade delete.",
                 code="DOMAIN_NOT_EMPTY",
             )
+        # Drop references before deleting datasets (RESTRICT), including on SQLite.
+        board_ids = select(Dashboard.id).where(Dashboard.domain_id == domain.id)
+        await self._repo.session.execute(
+            delete(DashboardCard).where(DashboardCard.dashboard_id.in_(board_ids))
+        )
+        await self._repo.session.execute(delete(Dashboard).where(Dashboard.domain_id == domain.id))
         await invalidate_domain_embeddings(
             self._repo.session, domain_id=domain.id, delete_rows=True
         )
@@ -325,6 +332,10 @@ class SemanticService:
     async def delete_dataset(self, dataset_id: uuid.UUID, ctx: UserSecurityContext) -> None:
         ds = await self._require_dataset(dataset_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
+        if await self._repo.session.scalar(
+            select(DashboardCard.id).where(DashboardCard.dataset_id == ds.id)
+        ):
+            raise ConflictError("请先移除引用该资源的看板卡片", code="DASHBOARD_IN_USE")
         await invalidate_dataset_embeddings(self._repo.session, dataset_id=ds.id, delete_rows=True)
         await self._repo.delete(ds)
         await self._repo.commit()
@@ -491,6 +502,10 @@ class SemanticService:
             raise NotFoundError("Metric not found", code="METRIC_NOT_FOUND")
         ds = await self._require_dataset(m.dataset_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
+        if await self._repo.session.scalar(
+            select(DashboardCard.id).where(DashboardCard.metric_id == m.id)
+        ):
+            raise ConflictError("请先移除引用该资源的看板卡片", code="DASHBOARD_IN_USE")
         await revoke_trial(self._repo.session, ds, m.code)
         await invalidate_entity_embeddings(
             self._repo.session, entity_type="metric", entity_id=m.id, delete_rows=True
@@ -630,6 +645,15 @@ class SemanticService:
             raise NotFoundError("Dimension not found", code="DIMENSION_NOT_FOUND")
         ds = await self._require_dataset(dim.dataset_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
+        cards = await self._repo.session.scalars(
+            select(DashboardCard).where(DashboardCard.dataset_id == ds.id)
+        )
+        if any(
+            str(dim.id) in card.options_json.get("dimension_ids", [])
+            or str(dim.id) == card.options_json.get("time_dimension_id")
+            for card in cards
+        ):
+            raise ConflictError("请先移除引用该维度的看板卡片", code="DASHBOARD_IN_USE")
         await invalidate_entity_embeddings(
             self._repo.session, entity_type="dimension", entity_id=dim.id, delete_rows=True
         )

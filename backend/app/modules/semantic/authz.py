@@ -42,6 +42,12 @@ async def has_domain_manage_permission(
     if not ctx.has_any_role(("analyst", "data_steward")):
         return False
 
+    return await has_explicit_manage(session, ctx, domain_id)
+
+
+async def has_explicit_manage(
+    session: AsyncSession, ctx: UserSecurityContext, domain_id: uuid.UUID
+) -> bool:
     role_ids: list[uuid.UUID] = []
     if ctx.roles:
         res = await session.execute(select(Role.id).where(Role.name.in_(ctx.roles)))

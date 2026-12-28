@@ -1,5 +1,9 @@
 "use client";
 
+import { ResultHistory } from "./result-history";
+import { ChartRenderer } from "@/components/shared/chart-renderer";
+import { request, storageKey, type Handoff } from "@/app/dashboards/model";
+import type { ChartSpec } from "@/types/contracts";
 import * as React from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
@@ -95,6 +99,7 @@ interface LiveStreamMessage {
   explanation?: string;
   sqlPreview?: string | null;
   spec?: SemanticQuerySpec | null;
+  chartSpec?: ChartSpec | null;
   columns?: string[];
   rows?: unknown[][];
   truncated?: boolean;
@@ -161,6 +166,10 @@ export function ChatWorkbench() {
     toast,
   } = useApp();
 
+  const [locked, setLocked] = React.useState<Handoff | null>(null);
+  const [handoffStatus, setHandoffStatus] = React.useState("");
+  const handingOff = React.useRef(false);
+  const composer = React.useRef<HTMLTextAreaElement>(null);
   const [domain, setDomain] = React.useState<string>("sales");
   const [liveDomains, setLiveDomains] = React.useState<SemanticDomainItem[]>([]);
   const [datasourceId, setDatasourceId] = React.useState<string | null>(null);
@@ -244,12 +253,12 @@ export function ChatWorkbench() {
     [domain, liveDomains]
   );
   const currentDomain = DOMAINS[domain as DomainKey] ?? DOMAINS.sales;
-  const currentDomainName = activeLiveDomain?.name ?? currentDomain.name;
+  const currentDomainName = locked?.domain_name ?? activeLiveDomain?.name ?? currentDomain.name;
 
   const ensureSessionId = React.useCallback(
     async (reqEpoch: number, signal: AbortSignal, source?: string | null): Promise<string | null> => {
-      if (USE_MOCK) return "sess-demo-001";
       if (liveSessionId) return liveSessionId;
+      if (USE_MOCK) return "sess-demo-001";
       const created = await api.createChatSession(
         {
           title: source ? "指定数据源问数" : `${currentDomainName} 会话`,
@@ -327,7 +336,7 @@ export function ChatWorkbench() {
       }
     ) => {
       const q = question.trim();
-      if (!q) return;
+      if (!q || handoffStatus || locked?.block_reason) return;
       const msgId = `live-${Date.now()}`;
       const activeDom = opts?.overrideDomain ?? domain;
       const source = opts?.datasourceId === undefined ? datasourceId : opts.datasourceId;
@@ -371,7 +380,7 @@ export function ChatWorkbench() {
         }
         for await (const evt of api.streamAsk({
           sessionId,
-          domain: activeDom,
+          domain: locked?.domain_code ?? activeDom,
           question: q,
           datasourceId: source,
           anchoredTable: activeTbl,
@@ -447,6 +456,7 @@ export function ChatWorkbench() {
                 return {
                   ...m,
                   badge: evt.caliber_badge ?? m.badge,
+                  chartSpec: evt.chart_spec,
                   columns: evt.columns,
                   rows: evt.rows,
                   truncated: evt.truncated,
@@ -534,7 +544,7 @@ export function ChatWorkbench() {
         }
       }
     },
-    [anchoredTable, canViewDevTrace, datasourceId, domain, ensureSessionId, dimensions]
+    [handoffStatus, locked, anchoredTable, canViewDevTrace, datasourceId, domain, ensureSessionId, dimensions]
   );
 
   async function switchDimension(msg: LiveStreamMessage, alternative: Alternative) {
@@ -547,6 +557,7 @@ export function ChatWorkbench() {
       if (epoch !== getSessionEpoch()) return;
       if (data.llm_call_count !== 0) throw new Error("无法验证重算次数");
       update({
+        chartSpec: "chart_spec" in data ? data.chart_spec : null,
         columns: data.columns,
         rows: data.raw_rows,
         summary: data.summaryText,
@@ -568,8 +579,36 @@ export function ChatWorkbench() {
     }
   }
 
+  // A handoff never flows through the URL auto-send path, even under StrictMode.
+  React.useEffect(() => {
+    const ref = sessionStorage.getItem(storageKey);
+    if (!ref || handingOff.current) return;
+    handingOff.current = true;
+    sessionStorage.removeItem(storageKey);
+    const epoch = getSessionEpoch();
+    askAbortRef.current?.abort();
+    setLiveMessages([]);
+    setLiveSessionId(null);
+    setDatasourceId(null);
+    setAnchoredTable(null);
+    setHandoffStatus("正在创建看板会话…");
+    request<Handoff>("/chat/sessions", { handoff_ref: ref }).then(session => {
+      if (epoch !== getSessionEpoch() || !handingOff.current) return;
+      setLocked(session);
+      setLiveSessionId(session.id);
+      setDomain(session.domain_code);
+      setInputValue(session.prefill);
+      setHandoffStatus("");
+      requestAnimationFrame(() => composer.current?.focus());
+    }).catch(() => {
+      if (epoch === getSessionEpoch() && handingOff.current)
+        setHandoffStatus("预填已过期或权限已变化，请返回数据看板重试。");
+    });
+  }, []);
+
   // Sync URL query params (?domain=&table=&q=) from Explorer / Semantic Layer links
   React.useEffect(() => {
+    if (handingOff.current) return;
     const domParam = searchParams.get("domain");
     const source = searchParams.get("datasource_id");
     const tblParam = searchParams.get("table");
@@ -601,6 +640,10 @@ export function ChatWorkbench() {
     const nextId = user?.id ?? null;
     if (prevChatUserRef.current !== nextId) {
       prevChatUserRef.current = nextId;
+      handingOff.current = false;
+      setInputValue("");
+      setLocked(null);
+      setHandoffStatus("");
       askAbortRef.current?.abort();
       setIsStreaming(false);
       setLiveMessages([]);
@@ -612,6 +655,10 @@ export function ChatWorkbench() {
   }, [user?.id]);
 
   const resetDemoSession = () => {
+    handingOff.current = false;
+    setInputValue("");
+    setLocked(null);
+    setHandoffStatus("");
     askAbortRef.current?.abort();
     setIsStreaming(false);
     setLiveMessages([]);
@@ -636,7 +683,7 @@ export function ChatWorkbench() {
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden">
       {/* Secondary Left Context Sidebar (248px) */}
-      <aside className="hidden w-[248px] shrink-0 flex-col gap-4 overflow-y-auto border-r border-cb-border bg-[#FCFDFE] px-3 py-3.5 lg:flex">
+      {locked || handoffStatus ? null : <aside className="hidden w-[248px] shrink-0 flex-col gap-4 overflow-y-auto border-r border-cb-border bg-[#FCFDFE] px-3 py-3.5 lg:flex">
         <div>
           <div className="mb-2 flex items-center justify-between text-[11.5px] font-semibold text-cb-text-3">
             <span>主题域切换</span>
@@ -783,14 +830,20 @@ export function ChatWorkbench() {
             </div>
           </div>
         )}
-      </aside>
+      </aside>}
 
       {/* Main Chat Area */}
       <div className="flex min-w-0 flex-1 flex-col bg-cb-bg">
         {/* Top Context Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cb-border bg-cb-surface px-5 py-2 text-[12.5px]">
           <div className="flex flex-wrap items-center gap-2">
-            {!datasourceId && activeLiveDomain ? (
+            {!USE_MOCK && liveSessionId && !isStreaming && <ResultHistory key={liveSessionId} sessionId={liveSessionId} />}
+            {locked || handoffStatus ? <>
+              <Link className="text-blue-700" href="/dashboards">← 数据看板</Link>
+              {locked && <><TrustBadge variant="slate">已锁定 · {locked.domain_name} / {locked.dataset_name}</TrustBadge>{locked.block_reason}</>}
+              {handoffStatus}
+              <button onClick={resetDemoSession}>新建会话</button>
+            </> : !datasourceId && activeLiveDomain ? (
               <>
                 <span className="font-bold text-cb-text">{activeLiveDomain.name}</span>
                 <TrustBadge variant="slate">{activeLiveDomain.code}</TrustBadge>
@@ -852,7 +905,9 @@ export function ChatWorkbench() {
         {/* Feed */}
         <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-6">
           <div className="mx-auto flex max-w-[980px] flex-col gap-4 pb-4">
-            {USE_MOCK ? (
+            {locked || handoffStatus ? (!liveMessages.length && <div className="my-16 text-center text-sm text-slate-500">
+              {handoffStatus || "来自数据看板的推荐追问 · 0 条已发消息，可修改后发送"}
+            </div>) : USE_MOCK ? (
               <>
                 {/* Scenario 1: Ambiguity Clarification */}
                 <div className="flex justify-end">
@@ -1204,7 +1259,7 @@ export function ChatWorkbench() {
                     {!USE_MOCK && msg.spec && msg.status === "done" && (
                       <LiveRecompute spec={msg.spec} onResult={(data) =>
                         setLiveMessages(prev => prev.map(m => m.id !== msg.id ? m : {
-                          ...m, spec: data.spec, rows: data.raw_rows, columns: data.columns,
+                          ...m, chartSpec: "chart_spec" in data ? data.chart_spec : null, spec: data.spec, rows: data.raw_rows, columns: data.columns,
                           summary: data.summaryText, sqlPreview: data.sql, truncated: data.truncated,
                           traceId: data.traceId, stepTraces: [], explanation: "已重新计算 · 0 次 LLM",
                         }))
@@ -1225,46 +1280,7 @@ export function ChatWorkbench() {
                       msg.status !== "error" &&
                       msg.columns &&
                       msg.rows && (
-                      <div className="overflow-x-auto rounded-lg border border-cb-border">
-                        <table className="w-full border-collapse text-[12.5px]">
-                          <thead>
-                            <tr className="bg-cb-bg text-cb-text-3">
-                              {msg.columns.map((col, idx) => (
-                                <th
-                                  key={col}
-                                  className={cn(
-                                    "px-3 py-2 font-semibold",
-                                    idx === 0 ? "text-left" : "text-right"
-                                  )}
-                                >
-                                  {col}
-                                </th>
-                              ))}
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {msg.rows.map((row, ri) => (
-                              <tr key={ri} className="border-t border-slate-100">
-                                {row.map((cell, ci) => (
-                                  <td
-                                    key={ci}
-                                    className={cn(
-                                      "px-3 py-2",
-                                      ci === 0
-                                        ? "font-medium text-cb-text"
-                                        : "tabular text-right text-cb-text-2"
-                                    )}
-                                  >
-                                    {typeof cell === "number"
-                                      ? cell.toLocaleString("zh-CN")
-                                      : String(cell)}
-                                  </td>
-                                ))}
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
+                        <ChartRenderer data={{ columns: msg.columns, rows: msg.rows, chart_spec: msg.chartSpec, truncated: msg.truncated }} />
                     )}
                     {canViewDevTrace &&
                       !msg.hasError &&
@@ -1282,7 +1298,7 @@ export function ChatWorkbench() {
         {/* Composer */}
         <div className="shrink-0 border-t border-cb-border bg-cb-surface px-4 pb-3.5 pt-2.5 sm:px-6">
           <div className="mx-auto flex max-w-[980px] flex-col gap-2">
-            {USE_MOCK && (
+            {USE_MOCK && !locked && !handoffStatus && (
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
@@ -1323,6 +1339,8 @@ export function ChatWorkbench() {
 
             <div className="flex items-end gap-2.5 rounded-[11px] border-[1.5px] border-cb-border-strong bg-cb-surface py-2 pl-3.5 pr-2.5 focus-within:border-cb-primary focus-within:ring-[3px] focus-within:ring-cb-primary/10">
               <textarea
+                ref={composer}
+                disabled={!!handoffStatus}
                 value={inputValue}
                 onChange={(e) => setInputValue(e.target.value)}
                 onKeyDown={(e) => {
@@ -1337,7 +1355,7 @@ export function ChatWorkbench() {
               />
               <Button
                 size="sm"
-                disabled={isStreaming || !inputValue.trim()}
+                disabled={!!locked?.block_reason || !!handoffStatus || isStreaming || !inputValue.trim()}
                 onClick={() => runLiveAsk(inputValue)}
               >
                 <Send className="h-3.5 w-3.5" />

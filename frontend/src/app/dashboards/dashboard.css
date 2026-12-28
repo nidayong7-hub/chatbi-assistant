@@ -1,0 +1,328 @@
+.dashboard {
+  flex: 1;
+  overflow: auto;
+  padding: 20px 24px 64px;
+  color: #1e293b;
+  background: #f8fafc;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.dashboard :is(.row, .between, .tools, .filters) {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+.dashboard .between {
+  justify-content: space-between;
+}
+.dashboard .tools {
+  gap: 2px;
+}
+.dashboard h1 {
+  font-size: 21px;
+  font-weight: 700;
+}
+.dashboard h2 {
+  font-size: 17px;
+  font-weight: 650;
+}
+.dashboard small {
+  color: #64748b;
+  font-size: 12px;
+}
+.dashboard :is(button, select, input, summary) {
+  border: 1px solid #dce3ed;
+  border-radius: 7px;
+  padding: 6px 10px;
+  background: white;
+  line-height: 18px;
+  cursor: pointer;
+}
+.dashboard :is(button:hover:not(:disabled), summary:hover, select:hover) {
+  color: #1d4ed8;
+  background: #eff6ff;
+  border-color: #93baf9;
+}
+.dashboard button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.dashboard button.primary {
+  color: white;
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+}
+.dashboard :is(button.flat, button.title, button.icon, td button) {
+  border: 0;
+  background: none;
+  color: #1d4ed8;
+  padding: 4px;
+}
+.dashboard button.title {
+  color: #17243a;
+  font-weight: 650;
+  font-size: 15px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  padding-left: 0;
+}
+.dashboard button.icon {
+  color: #64748b;
+  display: inline-flex;
+  padding: 5px;
+}
+.dashboard :is(.pill, .warn, .ok) {
+  padding: 3px 7px;
+  font-size: 11px;
+  border-radius: 5px;
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+.dashboard .warn {
+  color: #92400e;
+  background: #fffbeb;
+}
+.dashboard .ok {
+  color: #047857;
+  background: #ecfdf5;
+}
+.dashboard .filters {
+  margin: 15px 0 10px;
+  gap: 7px;
+}
+.dashboard .filters input {
+  padding: 6px;
+}
+.dashboard .seg {
+  background: #e9eef5;
+  border-radius: 7px;
+  padding: 3px;
+}
+.dashboard .seg button {
+  background: none;
+  border: 0;
+  padding: 5px 11px;
+}
+.dashboard .seg .on {
+  color: #1d4ed8;
+  background: white;
+  box-shadow: 0 1px 3px #13244319;
+}
+.dashboard details {
+  position: relative;
+}
+.dashboard summary {
+  list-style: none;
+}
+.dashboard summary:after {
+  content: " ﹀";
+  font-size: 10px;
+}
+.dashboard .pop {
+  position: absolute;
+  top: 37px;
+  z-index: 6;
+  min-width: 175px;
+  max-height: 280px;
+  overflow: auto;
+  background: white;
+  border: 1px solid #dae1ed;
+  box-shadow: 0 12px 32px #0f172a20;
+  padding: 10px;
+  border-radius: 10px;
+  right: 0;
+}
+.dashboard .filters details:first-child .pop {
+  left: 0;
+  right: auto;
+}
+.dashboard .pop label {
+  display: flex;
+  gap: 8px;
+  padding: 7px;
+  cursor: pointer;
+}
+.dashboard :is(.base, article, aside) {
+  background: white;
+  border: 1px solid #e0e7f0;
+  border-radius: 12px;
+  box-shadow: 0 1px 2px #0f172a09;
+  padding: 16px;
+  min-width: 0;
+}
+.dashboard .base {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 13px 5px;
+  margin: 10px 0 14px;
+}
+.dashboard .base > div {
+  flex: auto;
+  border-right: 1px solid #e8edf4;
+  padding: 0 15px;
+}
+.dashboard .base > div:last-child {
+  border: 0;
+}
+.dashboard .base b {
+  display: block;
+  margin-top: 4px;
+  font-size: 14px;
+}
+.dashboard .db-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+.dashboard .half {
+  grid-column: span 2;
+}
+.dashboard .full {
+  grid-column: 1/-1;
+}
+.dashboard article {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  position: relative;
+}
+.dashboard article:hover {
+  border-color: #c3d3ee;
+  box-shadow: 0 2px 6px #0f172a0f;
+}
+.dashboard .note {
+  border: 1px solid #d3e0fe;
+  background: linear-gradient(110deg, #edf5ff, #f5f5ff);
+  padding: 12px 17px;
+  border-radius: 10px;
+  line-height: 1.9;
+}
+.dashboard footer {
+  border-top: 1px solid #eef2f7;
+  padding-top: 7px;
+  margin-top: auto;
+}
+.dashboard footer small {
+  font-size: 11px;
+}
+.dashboard footer .flat {
+  font-size: 12px;
+}
+.dashboard dialog {
+  margin: auto;
+  border: none;
+  border-radius: 14px;
+  padding: 22px;
+  color: inherit;
+  width: 94vw;
+  max-height: 95vh;
+  box-shadow: 0 16px 40px #0f172a29;
+}
+.dashboard dialog::backdrop {
+  background: #0f203b55;
+}
+.dashboard dialog.side {
+  margin: 0 0 0 auto;
+  height: 100vh;
+  max-height: 100vh;
+  border-radius: 0;
+  width: min(94vw, 460px);
+}
+.dashboard .edit-layout {
+  display: flex;
+  gap: 14px;
+  margin-top: 14px;
+}
+.dashboard aside {
+  width: 290px;
+  position: sticky;
+  top: 0;
+  align-self: flex-start;
+  max-height: 85vh;
+  overflow: auto;
+}
+.dashboard aside label {
+  display: grid;
+  gap: 5px;
+  margin: 14px 0;
+  color: #475569;
+}
+.dashboard aside label > * {
+  width: 100%;
+  min-width: 0;
+}
+.dashboard .save {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  background: white;
+  padding: 12px;
+  border: 1px solid #cddff9;
+  border-radius: 9px;
+  margin-top: 15px;
+}
+.dashboard .chosen {
+  outline: 2px solid #2563eb;
+}
+.dashboard .skeleton {
+  height: 118px;
+  background: linear-gradient(95deg, #f1f5fa, white, #eff4fa);
+  animation: db-pulse 0.8s infinite alternate;
+}
+@keyframes db-pulse {
+  to {
+    opacity: 0.35;
+  }
+}
+.dashboard pre {
+  white-space: pre-wrap;
+  background: #14213b;
+  color: #deebff;
+  padding: 15px;
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 1250px) {
+  .dashboard .db-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .dashboard .half {
+    grid-column: span 1;
+  }
+  .dashboard .base > div {
+    padding: 0 9px;
+  }
+}
+@media (max-width: 1020px) {
+  .dashboard {
+    padding: 12px;
+  }
+  .dashboard .half {
+    grid-column: 1/-1;
+  }
+}
+@media (max-width: 700px) {
+  .dashboard .db-grid {
+    display: block;
+  }
+  .dashboard .db-grid > * {
+    margin-bottom: 10px;
+  }
+  .dashboard .pop {
+    position: fixed;
+    top: 25vh;
+    left: 15%;
+    right: 15%;
+  }
+  .dashboard .edit-layout {
+    flex-direction: column-reverse;
+  }
+  .dashboard aside {
+    width: 100%;
+    position: static;
+    max-height: 44vh;
+  }
+}

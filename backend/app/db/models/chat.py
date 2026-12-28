@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import ForeignKey, String, Text, Uuid
+from sqlalchemy import Boolean, ForeignKey, String, Text, Uuid, false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, JSONType, TimestampMixin, UUIDPrimaryKeyMixin
@@ -14,6 +14,7 @@ from app.db.base import Base, JSONType, TimestampMixin, UUIDPrimaryKeyMixin
 class ChatSession(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "chat_sessions"
 
+    dashboard_locked: Mapped[bool] = mapped_column(Boolean, server_default=false(), default=False)
     user_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("users.id", ondelete="CASCADE"),

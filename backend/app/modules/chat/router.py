@@ -6,11 +6,13 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
+from app.core.errors import ConflictError, ForbiddenError
+from app.db.models import ChatSession
 from app.db.session import get_db_session
 from app.modules.auth.dependencies import get_current_user_context
 from app.modules.chat.repository import ChatRepository
@@ -23,11 +25,14 @@ from app.modules.chat.schemas import (
     ChatSessionResponse,
     CreateChatSessionRequest,
     DeleteChatSessionResponse,
+    HandoffRequest,
     RecomputeResponse,
     SwitchDimension,
     UpdateChatSessionRequest,
 )
 from app.modules.chat.service import ChatService
+from app.modules.dashboards.cache import digest, handoffs
+from app.modules.dashboards.layout import load
 from app.modules.datasources.resolver import get_connector_resolver
 from app.modules.llm_gateway.gateway import LLMGateway
 from app.modules.nl2sql.contracts import SemanticQuerySpec, format_sse_event
@@ -78,10 +83,38 @@ def get_nl2sql_orchestrator(
 # ---------------------------------------------------------------------------
 @router.post("/sessions", response_model=ChatSessionResponse, status_code=status.HTTP_201_CREATED)
 async def create_chat_session(
-    payload: CreateChatSessionRequest,
+    payload: CreateChatSessionRequest | HandoffRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db_session),
     ctx: UserSecurityContext = Depends(get_current_user_context),
     service: ChatService = Depends(get_chat_service),
 ) -> ChatSessionResponse:
+    if isinstance(payload, HandoffRequest):
+        token = request.headers.get("authorization", "")
+        item = handoffs.get(digest(token, ctx.user_id, payload.handoff_ref), consume=True)
+        if not item:
+            raise ConflictError("预填已过期", code="HANDOFF_EXPIRED")
+        domain, dataset, version, prefill = item
+        board = await load(db, ctx, domain, token)
+        board.selection(version, [dataset])
+        locked = ChatSession(
+            user_id=ctx.user_id,
+            domain_id=domain,
+            dataset_id=dataset,
+            dashboard_locked=True,
+            title="看板深挖",
+        )
+        db.add(locked)
+        await db.commit()
+        return ChatSessionResponse.model_validate(locked).model_copy(
+            update=dict(
+                prefill=prefill,
+                dataset_name=board.public_text(board.bundles[dataset].dataset.name),
+                domain_name=board.domain.name,
+                domain_code=board.domain.code,
+                block_reason=board.reason(),
+            )
+        )
     sess = await service.create_session(payload, ctx)
     return ChatSessionResponse.model_validate(sess)
 
@@ -166,6 +199,29 @@ async def _stream_ask_response(
             ctx,
         )
 
+    if chat_sess.dashboard_locked:
+        if (
+            not chat_sess.domain_id
+            or not chat_sess.dataset_id
+            or payload.domain_id not in (None, chat_sess.domain_id)
+            or payload.dataset_id not in (None, chat_sess.dataset_id)
+            or payload.anchored_table
+            or payload.dataset_ref
+            or payload.datasource_id
+            or payload.session_id not in (None, chat_sess.id)
+        ):
+            raise ForbiddenError("会话范围已锁定", code="SESSION_SCOPE_LOCKED")
+        board = await load(db_session, ctx, chat_sess.domain_id, "")
+        if chat_sess.dataset_id not in board.bundles or payload.domain not in (
+            None,
+            board.domain.code,
+        ):
+            raise ForbiddenError("会话范围已锁定", code="SESSION_SCOPE_LOCKED")
+        if board.reason():
+            raise ForbiddenError(board.reason(), code="EGRESS_BLOCKED")
+        payload = payload.model_copy(
+            update={"dataset_id": chat_sess.dataset_id, "domain": board.domain.code}
+        )
     # Load latest conversation history for coreference rewrite (chronological order)
     prior_msgs = await repo.list_recent_messages(chat_sess.id, limit=6)
     history = [

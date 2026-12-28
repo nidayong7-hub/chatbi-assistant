@@ -20,6 +20,7 @@ import {
   ShieldCheck,
   Users,
 } from "lucide-react";
+import { opName } from "@/components/access/model";
 import { useApp } from "@/components/providers/app-provider";
 import { Button } from "@/components/ui/button";
 import {
@@ -128,7 +129,7 @@ export function UserMenu() {
     ? roleDisplayLabel(user.roles[0])
     : "业务用户";
   const rlsBadge = formatActiveRlsBadge(user);
-  const attrPairs = formatAttrPairs(user?.attributes_json);
+  const attrPairs = formatAttrPairs({...user?.attributes_json,...user?.properties});
 
   // Fetch self permissions when drawer opens
   React.useEffect(() => {
@@ -372,7 +373,7 @@ export function UserMenu() {
                     className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-[12.5px] font-medium text-cb-text transition hover:bg-cb-surface-2"
                   >
                     <Users className="h-4 w-4 shrink-0 text-cb-primary" />
-                    <span>用户管理</span>
+                    <span>用户与权限</span>
                   </Link>
                   <Link
                     href="/governance"
@@ -450,15 +451,17 @@ export function UserMenu() {
                   </div>
                   <div className="mt-3 border-t border-cb-border pt-2.5">
                     <div className="mb-1.5 text-[11.5px] font-semibold text-cb-text-3">
-                      本人行权属性（用于行级过滤匹配）
+                      <p>主组织　{permData.organizations?.[0]??"未分配"}　兼职　{permData.organizations?.slice(1).join("、")||"无"}</p>
+                      <p>可用操作　{permData.capabilities.map(opName).join("、")||"无"}</p>
+                      <p className="mt-2">本人属性</p>
                     </div>
-                    {Object.keys(permData.attributes_json).length === 0 ? (
+                    {Object.keys({...permData.attributes_json,...permData.properties}).length === 0 ? (
                       <div className="text-[12px] text-amber-700">
-                        暂未配置行权属性（若数据集启用行级过滤，将自动受限保护）。
+                        尚未设置属性。
                       </div>
                     ) : (
                       <div className="flex flex-wrap gap-1.5">
-                        {formatAttrPairs(permData.attributes_json).map(
+                        {formatAttrPairs({...permData.attributes_json,...permData.properties}).map(
                           ({ key, val }) => (
                             <span
                               key={key}

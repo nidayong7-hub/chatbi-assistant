@@ -14,7 +14,7 @@ from app.core.config import Settings, get_settings
 from app.core.errors import ConflictError, ForbiddenError
 from app.db.models import ChatSession
 from app.db.session import get_db_session
-from app.modules.auth.dependencies import get_current_user_context
+from app.modules.auth.dependencies import require_operation
 from app.modules.chat.repository import ChatRepository
 from app.modules.chat.schemas import (
     ChatAskRequest,
@@ -86,7 +86,7 @@ async def create_chat_session(
     payload: CreateChatSessionRequest | HandoffRequest,
     request: Request,
     db: AsyncSession = Depends(get_db_session),
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("chat:ask")),
     service: ChatService = Depends(get_chat_service),
 ) -> ChatSessionResponse:
     if isinstance(payload, HandoffRequest):
@@ -123,7 +123,7 @@ async def create_chat_session(
 async def list_chat_sessions(
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("chat:ask")),
     service: ChatService = Depends(get_chat_service),
 ) -> list[ChatSessionResponse]:
     rows = await service.list_sessions(ctx, limit=limit, offset=offset)
@@ -133,7 +133,7 @@ async def list_chat_sessions(
 @router.get("/sessions/{session_id}", response_model=ChatSessionResponse)
 async def get_chat_session(
     session_id: uuid.UUID,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("chat:ask")),
     service: ChatService = Depends(get_chat_service),
 ) -> ChatSessionResponse:
     sess = await service.get_owned_session(session_id, ctx)
@@ -144,7 +144,7 @@ async def get_chat_session(
 async def update_chat_session(
     session_id: uuid.UUID,
     payload: UpdateChatSessionRequest,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("chat:ask")),
     service: ChatService = Depends(get_chat_service),
 ) -> ChatSessionResponse:
     sess = await service.update_session(session_id, payload, ctx)
@@ -154,7 +154,7 @@ async def update_chat_session(
 @router.delete("/sessions/{session_id}", response_model=DeleteChatSessionResponse)
 async def delete_chat_session(
     session_id: uuid.UUID,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("chat:ask")),
     service: ChatService = Depends(get_chat_service),
 ) -> DeleteChatSessionResponse:
     await service.delete_session(session_id, ctx)
@@ -165,7 +165,7 @@ async def delete_chat_session(
 async def list_chat_messages(
     session_id: uuid.UUID,
     limit: int = Query(default=100, ge=1, le=200),
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("chat:ask")),
     service: ChatService = Depends(get_chat_service),
 ) -> list[ChatMessageResponse]:
     msgs = await service.list_messages(session_id, ctx, limit=limit)
@@ -224,6 +224,7 @@ async def _stream_ask_response(
         )
     # Load latest conversation history for coreference rewrite (chronological order)
     prior_msgs = await repo.list_recent_messages(chat_sess.id, limit=6)
+    prior_msgs = [m for m in prior_msgs if (m.metadata_json or {}).get("access_stamp") == ctx.stamp]
     history = [
         {
             "role": m.role,
@@ -243,7 +244,11 @@ async def _stream_ask_response(
         session_id=chat_sess.id,
         role="user",
         content=payload.question.strip(),
-        metadata_json={"domain": payload.domain, "anchored_table": payload.anchored_table},
+        metadata_json={
+            "access_stamp": ctx.stamp,
+            "domain": payload.domain,
+            "anchored_table": payload.anchored_table,
+        },
     )
     await repo.commit()
 
@@ -260,7 +265,7 @@ async def _stream_ask_response(
             session_id=chat_sess.id,
             role="assistant",
             content=content,
-            metadata_json=store_meta,
+            metadata_json={**store_meta, "access_stamp": ctx.stamp},
             query_trace_id=trace_id if isinstance(trace_id, uuid.UUID) else None,
         )
         await repo.commit()
@@ -296,6 +301,15 @@ async def _stream_ask_response(
             bindings=payload.bindings,
             on_complete=_save_assistant,
         ):
+            from sqlalchemy import select
+
+            from app.db.models import AccessState
+
+            revision = await db_session.scalar(
+                select(AccessState.revision).where(AccessState.id == 1)
+            )
+            if (revision or 0) != ctx.revision:
+                return
             yield format_sse_event(evt)
 
     return StreamingResponse(
@@ -312,7 +326,7 @@ async def _stream_ask_response(
 @router.post("/ask")
 async def ask_chat(
     payload: ChatAskRequest,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("chat:ask")),
     service: ChatService = Depends(get_chat_service),
     orchestrator: NL2SQLOrchestrator = Depends(get_nl2sql_orchestrator),
     db_session: AsyncSession = Depends(get_db_session),
@@ -331,7 +345,7 @@ async def ask_chat(
 async def ask_chat_in_session(
     session_id: uuid.UUID,
     payload: ChatAskRequest,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("chat:ask")),
     service: ChatService = Depends(get_chat_service),
     orchestrator: NL2SQLOrchestrator = Depends(get_nl2sql_orchestrator),
     db_session: AsyncSession = Depends(get_db_session),
@@ -352,7 +366,7 @@ async def ask_chat_in_session(
 @router.post("/recompute", response_model=RecomputeResponse)
 async def recompute_track1(
     spec: SemanticQuerySpec | SwitchDimension,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("chat:ask")),
     service: ChatService = Depends(get_chat_service),
 ) -> RecomputeResponse:
     if isinstance(spec, SwitchDimension):
@@ -372,7 +386,7 @@ async def recompute_track1(
 async def submit_message_feedback(
     message_id: uuid.UUID,
     payload: ChatFeedbackRequest,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("chat:ask")),
     service: ChatService = Depends(get_chat_service),
 ) -> ChatFeedbackResponse:
     fb = await service.submit_feedback(message_id, payload, ctx)
@@ -386,7 +400,7 @@ async def submit_message_feedback(
 )
 async def submit_feedback_body(
     payload: ChatFeedbackByBodyRequest,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("chat:ask")),
     service: ChatService = Depends(get_chat_service),
 ) -> ChatFeedbackResponse:
     fb = await service.submit_feedback(payload.chat_message_id, payload, ctx)
@@ -397,7 +411,7 @@ async def submit_feedback_body(
 async def export_message_result(
     message_id: uuid.UUID,
     output_format: Literal["csv", "json"] = Query(default="csv", alias="format"),
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("chat:ask")),
     service: ChatService = Depends(get_chat_service),
 ) -> Response:
     content, media_type, filename = await service.export_message_result(

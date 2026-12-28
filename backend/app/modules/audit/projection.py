@@ -84,7 +84,7 @@ def _scrub_trace_payload(value: Any, *, _depth: int = 0) -> Any:
 
 def can_view_dev_trace(user_ctx: UserSecurityContext) -> bool:
     """Only privileged admin/dev/auditor roles receive SQL diffs, prompts, and raw errors."""
-    return any(r.lower() in DEV_TRACE_ROLES for r in user_ctx.roles)
+    return user_ctx.permits("trace:view_dev") and user_ctx.permits("trace:read")
 
 
 def _safe_business_summary(span_kind: str, status: str) -> str:

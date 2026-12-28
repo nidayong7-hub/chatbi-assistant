@@ -89,15 +89,15 @@ def can_access_datasource(ds: DataSource, user_ctx: UserSecurityContext) -> bool
     meta = ds.connection_meta_json or {}
     owner_id = meta.get("owner_id")
     if ds.engine_type.lower() == "duckdb":
-        if user_ctx.has_role("admin"):
-            return True
         if not owner_id:
             return False
         return str(owner_id) == str(user_ctx.user_id)
     if not owner_id:
-        return True
-    if user_ctx.has_role("admin"):
-        return True
+        return (
+            user_ctx.permits("datasources:manage")
+            or user_ctx.scopes is None
+            or any(scope["source"] == str(ds.id) for scope in user_ctx.scopes.values())
+        )
     return str(owner_id) == str(user_ctx.user_id)
 
 

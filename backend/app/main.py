@@ -17,6 +17,7 @@ from app.core.config import Settings, get_settings
 from app.core.errors import ServiceUnavailableError, register_exception_handlers
 from app.core.logging import configure_logging, set_request_id
 from app.db.session import check_db_ready, dispose_db, init_db
+from app.modules.access.router import router as access_router
 from app.modules.audit.router import router as audit_router
 from app.modules.auth.router import router as auth_router
 from app.modules.chat.router import router as chat_router
@@ -199,6 +200,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise ServiceUnavailableError("Primary database check returned unexpected result")
         return ReadyResponse(status="ready", database="ok")
 
+    app.include_router(access_router, prefix=cfg.api_v1_prefix)
     app.include_router(auth_router, prefix=cfg.api_v1_prefix)
     app.include_router(datasources_router, prefix=cfg.api_v1_prefix)
     app.include_router(explorer_router, prefix=cfg.api_v1_prefix)

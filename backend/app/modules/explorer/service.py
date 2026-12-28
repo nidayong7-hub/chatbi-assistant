@@ -20,7 +20,6 @@ from app.db.base import utc_now
 from app.db.models.audit import QueryTrace, QueryTraceStep
 from app.db.models.auth import Role
 from app.db.models.datasources import DataSource, UploadedFile
-from app.db.models.governance import CLSPolicy, RLSPolicy
 from app.db.models.semantic import Dataset, Domain, GoldenSQL, Metric
 from app.modules.audit.repository import AuditRepository
 from app.modules.datasources.connectors.base import TableMeta, mark_ambiguous_names
@@ -221,67 +220,25 @@ class ExplorerService:
             await self._session.execute(select(Domain).where(Domain.id == dataset.domain_id))
         ).scalar_one_or_none()
 
-        role_ids = await self._load_role_ids(user_ctx.roles)
+        if not user_ctx.dataset_allowed(dataset.id, dataset.domain_id):
+            return dataset, domain, [], [], {}, True
+        from app.modules.nl2sql.policy_loader import resolve_dataset_bundle
 
-        def _applies(subject_type: str, subject_id: uuid.UUID | None) -> bool:
-            if subject_type == "all":
-                return True
-            if subject_type == "user" and subject_id == user_ctx.user_id:
-                return True
-            return subject_type == "role" and subject_id is not None and subject_id in role_ids
-
-        rls_rows = (
-            (
-                await self._session.execute(
-                    select(RLSPolicy)
-                    .where(RLSPolicy.dataset_id == dataset.id, RLSPolicy.is_active.is_(True))
-                    .order_by(RLSPolicy.priority.asc())
-                )
-            )
-            .scalars()
-            .all()
+        bundle = await resolve_dataset_bundle(
+            self._session, user_ctx=user_ctx, dataset_id=dataset.id
         )
-        rls_rules = [
-            RLSPredicateRule(policy_name=r.name, predicate_json=r.predicate_json or {})
-            for r in rls_rows
-            if _applies(r.subject_type, r.subject_id)
-        ]
-
-        cls_rows = (
-            (
-                await self._session.execute(
-                    select(CLSPolicy).where(
-                        CLSPolicy.dataset_id == dataset.id, CLSPolicy.is_active.is_(True)
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-        severity: dict[str, int] = {"allow": 0, "mask_partial": 1, "mask_hash": 2, "deny": 3}
-        cls_rules: list[CLSRule] = []
-        effective_actions: dict[str, CLSAction] = {}
-        for c in cls_rows:
-            if not _applies(c.subject_type, c.subject_id):
-                continue
-            action: CLSAction = (
-                c.action  # type: ignore[assignment]
-                if c.action in ("deny", "mask_hash", "mask_partial", "allow")
-                else "mask_partial"
-            )
-            cls_rules.append(
-                CLSRule(
-                    column_name=c.column_name,
-                    action=action,
-                    mask_config_json=c.mask_config_json or {},
-                )
-            )
-            key = c.column_name.lower()
-            prev = effective_actions.get(key)
-            if prev is None or severity[action] >= severity[prev]:
-                effective_actions[key] = action
-
-        return dataset, domain, rls_rules, cls_rules, effective_actions, False
+        severity = {"allow": 0, "mask_partial": 1, "mask_hash": 2, "deny": 3}
+        actions: dict[str, CLSAction] = {}
+        for rule in bundle.cls_rules:
+            key = rule.column_name.lower()
+            if severity[rule.action] >= severity[actions.get(key, "allow")]:
+                actions[key] = rule.action
+        scope = (user_ctx.scopes or {}).get(dataset.id)
+        if scope and not scope["legacy"]:
+            for col in table.columns:
+                if col.name not in scope["fields"]:
+                    actions[col.name.lower()] = "deny"
+        return dataset, domain, bundle.rls_rules, bundle.cls_rules, actions, False
 
     def _is_table_authorized(
         self,
@@ -293,10 +250,8 @@ class ExplorerService:
         if is_inactive:
             return False
         if dataset is not None:
-            return user_ctx.has_role("admin") or dataset.domain_id in user_ctx.allowed_domain_ids
-        if ds.engine_type.lower() == "duckdb":
-            return True
-        return user_ctx.has_role("admin")
+            return user_ctx.dataset_allowed(dataset.id, dataset.domain_id)
+        return ds.engine_type.lower() == "duckdb"
 
     def _assert_table_authorized(
         self,
@@ -311,16 +266,14 @@ class ExplorerService:
                 code="DATASET_INACTIVE",
             )
         if dataset is not None:
-            allowed_domain = (
-                user_ctx.has_role("admin") or dataset.domain_id in user_ctx.allowed_domain_ids
-            )
+            allowed_domain = user_ctx.dataset_allowed(dataset.id, dataset.domain_id)
             if not allowed_domain:
                 raise ForbiddenError(
                     "You do not have permission to access this dataset's domain",
                     code="DOMAIN_FORBIDDEN",
                 )
             return
-        if ds.engine_type.lower() != "duckdb" and not user_ctx.has_role("admin"):
+        if ds.engine_type.lower() != "duckdb":
             raise ForbiddenError(
                 "Unregistered physical table cannot be browsed directly",
                 code="TABLE_NOT_REGISTERED",
@@ -382,6 +335,7 @@ class ExplorerService:
                     semantic="",
                 )
                 for col in t.columns
+                if cls_map.get(col.name.lower()) != "deny"
             ]
 
             metrics: list[ExplorerMetricRefSchema] = []
@@ -486,6 +440,7 @@ class ExplorerService:
                 semantic="",
             )
             for col in table.columns
+            if cls_map.get(col.name.lower()) != "deny"
         ]
         qualified = (
             f"{table.schema_name}.{table.table_name}" if table.schema_name else table.table_name
@@ -562,6 +517,7 @@ class ExplorerService:
         safe_order_cols = [
             col.name
             for col in table.columns
+            if cls_map.get(col.name.lower()) != "deny"
             if col.is_primary_key and cls_map.get(col.name.lower(), "allow") == "allow"
         ]
         if not safe_order_cols:
@@ -673,6 +629,7 @@ class ExplorerService:
         except QueryGuardError as exc:
             gr_ms = max(0, int((time.perf_counter() - t_gr) * 1000))
             trace = QueryTrace(
+                access_stamp=user_ctx.stamp,
                 request_id=get_request_id(),
                 user_id=user_ctx.user_id,
                 dataset_id=dataset.id if dataset else None,
@@ -728,6 +685,7 @@ class ExplorerService:
             )
             safe_err = f"Query failed ({type(exc).__name__})"
             trace = QueryTrace(
+                access_stamp=user_ctx.stamp,
                 request_id=get_request_id(),
                 user_id=user_ctx.user_id,
                 dataset_id=dataset.id if dataset else None,
@@ -799,6 +757,7 @@ class ExplorerService:
             *guarded.warnings,
         ]
         trace = QueryTrace(
+            access_stamp=user_ctx.stamp,
             request_id=get_request_id(),
             user_id=user_ctx.user_id,
             dataset_id=dataset.id if dataset else None,

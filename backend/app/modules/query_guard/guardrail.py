@@ -241,6 +241,31 @@ def _literal_expr(value: Any) -> exp.Expression:
     return exp.Literal.string(str(value))
 
 
+def _group_expression(
+    groups: list[list[dict[str, Any]]], qualifier: exp.Identifier
+) -> exp.Expression:
+    """Only server-resolved terms. No SQL text or user-defined operators."""
+    if not groups:
+        return exp.true()
+    return exp.or_(
+        *(
+            exp.and_(
+                *(
+                    exp.In(
+                        this=exp.Column(
+                            this=exp.to_identifier(term["column"], quoted=True),
+                            table=qualifier.copy(),
+                        ),
+                        expressions=[exp.Literal.string(value) for value in term["values"]],
+                    )
+                    for term in group
+                )
+            )
+            for group in groups
+        )
+    )
+
+
 def _build_rls_predicate_ast(
     rule: RLSPredicateRule,
     *,
@@ -250,6 +275,12 @@ def _build_rls_predicate_ast(
     warnings: list[str],
 ) -> exp.Expression | None:
     """Construct a parameterized AST boolean predicate for a single RLS rule."""
+    if rule.scope is not None:
+        accepted = _group_expression(rule.scope["allow"], table_qualifier)
+        if rule.scope["deny"]:
+            forbidden = _group_expression(rule.scope["deny"], table_qualifier)
+            return exp.and_(accepted, exp.not_(forbidden))
+        return accepted
     pred = rule.predicate_json or {}
     bypass_roles = pred.get("bypass_roles")
     if isinstance(bypass_roles, list) and user_ctx.has_any_role([str(r) for r in bypass_roles]):
@@ -437,6 +468,29 @@ def _build_mask_expr(
         ],
         default=exp.Literal.string(mask_token),
     )
+
+
+def _protected_projection(
+    col: exp.Column, rule: CLSRule, dialect: str, tables: list[tuple[exp.Table, exp.Identifier]]
+) -> exp.Expression:
+    masked = _build_mask_expr(col, rule, dialect)
+    if not rule.conditions:
+        return masked
+    if len(tables) != 1:
+        raise QueryGuardError("Ambiguous CLS source", reason_code="CLS_UNRESOLVED_SOURCE")
+    # Conditional protection is only used on a direct base-table projection.
+    # Hide before masking, so an overlapping grant cannot reveal a denied cell.
+    branches = []
+    for level in ("deny", "mask_partial"):
+        for c in rule.conditions:
+            if c["level"] == level:
+                branches.append(
+                    exp.If(
+                        this=_group_expression(c["groups"], tables[0][1]),
+                        true=exp.Null() if level == "deny" else masked.copy(),
+                    )
+                )
+    return exp.Case(ifs=branches, default=exp.Cast(this=col.copy(), to=exp.DataType.build("TEXT")))
 
 
 def _resolve_effective_cls(cls_rules: list[CLSRule], dialect: str) -> dict[str, CLSRule]:
@@ -783,7 +837,9 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
                     col_name = name_key(proj.this.this, target_dialect)
                     if col_name in masked_rules:
                         rule = masked_rules[col_name]
-                        mask_expr = _build_mask_expr(proj.this, rule, target_dialect)
+                        mask_expr = _protected_projection(
+                            proj.this, rule, target_dialect, direct_tables
+                        )
                         applied.add(col_name)
                         proj.set("this", mask_expr)
                         for inner_col in mask_expr.find_all(exp.Column):
@@ -794,7 +850,7 @@ class SqlGlotQueryGuardrail(QueryGuardrail):
                     col_name = name_key(proj.this, target_dialect)
                     if col_name in masked_rules:
                         rule = masked_rules[col_name]
-                        mask_expr = _build_mask_expr(proj, rule, target_dialect)
+                        mask_expr = _protected_projection(proj, rule, target_dialect, direct_tables)
                         applied.add(col_name)
                         for inner_col in mask_expr.find_all(exp.Column):
                             handled_col_ids.add(id(inner_col))

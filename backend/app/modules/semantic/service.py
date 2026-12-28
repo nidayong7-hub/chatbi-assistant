@@ -102,6 +102,13 @@ def _priority_label(priority: int) -> Literal["P0 强制", "P1 高", "P2 中"]:
     return "P2 中"
 
 
+def check_dataset(ctx: UserSecurityContext, ds: Dataset) -> None:
+    from app.core.errors import ForbiddenError
+
+    if not ctx.dataset_allowed(ds.id, ds.domain_id):
+        raise ForbiddenError("未授予此数据集", code="DATASET_FORBIDDEN")
+
+
 class SemanticService:
     def __init__(self, repo: SemanticRepository, *, settings: Settings | None = None) -> None:
         self._repo = repo
@@ -226,16 +233,17 @@ class SemanticService:
     ) -> list[Dataset]:
         if domain_id is not None:
             assert_domain_read(ctx, domain_id)
-        return await self._repo.list_datasets(
+        items = await self._repo.list_datasets(
             allowed_domain_ids=allowed_domain_filter(ctx),
             domain_id=domain_id,
             datasource_id=datasource_id,
             active_only=active_only,
         )
+        return [v for v in items if v.id is None or v.id in (ctx.scopes or {})]
 
     async def get_dataset(self, dataset_id: uuid.UUID, ctx: UserSecurityContext) -> Dataset:
         ds = await self._require_dataset(dataset_id)
-        assert_domain_read(ctx, ds.domain_id)
+        check_dataset(ctx, ds)
         return ds
 
     async def create_dataset(self, payload: DatasetCreate, ctx: UserSecurityContext) -> Dataset:
@@ -355,20 +363,21 @@ class SemanticService:
             assert_domain_read(ctx, domain_id)
         if dataset_id is not None:
             ds = await self._require_dataset(dataset_id)
-            assert_domain_read(ctx, ds.domain_id)
-        return await self._repo.list_metrics(
+            check_dataset(ctx, ds)
+        items = await self._repo.list_metrics(
             allowed_domain_ids=allowed_domain_filter(ctx),
             domain_id=domain_id,
             dataset_id=dataset_id,
             status=status,
         )
+        return [v for v in items if v.dataset_id is None or v.dataset_id in (ctx.scopes or {})]
 
     async def get_metric(self, metric_id: uuid.UUID, ctx: UserSecurityContext) -> Metric:
         m = await self._repo.get_metric_by_id(metric_id)
         if m is None:
             raise NotFoundError("Metric not found", code="METRIC_NOT_FOUND")
         ds = await self._require_dataset(m.dataset_id)
-        assert_domain_read(ctx, ds.domain_id)
+        check_dataset(ctx, ds)
         return m
 
     async def create_metric(self, payload: MetricCreate, ctx: UserSecurityContext) -> Metric:
@@ -527,19 +536,20 @@ class SemanticService:
             assert_domain_read(ctx, domain_id)
         if dataset_id is not None:
             ds = await self._require_dataset(dataset_id)
-            assert_domain_read(ctx, ds.domain_id)
-        return await self._repo.list_dimensions(
+            check_dataset(ctx, ds)
+        items = await self._repo.list_dimensions(
             allowed_domain_ids=allowed_domain_filter(ctx),
             domain_id=domain_id,
             dataset_id=dataset_id,
         )
+        return [v for v in items if v.dataset_id is None or v.dataset_id in (ctx.scopes or {})]
 
     async def get_dimension(self, dimension_id: uuid.UUID, ctx: UserSecurityContext) -> Dimension:
         dim = await self._repo.get_dimension_by_id(dimension_id)
         if dim is None:
             raise NotFoundError("Dimension not found", code="DIMENSION_NOT_FOUND")
         ds = await self._require_dataset(dim.dataset_id)
-        assert_domain_read(ctx, ds.domain_id)
+        check_dataset(ctx, ds)
         return dim
 
     async def create_dimension(
@@ -676,20 +686,23 @@ class SemanticService:
             assert_domain_read(ctx, domain_id)
         if dataset_id is not None:
             ds = await self._require_dataset(dataset_id)
-            assert_domain_read(ctx, ds.domain_id)
-        return await self._repo.list_rules(
+            check_dataset(ctx, ds)
+        items = await self._repo.list_rules(
             allowed_domain_ids=allowed_domain_filter(ctx),
             domain_id=domain_id,
             dataset_id=dataset_id,
             rule_type=rule_type,
             is_active=is_active,
         )
+        return [v for v in items if v.dataset_id is None or v.dataset_id in (ctx.scopes or {})]
 
     async def get_rule(self, rule_id: uuid.UUID, ctx: UserSecurityContext) -> BusinessRule:
         rule = await self._repo.get_rule_by_id(rule_id)
         if rule is None:
             raise NotFoundError("Business rule not found", code="RULE_NOT_FOUND")
         assert_domain_read(ctx, rule.domain_id)
+        if rule.dataset_id:
+            check_dataset(ctx, await self._require_dataset(rule.dataset_id))
         return rule
 
     async def create_rule(
@@ -797,21 +810,22 @@ class SemanticService:
             assert_domain_read(ctx, domain_id)
         if dataset_id is not None:
             ds = await self._require_dataset(dataset_id)
-            assert_domain_read(ctx, ds.domain_id)
-        return await self._repo.list_golden_sqls(
+            check_dataset(ctx, ds)
+        items = await self._repo.list_golden_sqls(
             allowed_domain_ids=allowed_domain_filter(ctx),
             domain_id=domain_id,
             dataset_id=dataset_id,
             status=status,
             is_verified=is_verified,
         )
+        return [v for v in items if v.dataset_id is None or v.dataset_id in (ctx.scopes or {})]
 
     async def get_golden_sql(self, golden_sql_id: uuid.UUID, ctx: UserSecurityContext) -> GoldenSQL:
         gs = await self._repo.get_golden_sql_by_id(golden_sql_id)
         if gs is None:
             raise NotFoundError("Golden SQL not found", code="GOLDEN_SQL_NOT_FOUND")
         ds = await self._require_dataset(gs.dataset_id)
-        assert_domain_read(ctx, ds.domain_id)
+        check_dataset(ctx, ds)
         return gs
 
     async def create_golden_sql(
@@ -933,6 +947,18 @@ class SemanticService:
                 f"Semantic domain '{domain_code}' not found", code="DOMAIN_NOT_FOUND"
             )
         assert_domain_read(ctx, domain.id)
+        ctx.require("results:export")
+        for dataset in await self._repo.list_datasets(domain_id=domain.id):
+            check_dataset(ctx, dataset)
+            from app.modules.nl2sql.policy_loader import resolve_dataset_bundle
+
+            bundle = await resolve_dataset_bundle(
+                self._repo.session, user_ctx=ctx, dataset_id=dataset.id
+            )
+            if bundle.cls_rules or bundle.rls_rules:
+                from app.core.errors import ForbiddenError
+
+                raise ForbiddenError("受保护的数据集不能整域导出")
         return await export_domain_yaml(self._repo, domain)
 
     async def search(
@@ -942,7 +968,7 @@ class SemanticService:
             assert_domain_read(ctx, payload.domain_id)
         if payload.dataset_id is not None:
             ds = await self._require_dataset(payload.dataset_id)
-            assert_domain_read(ctx, ds.domain_id)
+            check_dataset(ctx, ds)
         all_ds = list((await self._repo.session.execute(select(DataSource))).scalars().all())
         allowed_ds_ids = {
             ds.id
@@ -955,6 +981,7 @@ class SemanticService:
             payload,
             allowed_domain_ids=allowed_domain_filter(ctx),
             allowed_datasource_ids=allowed_ds_ids,
+            allowed_dataset_ids=set(ctx.scopes or {}),
             settings=self._settings,
         )
 
@@ -971,12 +998,12 @@ class SemanticService:
             )
         assert_domain_read(ctx, domain.id)
         domain_key = _domain_key_for(domain.code)
-        datasets = await self._repo.list_datasets(domain_id=domain.id)
+        datasets = await self.list_datasets(ctx, domain_id=domain.id)
         ds_by_id = {d.id: d for d in datasets}
-        metrics = await self._repo.list_metrics(domain_id=domain.id)
-        dims = await self._repo.list_dimensions(domain_id=domain.id)
-        rules = await self._repo.list_rules(domain_id=domain.id)
-        goldens = await self._repo.list_golden_sqls(domain_id=domain.id)
+        metrics = await self.list_metrics(ctx, domain_id=domain.id)
+        dims = await self.list_dimensions(ctx, domain_id=domain.id)
+        rules = await self.list_rules(ctx, domain_id=domain.id)
+        goldens = await self.list_golden_sqls(ctx, domain_id=domain.id)
 
         goldens_by_metric: dict[tuple[uuid.UUID, str], list[UiGoldenSqlRef]] = {}
         for g in goldens:

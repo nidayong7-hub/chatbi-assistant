@@ -81,6 +81,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     );
   }
 
+  if (pathname==="/users" || pathname==="/governance") return <>{children}</>;
+  const routeOps:Record<string,string>={
+    "/":"chat:ask","/dashboards":"dashboard:read","/explorer":"explorer:read_registered",
+    "/semantic":"semantic:read","/datasources":"datasources:manage","/uploads":"files:upload",
+    "/users":"governance:manage","/governance":"governance:manage","/evaluation":"trace:view_dev"
+  };
+  const visible=(path:string)=>USE_MOCK||!!user?.capabilities?.includes(routeOps[path]);
   const semanticTotal =
     metrics.length + dimensions.length + rules.length + goldenSqls.length;
   const pendingEvalCount = evalFeedbacks.filter(
@@ -122,8 +129,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     },
     ...(isAdmin
       ? [
-          { href: "/users", label: "用户管理", icon: Users },
-          { href: "/governance", label: "权限与审计", icon: Lock, badge: "RBAC" },
+          { href: "/users", label: "用户与权限", icon: Users },
+          { href: "/governance", label: "变更审计", icon: Lock },
         ]
       : []),
     ...(!isViewerOnly
@@ -139,6 +146,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   ];
 
   const renderLink = (item: NavItem) => {
+    if (!visible(item.href)) return null;
     const active =
       item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
     const Icon = item.icon;
@@ -230,7 +238,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
 
         <div className="flex items-center gap-2">
-          <Button
+          {visible("/semantic") && <Button
             asChild
             variant="outline"
             size="sm"
@@ -240,7 +248,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <BookOpen className="h-3.5 w-3.5" />
               语义层管理
             </Link>
-          </Button>
+          </Button>}
           {USE_MOCK && (
             <Button
               variant="trace"
@@ -305,7 +313,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </nav>
 
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          {children}
+          {visible(pathname)?<React.Fragment key={user?.access_revision}>{children}</React.Fragment>:
+            <div className="m-auto text-center"><h2 className="mb-4 text-xl font-semibold">{isAdmin?"系统管理":"当前账号没有此菜单权限"}</h2>
+            <div className="flex flex-wrap gap-2">{[...primaryNav,...governanceNav].map(renderLink)}</div>
+            <p className="mt-4 text-sm text-slate-500">{isAdmin?"管理身份不自动获得业务数据访问权限。":"请在个人中心查看已授权范围。"}</p></div>}
         </main>
       </div>
 

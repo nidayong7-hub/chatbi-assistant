@@ -24,6 +24,10 @@ class AuthRepository:
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 
+    @property
+    def session(self) -> AsyncSession:
+        return self._session
+
     async def get_user_by_identifier(self, identifier: str) -> User | None:
         cleaned = identifier.strip()
         stmt = select(User).where(or_(User.username == cleaned, User.email == cleaned.lower()))

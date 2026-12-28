@@ -1,0 +1,220 @@
+"""Compile one authenticated principal's resource scopes for every consumer."""
+
+import hashlib
+import json
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models import AccessState, Dataset, DataSource, Domain, User
+from app.modules.access.models import Config, Groups, Membership
+from app.modules.query_guard.contracts import CLSRule, RLSPredicateRule, UserSecurityContext
+
+MANAGEMENT = ["governance:manage", "datasources:manage", "semantic:manage"]
+LEGACY = [
+    "chat:ask",
+    "explorer:read_registered",
+    "dashboard:read",
+    "results:export",
+    "semantic:read",
+    "files:upload",
+    "trace:read",
+]
+DATA_OPS = {"chat:ask", "explorer:read_registered", "dashboard:read", "semantic:read"}
+
+
+def operations(cfg: Config, role: str) -> list[str]:
+    if role == "admin":
+        return MANAGEMENT.copy()
+    if role in cfg.operations:
+        return list(cfg.operations[role])
+    if role.startswith("v2_"):
+        return []
+    result = LEGACY.copy()
+    if role in ("analyst", "data_steward"):
+        result.append("semantic:edit_authorized")
+    if role in ("developer", "engineer", "security_auditor", "auditor"):
+        result.append("trace:view_dev")
+    return result
+
+
+def fields(ds: Dataset) -> list[str]:
+    return [str(c["name"]) for c in ds.columns_json or [] if isinstance(c, dict) and c.get("name")]
+
+
+def binding(ds: Dataset) -> str:
+    data = [
+        str(ds.domain_id),
+        str(ds.datasource_id),
+        ds.source_schema,
+        ds.source_table,
+        ds.columns_json,
+    ]
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def ancestors(cfg: Config, name: str) -> list[str]:
+    path = []
+    current: str | None = name
+    while current:
+        if current in path or current not in cfg.organizations:
+            raise ValueError("组织层级存在循环或未知上级")
+        path.append(current)
+        current = cfg.organizations[current].parent
+    return path
+
+
+def resolve_groups(groups: Groups, cfg: Config, member: Membership) -> list[list[dict[str, Any]]]:
+    resolved = []
+    for group in groups:
+        terms = []
+        for term in group:
+            key = term.key or ""
+            if term.source == "constant":
+                values = [key]
+            elif term.source == "attribute":
+                val = member.values.get(key)
+                if not val or key not in cfg.attributes:
+                    raise ValueError(f"缺少必要属性「{key}」")
+                values = [val]
+            else:
+                orgs = member.orgs[:1] if term.source == "primary" else member.orgs
+                if not orgs:
+                    raise ValueError("缺少所属组织")
+                if term.source == "tree":
+                    orgs = [n for n in cfg.organizations if set(ancestors(cfg, n)) & set(orgs)]
+                codes = [cfg.organizations[n].code for n in orgs]
+                if not all(codes):
+                    raise ValueError("请先映射所属组织的业务编码")
+                values = [str(code) for code in codes]
+            terms.append({"column": term.column, "values": values})
+        resolved.append(terms)
+    return resolved
+
+
+def decision(
+    ds: Dataset, cfg: Config, member: Membership, roles: list[str], legacy: bool
+) -> dict[str, Any]:
+    rules = [p for p in cfg.policies if p.role in roles and p.dataset == ds.id]
+    grants = []
+    bans = []
+    for p in rules:
+        if p.binding != binding(ds):
+            return {"reason": "资源或字段映射已变化，请重新确认"}
+        try:
+            allow = resolve_groups(p.allow, cfg, member)
+            deny = resolve_groups(p.deny, cfg, member)
+        except ValueError as e:
+            return {"reason": str(e)}
+        if p.all_rows or allow:
+            grants.append(dict(role=p.role, groups=allow, columns=p.columns))
+        if deny:
+            bans.append(dict(role=p.role, groups=deny))
+    if not grants and legacy and not rules:
+        grants.append(dict(role="原有显式域授权", groups=[], columns={}))
+    if not grants:
+        return {"reason": "未获得数据集授权", "bans": bans}
+    # Protect new, unclassified columns, including physical schema drift in explorer.
+    return dict(
+        grants=grants,
+        bans=bans,
+        fields=fields(ds),
+        legacy=legacy and not rules,
+        domain=str(ds.domain_id),
+        binding=binding(ds),
+    )
+
+
+def rules_for(scope: dict[str, Any]) -> tuple[list[RLSPredicateRule], list[CLSRule]]:
+    if scope.get("legacy") or not scope:
+        return [], []
+    grants = scope["grants"]
+    allow = [g for grant in grants for g in grant["groups"]]
+    deny = [g for ban in scope["bans"] for g in ban["groups"]]
+    unrestricted = any(not g["groups"] for g in grants)
+    rls = (
+        []
+        if unrestricted and not deny
+        else [
+            RLSPredicateRule(
+                policy_name="V2 角色范围",
+                predicate_json={},
+                scope={"allow": [] if unrestricted else allow, "deny": deny},
+            )
+        ]
+    )
+    cls = []
+    for col in scope["fields"]:
+        levels = [g["columns"].get(col, "deny") for g in grants]
+        if all(x == "allow" for x in levels):
+            continue
+        if all(x == "deny" for x in levels):
+            cls.append(CLSRule(column_name=col, action="deny"))
+        else:
+            cls.append(
+                CLSRule(
+                    column_name=col,
+                    action="mask_partial",
+                    conditions=[
+                        dict(level=x, groups=g["groups"])
+                        for x, g in zip(levels, grants, strict=True)
+                        if x != "allow"
+                    ],
+                )
+            )
+    return rls, cls
+
+
+async def build_context(
+    db: AsyncSession, user: User, roles: list[str], old_domains: list[UUID]
+) -> UserSecurityContext:
+    state = await db.get(AccessState, 1)
+    cfg = Config.model_validate(state.config if state else {})
+    member = cfg.members.get(str(user.id))
+    caps = sorted({op for role in roles for op in operations(cfg, role)})
+    # Never inherit the legacy administrator's wildcard. Saving an account in V2
+    # retires positive V1 ACLs for that principal, never its protective RLS/CLS.
+    legacy = set(old_domains) if member is None and "admin" not in roles else set()
+    ids = {p.dataset for p in cfg.policies if p.role in roles}
+    domains: set[UUID] = set()
+    scopes: dict[UUID, dict[str, Any]] = {}
+    rejected: dict[UUID, str] = {}
+    if DATA_OPS.intersection(caps):
+        stmt = (
+            select(Dataset, DataSource)
+            .join(Domain, Dataset.domain_id == Domain.id)
+            .join(DataSource, Dataset.datasource_id == DataSource.id)
+            .where(
+                Dataset.is_active.is_(True),
+                Domain.is_active.is_(True),
+                DataSource.is_active.is_(True),
+                Dataset.domain_id.in_(legacy) | Dataset.id.in_(ids),
+            )
+        )
+        for ds, source in (await db.execute(stmt)).all():
+            owner = (source.connection_meta_json or {}).get("owner_id")
+            if (owner or source.engine_type.lower() == "duckdb") and str(owner) != str(user.id):
+                continue
+            result = decision(ds, cfg, member or Membership(), roles, ds.domain_id in legacy)
+            if "reason" in result:
+                rejected[ds.id] = result["reason"]
+                continue
+            domains.add(ds.domain_id)
+            result["source"] = str(ds.datasource_id)
+            scopes[ds.id] = result
+    return UserSecurityContext(
+        user_id=user.id,
+        username=user.username,
+        email=user.email,
+        roles=roles,
+        attributes_json=dict(user.attributes_json or {}),
+        allowed_domain_ids=sorted(domains),
+        capabilities=caps,
+        scopes=scopes,
+        rejected=rejected,
+        revision=state.revision if state else 0,
+        organizations=member.orgs if member else [],
+        properties=member.values if member else {},
+    )

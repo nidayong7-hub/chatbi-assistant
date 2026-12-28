@@ -663,7 +663,7 @@ async def select_candidate_table(
         if dom is None or not dom.is_active:
             filter_summary["inactive_domain"] = filter_summary.get("inactive_domain", 0) + 1
             continue
-        if not user_ctx.has_role("admin") and ds.domain_id not in user_ctx.allowed_domain_ids:
+        if not user_ctx.dataset_allowed(ds.id, ds.domain_id):
             filter_summary["unauthorized_domain"] = filter_summary.get("unauthorized_domain", 0) + 1
             continue
         if domain_obj is not None and ds.domain_id != domain_obj.id:

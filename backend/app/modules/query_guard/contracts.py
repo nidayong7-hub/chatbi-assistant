@@ -20,6 +20,39 @@ class UserSecurityContext(BaseModel):
     attributes_json: dict[str, Any] = Field(default_factory=dict)
     allowed_domain_ids: list[uuid.UUID] = Field(default_factory=list)
 
+    capabilities: list[str] | None = None
+    scopes: dict[uuid.UUID, dict[str, Any]] | None = None
+    rejected: dict[uuid.UUID, str] = Field(default_factory=dict)
+    revision: int = 0
+    organizations: list[str] = Field(default_factory=list)
+    properties: dict[str, str] = Field(default_factory=dict)
+
+    @property
+    def stamp(self) -> str:
+        import hashlib
+        import json
+
+        return hashlib.sha256(
+            json.dumps(self.model_dump(mode="json"), sort_keys=True).encode()
+        ).hexdigest()
+
+    def permits(self, op: str) -> bool:
+        return self.capabilities is not None and op in self.capabilities
+
+    def dataset_allowed(self, dataset_id: uuid.UUID, domain_id: uuid.UUID) -> bool:
+        if self.scopes is None:
+            return domain_id in self.allowed_domain_ids
+        return (
+            self.scopes.get(dataset_id, {}).get("domain") == str(domain_id)
+            and domain_id in self.allowed_domain_ids
+        )
+
+    def require(self, op: str) -> None:
+        from app.core.errors import ForbiddenError
+
+        if not self.permits(op):
+            raise ForbiddenError("未授予此操作", code="OPERATION_FORBIDDEN")
+
     def has_role(self, role: str) -> bool:
         return role in self.roles
 
@@ -33,6 +66,7 @@ class RLSPredicateRule(BaseModel):
 
     policy_name: str
     predicate_json: dict[str, Any]
+    scope: dict[str, Any] | None = None
 
 
 class CLSRule(BaseModel):
@@ -40,6 +74,7 @@ class CLSRule(BaseModel):
 
     column_name: str
     action: CLSAction
+    conditions: list[dict[str, Any]] = Field(default_factory=list)
     mask_config_json: dict[str, Any] = Field(default_factory=dict)
 
 

@@ -14,9 +14,7 @@ from app.modules.query_guard.contracts import UserSecurityContext
 
 
 def assert_domain_read(ctx: UserSecurityContext, domain_id: uuid.UUID) -> None:
-    """Allow admins or callers granted active permission on the target domain."""
-    if ctx.has_role("admin"):
-        return
+    """Check the effective domains, including for administrators."""
     if domain_id not in ctx.allowed_domain_ids:
         raise ForbiddenError(
             "You do not have read access to this semantic domain",
@@ -25,9 +23,7 @@ def assert_domain_read(ctx: UserSecurityContext, domain_id: uuid.UUID) -> None:
 
 
 def allowed_domain_filter(ctx: UserSecurityContext) -> set[uuid.UUID] | None:
-    """Return None for admins (unrestricted), or the caller's allowed domain ID set."""
-    if ctx.has_role("admin"):
-        return None
+    """Scope all domain queries to the current user."""
     return set(ctx.allowed_domain_ids)
 
 

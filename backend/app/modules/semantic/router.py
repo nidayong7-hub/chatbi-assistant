@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings, get_settings
 from app.core.errors import ServiceUnavailableError
 from app.db.session import get_db_session
-from app.modules.auth.dependencies import get_current_user_context, require_roles
+from app.modules.auth.dependencies import get_current_user_context, require_operation, require_roles
 from app.modules.datasources.resolver import ConnectorResolver, get_connector_resolver
 from app.modules.query_guard.contracts import UserSecurityContext
 from app.modules.semantic.catalog import (
@@ -136,7 +136,7 @@ async def create_domain(
 @router.get("/domains/{domain_id}", response_model=DomainResponse)
 async def get_domain(
     domain_id: uuid.UUID,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> DomainResponse:
     return DomainResponse.model_validate(await service.get_domain(domain_id, ctx))
@@ -171,7 +171,7 @@ async def list_datasets(
     domain_id: uuid.UUID | None = Query(default=None),
     datasource_id: uuid.UUID | None = Query(default=None),
     active_only: bool = Query(default=False),
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> list[DatasetResponse]:
     rows = await service.list_datasets(
@@ -183,7 +183,7 @@ async def list_datasets(
 @router.post("/datasets", response_model=DatasetResponse, status_code=status.HTTP_201_CREATED)
 async def create_dataset(
     payload: DatasetCreate,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> DatasetResponse:
     return DatasetResponse.model_validate(await service.create_dataset(payload, ctx))
@@ -192,7 +192,7 @@ async def create_dataset(
 @router.get("/datasets/{dataset_id}", response_model=DatasetResponse)
 async def get_dataset(
     dataset_id: uuid.UUID,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> DatasetResponse:
     return DatasetResponse.model_validate(await service.get_dataset(dataset_id, ctx))
@@ -202,7 +202,7 @@ async def get_dataset(
 async def update_dataset(
     dataset_id: uuid.UUID,
     payload: DatasetUpdate,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> DatasetResponse:
     return DatasetResponse.model_validate(await service.update_dataset(dataset_id, payload, ctx))
@@ -211,7 +211,7 @@ async def update_dataset(
 @router.delete("/datasets/{dataset_id}", response_model=DeleteResponse)
 async def delete_dataset(
     dataset_id: uuid.UUID,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> DeleteResponse:
     await service.delete_dataset(dataset_id, ctx)
@@ -226,7 +226,7 @@ async def list_metrics(
     domain_id: uuid.UUID | None = Query(default=None),
     dataset_id: uuid.UUID | None = Query(default=None),
     metric_status: str | None = Query(default=None, alias="status"),
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> list[MetricResponse]:
     rows = await service.list_metrics(
@@ -238,17 +238,18 @@ async def list_metrics(
 @router.post("/metrics/trial", response_model=MetricTrialResult)
 async def trial_metric(
     payload: MetricTrialRequest,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     session: AsyncSession = Depends(get_db_session),
     resolver: ConnectorResolver = Depends(get_connector_resolver),
 ) -> MetricTrialResult:
+    ctx.require("chat:ask")
     return await trial(payload, ctx, session, resolver)
 
 
 @router.post("/metrics", response_model=MetricResponse, status_code=status.HTTP_201_CREATED)
 async def create_metric(
     payload: MetricCreate,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> MetricResponse:
     return MetricResponse.model_validate(await service.create_metric(payload, ctx))
@@ -257,7 +258,7 @@ async def create_metric(
 @router.get("/metrics/{metric_id}", response_model=MetricResponse)
 async def get_metric(
     metric_id: uuid.UUID,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> MetricResponse:
     return MetricResponse.model_validate(await service.get_metric(metric_id, ctx))
@@ -267,7 +268,7 @@ async def get_metric(
 async def update_metric(
     metric_id: uuid.UUID,
     payload: MetricUpdate,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> MetricResponse:
     return MetricResponse.model_validate(await service.update_metric(metric_id, payload, ctx))
@@ -288,7 +289,7 @@ async def update_metric_status(
 @router.delete("/metrics/{metric_id}", response_model=DeleteResponse)
 async def delete_metric(
     metric_id: uuid.UUID,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> DeleteResponse:
     await service.delete_metric(metric_id, ctx)
@@ -302,7 +303,7 @@ async def delete_metric(
 async def list_dimensions(
     domain_id: uuid.UUID | None = Query(default=None),
     dataset_id: uuid.UUID | None = Query(default=None),
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> list[DimensionResponse]:
     rows = await service.list_dimensions(ctx, domain_id=domain_id, dataset_id=dataset_id)
@@ -312,7 +313,7 @@ async def list_dimensions(
 @router.post("/dimensions", response_model=DimensionResponse, status_code=status.HTTP_201_CREATED)
 async def create_dimension(
     payload: DimensionCreate,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> DimensionResponse:
     return await service.dimension_response(await service.create_dimension(payload, ctx))
@@ -325,13 +326,14 @@ async def sync_dimension_values(
     session: AsyncSession = Depends(get_db_session),
     resolver: ConnectorResolver = Depends(get_connector_resolver),
 ) -> SyncResult:
+    ctx.require("semantic:read")
     return await sync_values(session, dimension_id, ctx, resolver)
 
 
 @router.get("/dimensions/{dimension_id}", response_model=DimensionResponse)
 async def get_dimension(
     dimension_id: uuid.UUID,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> DimensionResponse:
     return DimensionResponse.model_validate(await service.get_dimension(dimension_id, ctx))
@@ -341,7 +343,7 @@ async def get_dimension(
 async def update_dimension(
     dimension_id: uuid.UUID,
     payload: DimensionUpdate,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> DimensionResponse:
     return await service.dimension_response(
@@ -352,7 +354,7 @@ async def update_dimension(
 @router.delete("/dimensions/{dimension_id}", response_model=DeleteResponse)
 async def delete_dimension(
     dimension_id: uuid.UUID,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> DeleteResponse:
     await service.delete_dimension(dimension_id, ctx)
@@ -368,7 +370,7 @@ async def list_rules(
     dataset_id: uuid.UUID | None = Query(default=None),
     rule_type: str | None = Query(default=None),
     is_active: bool | None = Query(default=None),
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> list[BusinessRuleResponse]:
     rows = await service.list_rules(
@@ -384,7 +386,7 @@ async def list_rules(
 @router.post("/rules", response_model=BusinessRuleResponse, status_code=status.HTTP_201_CREATED)
 async def create_rule(
     payload: BusinessRuleCreate,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> BusinessRuleResponse:
     return BusinessRuleResponse.model_validate(await service.create_rule(payload, ctx))
@@ -393,7 +395,7 @@ async def create_rule(
 @router.get("/rules/{rule_id}", response_model=BusinessRuleResponse)
 async def get_rule(
     rule_id: uuid.UUID,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> BusinessRuleResponse:
     return BusinessRuleResponse.model_validate(await service.get_rule(rule_id, ctx))
@@ -403,7 +405,7 @@ async def get_rule(
 async def update_rule(
     rule_id: uuid.UUID,
     payload: BusinessRuleUpdate,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> BusinessRuleResponse:
     return BusinessRuleResponse.model_validate(await service.update_rule(rule_id, payload, ctx))
@@ -412,7 +414,7 @@ async def update_rule(
 @router.delete("/rules/{rule_id}", response_model=DeleteResponse)
 async def delete_rule(
     rule_id: uuid.UUID,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> DeleteResponse:
     await service.delete_rule(rule_id, ctx)
@@ -428,7 +430,7 @@ async def list_golden_sqls(
     dataset_id: uuid.UUID | None = Query(default=None),
     sql_status: str | None = Query(default=None, alias="status"),
     is_verified: bool | None = Query(default=None),
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> list[GoldenSQLResponse]:
     rows = await service.list_golden_sqls(
@@ -444,7 +446,7 @@ async def list_golden_sqls(
 @router.post("/golden-sqls", response_model=GoldenSQLResponse, status_code=status.HTTP_201_CREATED)
 async def create_golden_sql(
     payload: GoldenSQLCreate,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> GoldenSQLResponse:
     return GoldenSQLResponse.model_validate(await service.create_golden_sql(payload, ctx))
@@ -453,7 +455,7 @@ async def create_golden_sql(
 @router.get("/golden-sqls/{golden_sql_id}", response_model=GoldenSQLResponse)
 async def get_golden_sql(
     golden_sql_id: uuid.UUID,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> GoldenSQLResponse:
     return GoldenSQLResponse.model_validate(await service.get_golden_sql(golden_sql_id, ctx))
@@ -463,7 +465,7 @@ async def get_golden_sql(
 async def update_golden_sql(
     golden_sql_id: uuid.UUID,
     payload: GoldenSQLUpdate,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> GoldenSQLResponse:
     return GoldenSQLResponse.model_validate(
@@ -486,7 +488,7 @@ async def verify_golden_sql(
 @router.delete("/golden-sqls/{golden_sql_id}", response_model=DeleteResponse)
 async def delete_golden_sql(
     golden_sql_id: uuid.UUID,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> DeleteResponse:
     await service.delete_golden_sql(golden_sql_id, ctx)
@@ -509,7 +511,7 @@ async def import_semantic_yaml(
 async def export_semantic_yaml(
     domain_code: str = Query(min_length=1, max_length=64),
     output_format: Literal["yaml", "json"] = Query(default="yaml", alias="format"),
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> Response | YamlExportJsonResponse:
     yaml_text, counts = await service.export_yaml(domain_code, ctx)
@@ -527,7 +529,7 @@ async def export_semantic_yaml(
 @router.post("/search", response_model=SemanticSearchResponse)
 async def search_semantic(
     payload: SemanticSearchRequest,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> SemanticSearchResponse:
     return await service.search(payload, ctx)
@@ -536,7 +538,7 @@ async def search_semantic(
 @router.get("/workspace/{domain_code}", response_model=SemanticWorkspaceResponse)
 async def get_semantic_workspace(
     domain_code: str,
-    ctx: UserSecurityContext = Depends(get_current_user_context),
+    ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> SemanticWorkspaceResponse:
     return await service.get_workspace(domain_code, ctx)

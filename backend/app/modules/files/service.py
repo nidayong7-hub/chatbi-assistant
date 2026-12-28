@@ -262,8 +262,7 @@ class FileUploadService:
             .where(UploadedFile.status == "ready")
             .order_by(UploadedFile.created_at.desc())
         )
-        if not user_ctx.has_role("admin"):
-            stmt = stmt.where(UploadedFile.owner_id == user_ctx.user_id)
+        stmt = stmt.where(UploadedFile.owner_id == user_ctx.user_id)
         rows = (await self._session.execute(stmt)).scalars().all()
         now = utc_now()
         items: list[UploadedFileItem] = []
@@ -294,7 +293,7 @@ class FileUploadService:
         ).scalar_one_or_none()
         if uf is None:
             raise NotFoundError("Uploaded file not found", code="FILE_NOT_FOUND")
-        if uf.owner_id != user_ctx.user_id and not user_ctx.has_role("admin"):
+        if uf.owner_id != user_ctx.user_id:
             raise ForbiddenError("You do not have access to this file", code="FILE_FORBIDDEN")
 
         _, raw_failed = await asyncio.to_thread(

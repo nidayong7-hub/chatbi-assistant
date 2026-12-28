@@ -1038,7 +1038,6 @@ async def hybrid_search(
                 continue
             if (
                 allowed_dataset_ids is not None
-                and ce.is_modeled
                 and ce.dataset_id not in allowed_dataset_ids
             ):
                 _bump_stat(local_filter_stats, "stage1_table_scoped_out")

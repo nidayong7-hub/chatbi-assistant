@@ -43,6 +43,7 @@ class ResolvedDatasetBundle:
     rls_rules: list[RLSPredicateRule] = field(default_factory=list)
     cls_rules: list[CLSRule] = field(default_factory=list)
     unmodeled: bool = False
+    mapped: bool = False
     no_egress: bool = False
     egress_dlp_level: str = "L1"
 
@@ -65,6 +66,26 @@ class ResolvedDatasetBundle:
                 if isinstance(c, dict) and c.get("name")
             ]
             cols = raw_cols
+        cls = list(self.cls_rules)
+        if (
+            any(r.scope is not None for r in self.rls_rules)
+            or any(c.conditions for c in cls)
+            or self.mapped
+        ):
+            cols = [exp.to_identifier(c, quoted=True).sql(dialect=self.dialect) for c in cols]
+            physical = {c.get("name") for c in self.dataset.columns_json or []}
+            cls = [
+                c.model_copy(
+                    update={
+                        "column_name": exp.to_identifier(c.column_name, quoted=True).sql(
+                            dialect=self.dialect
+                        )
+                    }
+                )
+                if c.column_name in physical
+                else c
+                for c in cls
+            ]
         if self.unmodeled:
             # Introspection returns physical spelling, including quoted mixed-case names.
             table_ref = ".".join(
@@ -89,7 +110,7 @@ class ResolvedDatasetBundle:
             allow_track2_sql=bool(self.dataset.allow_track2_sql),
             max_rows=effective_max,
             rls_rules=list(self.rls_rules),
-            cls_rules=list(self.cls_rules),
+            cls_rules=cls,
         )
 
 
@@ -191,7 +212,7 @@ async def resolve_domain_by_key_or_id(
         return None
     if dom is None:
         return None
-    if not user_ctx.has_role("admin") and dom.id not in user_ctx.allowed_domain_ids:
+    if dom.id not in user_ctx.allowed_domain_ids:
         raise ForbiddenError(
             "You do not have access to this semantic domain",
             code="DOMAIN_FORBIDDEN",
@@ -249,11 +270,7 @@ async def resolve_dataset_bundle(
         )
 
     # Filter to authorized domains (fail-closed)
-    authorized = [
-        ds
-        for ds in candidates
-        if user_ctx.has_role("admin") or ds.domain_id in user_ctx.allowed_domain_ids
-    ]
+    authorized = [ds for ds in candidates if user_ctx.dataset_allowed(ds.id, ds.domain_id)]
     if not authorized:
         raise ForbiddenError(
             "You do not have permission to access this dataset's domain",
@@ -377,6 +394,21 @@ async def resolve_dataset_bundle(
             )
         )
 
+    from app.modules.access.engine import binding, rules_for
+
+    scope = (user_ctx.scopes or {}).get(dataset.id, {})
+    if scope and scope["binding"] != binding(dataset):
+        raise ForbiddenError("资源映射已变更", code="STALE_BINDING")
+    additional_rls, additional_cls = rules_for(scope)
+    rls_rules.extend(additional_rls)
+    # Existing CLS stays authoritative when combining conditional and legacy masks.
+    for item in additional_cls:
+        if item.conditions and any(
+            c.column_name.casefold() == item.column_name.casefold() and c.action != "allow"
+            for c in cls_rules
+        ):
+            item = CLSRule(column_name=item.column_name, action="deny")
+        cls_rules.append(item)
     level_order = {"L1": 1, "L2": 2, "L3": 3}
     dom_lv = domain.egress_dlp_level if domain.egress_dlp_level in level_order else "L1"
     ds_lv = dataset.egress_dlp_level if dataset.egress_dlp_level in level_order else "L1"
@@ -397,6 +429,7 @@ async def resolve_dataset_bundle(
         golden_sqls=goldens,
         rls_rules=rls_rules,
         cls_rules=cls_rules,
+        mapped=bool(scope and not scope["legacy"]),
         no_egress=bool(
             domain.no_egress
             or dataset.no_egress

@@ -229,13 +229,13 @@ async def _stream_ask_response(
         {
             "role": m.role,
             "content": m.content
-            if m.role == "user" or not m.metadata_json
+            if m.role == "user" or not (m.metadata_json or {}).get("dataset_id")
             else " ".join((m.metadata_json or {}).get("dimension_anchors", [])),
             "dataset_id": str((m.metadata_json or {}).get("dataset_id") or ""),
         }
         for m in prior_msgs
         if m.role == "user"
-        or not m.metadata_json
+        or not (m.metadata_json or {}).get("dataset_id")
         or (m.metadata_json or {}).get("dimension_anchors")
     ]
 

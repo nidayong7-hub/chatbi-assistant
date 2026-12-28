@@ -31,6 +31,7 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
     db_session: AsyncSession,
     test_settings: Settings,
     tmp_path: Path,
+    sales_operator,
     seeded_users: dict[str, dict[str, object]],
 ) -> None:
     test_settings.duckdb_storage_dir = str(tmp_path / "explorer_store")
@@ -109,7 +110,7 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
     assert len(tree["tables"]) == 1
     col_cls = {c["name"]: c["cls"] for c in tree["tables"][0]["columns"]}
     assert col_cls["phone"] == "masked"
-    assert col_cls["secret_note"] == "denied"
+    assert "secret_note" not in col_cls
     assert col_cls["city"] == "normal"
 
     schema_resp = await client.get(
@@ -164,7 +165,12 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
     trace_id = prev["traceId"]
 
     # 6. Admin creates a separate trace containing secrets, repair steps, & LLM egress audit
+    from app.modules.auth.dependencies import get_auth_service
+
+    auth = get_auth_service(db_session, test_settings)
+    principal = await auth.security_context(seeded_users["admin"]["id"])
     admin_trace = QueryTrace(
+        access_stamp=principal.stamp,
         request_id="req-admin-1",
         user_id=seeded_users["admin"]["id"],  # type: ignore[arg-type]
         datasource_id=ds_id,
@@ -268,10 +274,10 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
     v_forbidden = await client.get(f"/api/v1/audit/traces/{admin_trace.id}", headers=viewer_headers)
     assert v_forbidden.status_code == 403
 
-    # 8. Admin sees all traces with SQL diffs, accurate repair_history, & redacted secrets/PII
+    # Developers see only their own traces, with SQL diffs and secrets redacted.
     a_list = await client.get("/api/v1/audit/traces", headers=admin_headers)
     assert a_list.status_code == 200
-    assert a_list.json()["total"] == 3
+    assert a_list.json()["total"] == 1
 
     a_detail = await client.get(f"/api/v1/audit/traces/{admin_trace.id}", headers=admin_headers)
     assert a_detail.status_code == 200
@@ -290,11 +296,9 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
     assert body["repair_history"][1]["stage"] == "repair"
     assert body["repair_history"][1]["succeeded"] is True
 
-    # Viewer's sandbox DS trace visible to admin with full steps and SQL
+    # Even developer access cannot cross ownership
     a_prev_detail = await client.get(f"/api/v1/audit/traces/{trace_id}", headers=admin_headers)
-    assert a_prev_detail.status_code == 200
-    assert a_prev_detail.json()["trace"]["guarded_sql"] is not None
-    assert len(a_prev_detail.json()["steps"]) == 2
+    assert a_prev_detail.status_code == 403
 
     # Explorer rejects excessive offset instead of silently clamping
     over_off = await client.post(
@@ -405,6 +409,7 @@ async def test_schemaless_dataset_requires_unique_physical_object(
     db_session: AsyncSession,
     test_settings: Settings,
     tmp_path: Path,
+    sales_operator,
     seeded_users: dict[str, dict[str, object]],
 ) -> None:
     import duckdb

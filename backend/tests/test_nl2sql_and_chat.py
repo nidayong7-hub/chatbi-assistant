@@ -466,6 +466,7 @@ def test_chart_spec_and_local_summary() -> None:
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_track1_sse_end_to_end_and_rbac_projection(
+    sales_operator,
     test_app: FastAPI,
     client: AsyncClient,
     db_session: AsyncSession,
@@ -587,14 +588,13 @@ async def test_track1_sse_end_to_end_and_rbac_projection(
     assert llm_step.prompt_tokens == 120
     assert llm_step.cost_usd is not None and llm_step.cost_usd > 0
 
-    # Admin sees full dev trace via /api/v1/audit/traces/{id}
+    # No cross-user trace via /api/v1/audit/traces/{id}
     admin_token = await _login(client, "admin", "AdminPass!2026")
     audit_admin = await client.get(
         f"/api/v1/audit/traces/{trace_id}",
         headers={"Authorization": f"Bearer {admin_token}"},
     )
-    assert audit_admin.status_code == 200
-    assert audit_admin.json()["trace"]["guarded_sql"] is not None
+    assert audit_admin.status_code == 403
 
     # Viewer sees redacted trace projection
     audit_viewer = await client.get(
@@ -639,6 +639,7 @@ async def test_track1_sse_end_to_end_and_rbac_projection(
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_clarification_track2_block_and_dlp_repair(
+    sales_operator,
     test_app: FastAPI,
     client: AsyncClient,
     db_session: AsyncSession,
@@ -790,6 +791,7 @@ async def test_clarification_track2_block_and_dlp_repair(
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_session_crud_feedback_and_safe_export(
+    sales_operator,
     test_app: FastAPI,
     client: AsyncClient,
     db_session: AsyncSession,
@@ -893,6 +895,7 @@ async def test_session_crud_feedback_and_safe_export(
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_no_egress_domain_never_calls_llm(
+    sales_operator,
     test_app: FastAPI,
     client: AsyncClient,
     db_session: AsyncSession,
@@ -1058,6 +1061,7 @@ def test_estimate_cost_usd_matches_gpt4o_mini_rate() -> None:
 
 @pytest.mark.asyncio
 async def test_local_fallback_does_not_drop_filter_time_or_detail_intent(
+    sales_operator,
     test_app: FastAPI,
     client: AsyncClient,
     db_session: AsyncSession,
@@ -1095,6 +1099,7 @@ async def test_local_fallback_does_not_drop_filter_time_or_detail_intent(
 
 @pytest.mark.asyncio
 async def test_export_250_rows_not_silently_truncated_and_session_dataset_id(
+    sales_operator,
     test_app: FastAPI,
     client: AsyncClient,
     db_session: AsyncSession,
@@ -1237,6 +1242,7 @@ async def test_export_250_rows_not_silently_truncated_and_session_dataset_id(
 
 @pytest.mark.asyncio
 async def test_recent_history_rewrite_and_competing_datasets_and_qa_low(
+    sales_operator,
     test_app: FastAPI,
     client: AsyncClient,
     db_session: AsyncSession,
@@ -1260,6 +1266,10 @@ async def test_recent_history_rewrite_and_competing_datasets_and_qa_low(
     sess = ChatSession(user_id=seeded_users["admin"]["id"], domain_id=domain.id, title="多轮")  # type: ignore[arg-type]
     db_session.add(sess)
     await db_session.flush()
+    from app.modules.auth.dependencies import get_auth_service
+
+    auth = get_auth_service(db_session, test_settings)
+    principal = await auth.security_context(sess.user_id)
     base_time = utc_now() - timedelta(minutes=10)
     for i in range(1, 9):
         db_session.add(
@@ -1267,6 +1277,7 @@ async def test_recent_history_rewrite_and_competing_datasets_and_qa_low(
                 session_id=sess.id,
                 role="user" if i % 2 == 1 else "assistant",
                 content=f"HIST_MSG_{i}",
+                metadata_json={"access_stamp": principal.stamp},
                 created_at=base_time + timedelta(seconds=i * 10),
             )
         )
@@ -1500,6 +1511,7 @@ def test_sqlite_quarter_grouping_executes_q1_to_q4() -> None:
 
 @pytest.mark.asyncio
 async def test_local_fallback_time_boundaries_and_session_default_dataset(
+    sales_operator,
     test_app: FastAPI,
     client: AsyncClient,
     db_session: AsyncSession,
@@ -1609,6 +1621,9 @@ def _wave1_user(users: dict[str, dict[str, object]], role: str) -> UserSecurityC
             username=role,
             email=f"{role}@test.com",
             roles=[role],
+            capabilities=["trace:read", "trace:view_dev", "chat:unmodeled_query"]
+            if role in ("admin", "analyst")
+            else [],
             attributes_json={"region": ["east"]},
             allowed_domain_ids=[users["viewer"]["domain_id"]],
         )
@@ -1623,6 +1638,7 @@ async def _wave1_ask(
 
 @pytest.mark.parametrize("compile_failure", [True, False])
 async def test_capability_route_budget_and_span(
+    sales_operator,
     db_session: AsyncSession,
     test_settings: Settings,
     seeded_users: dict[str, dict[str, object]],
@@ -1692,6 +1708,7 @@ async def test_capability_route_budget_and_span(
 
 @pytest.mark.parametrize("deny", ["no_egress", "track1_spec", "disabled"])
 async def test_fallback_respects_policy_and_hint(
+    sales_operator,
     db_session: AsyncSession,
     test_settings: Settings,
     seeded_users: dict[str, dict[str, object]],
@@ -1746,6 +1763,7 @@ class _CatalogConnector(_InMemorySQLiteConnector):
 
 @pytest.mark.parametrize("role", ["admin", "analyst"])
 async def test_cold_start_two_stage_clarification_and_guard(
+    sales_operator,
     db_session: AsyncSession,
     test_settings: Settings,
     seeded_users: dict[str, dict[str, object]],
@@ -1811,6 +1829,7 @@ async def test_cold_start_two_stage_clarification_and_guard(
     ],
 )
 async def test_cold_start_block_before_schema(
+    sales_operator,
     db_session: AsyncSession,
     test_settings: Settings,
     seeded_users: dict[str, dict[str, object]],
@@ -1856,6 +1875,7 @@ async def test_cold_start_block_before_schema(
     ],
 )
 async def test_cold_start_always_guarded(
+    sales_operator,
     db_session: AsyncSession,
     test_settings: Settings,
     seeded_users: dict[str, dict[str, object]],
@@ -1925,6 +1945,7 @@ def test_both_prompts_only_include_clean_small_authorized_enums() -> None:
 
 @pytest.mark.parametrize("sensitive", [False, True])
 async def test_local_link_before_compile_and_private_trace(
+    sales_operator,
     db_session: AsyncSession,
     test_settings: Settings,
     seeded_users: dict[str, dict[str, object]],
@@ -2001,7 +2022,10 @@ async def test_high_cardinality_local_trigrams_and_list_values(db_session: Async
 
 
 async def test_source_scope_cannot_reclassify_inactive_registration(
-    db_session: AsyncSession, test_settings: Settings, seeded_users: dict[str, dict[str, object]]
+    sales_operator,
+    db_session: AsyncSession,
+    test_settings: Settings,
+    seeded_users: dict[str, dict[str, object]],
 ) -> None:
     seed = await _seed_sales_semantic(
         db_session, test_settings, sales_domain_id=seeded_users["viewer"]["domain_id"]
@@ -2022,6 +2046,7 @@ async def test_source_scope_cannot_reclassify_inactive_registration(
 
 
 async def test_explicit_raw_source_scopes_semantic_retrieval_over_sse(
+    sales_operator,
     test_app: FastAPI,
     client: AsyncClient,
     db_session: AsyncSession,
@@ -2051,10 +2076,6 @@ async def test_explicit_raw_source_scopes_semantic_retrieval_over_sse(
         json={"datasource_id": str(source.id), "question": "dws_sales_orders 各城市 GMV"},
     )
     events = _parse_sse(resp.text)
-    assert events[-1]["data"]["status"] == "completed", events
-    assert (
-        next(e["data"] for e in events if e["event"] == "result")["caliber_badge"]
-        == "unmodeled_sql"
-    )
-    assert len(provider.recorded_requests) == 1
-    assert "gmv_amount" not in str(provider.recorded_requests)
+    assert not any(e["event"] == "result" for e in events)
+    assert events[-1]["data"]["status"] != "completed"
+    assert not provider.recorded_requests

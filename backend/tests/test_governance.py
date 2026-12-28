@@ -91,7 +91,7 @@ async def test_governance_endpoints_reject_non_admin_and_self_escalation(
         json={"roles": ["admin"]},
     )
     assert esc.status_code == 403
-    assert esc.json()["code"] == "INSUFFICIENT_ROLE"
+    assert esc.json()["code"] == "ACCESS_V2_REQUIRED"
 
     # Non-admin preview attempt must be rejected
     prev = await client.post(
@@ -126,65 +126,32 @@ async def test_user_crud_never_exposes_password_hash_and_protects_last_admin(
         assert "password_hash" not in item
         assert "password" not in item
 
-    # Cannot disable the last active admin
-    disable_last = await client.patch(
-        f"/api/v1/governance/users/{admin_id}",
-        headers=_auth(admin_tok),
-        json={"is_active": False},
+    path = "/api/v1/access"
+    headers = _auth(admin_tok)
+    for change in (dict(active=False), dict(roles=["viewer"])):
+        me = dict(id=admin_id, username="admin", display_name="Admin", roles=["admin"])
+        denied = await client.put(
+            path, headers=headers, json=dict(revision=0, account={**me, **change})
+        )
+        assert denied.status_code == 403 and denied.json()["code"] == "SELF_CHANGE"
+    account = dict(
+        username="sales_west",
+        email="sales_west@example.com",
+        display_name="西南销售",
+        password="StrongPassword!123",
+        roles=["analyst"],
     )
-    assert disable_last.status_code == 409
-    assert disable_last.json()["code"] == "LAST_ADMIN_PROTECTION"
-
-    # Cannot demote the last active admin
-    demote_last = await client.patch(
-        f"/api/v1/governance/users/{admin_id}",
-        headers=_auth(admin_tok),
-        json={"roles": ["viewer"]},
-    )
-    assert demote_last.status_code == 409
-    assert demote_last.json()["code"] == "LAST_ADMIN_PROTECTION"
-
-    # Create a new analyst user
-    create_resp = await client.post(
-        "/api/v1/governance/users",
-        headers=_auth(admin_tok),
-        json={
-            "username": "sales_west",
-            "email": "sales_west@example.com",
-            "display_name": "西南销售",
-            "password": "StrongPassword!123",
-            "roles": ["analyst"],
-            "attributes_json": {"region": ["西南"], "dept": "sales"},
-        },
-    )
-    assert create_resp.status_code == 201, create_resp.text
-    created = create_resp.json()
-    assert created["username"] == "sales_west"
-    assert "password_hash" not in create_resp.text
-    assert "StrongPassword!123" not in create_resp.text
-
-    # Duplicate username rejected with 409
-    dup = await client.post(
-        "/api/v1/governance/users",
-        headers=_auth(admin_tok),
-        json={
-            "username": "sales_west",
-            "email": "other@example.com",
-            "display_name": "Dup",
-            "password": "StrongPassword!123",
-            "roles": ["viewer"],
-        },
-    )
-    assert dup.status_code == 409
-    assert dup.json()["code"] == "USER_ALREADY_EXISTS"
-
-    # Reserved/invalid attribute keys rejected with 422
-    bad_attr = await client.patch(
-        f"/api/v1/governance/users/{created['id']}",
-        headers=_auth(admin_tok),
-        json={"attributes_json": {"__proto__": "evil"}},
-    )
-    assert bad_attr.status_code == 422
+    create_resp = await client.put(path, headers=headers, json=dict(revision=0, account=account))
+    assert create_resp.status_code == 200, create_resp.text
+    snap = await client.get(path, headers=headers)
+    assert "sales_west" in snap.text
+    assert "password_hash" not in snap.text and account["password"] not in snap.text
+    dup = await client.put(path, headers=headers, json=dict(revision=1, account=account))
+    assert dup.status_code == 400
+    account.update(username="sales_bad", email="bad@example.com", values={"__proto__": "evil"})
+    bad_attr = await client.put(path, headers=headers, json=dict(revision=1, account=account))
+    assert bad_attr.status_code == 400
+    assert (await client.get(path, headers=headers)).json()["revision"] == 1
 
     # Roles endpoint includes member counts & capabilities
     roles_resp = await client.get("/api/v1/governance/roles", headers=_auth(admin_tok))
@@ -208,81 +175,45 @@ async def test_session_and_access_token_immediately_revoked_on_changes(
         test_settings,
     )
 
-    # Create target user
-    cr = await client.post(
-        "/api/v1/governance/users",
-        headers=_auth(admin_tok),
-        json={
-            "username": "revoke_target",
-            "email": "revoke@example.com",
-            "display_name": "Revoke Target",
-            "password": "TargetPass!2026",
-            "roles": ["analyst"],
-            "attributes_json": {"region": ["华东"]},
-        },
+    path = "/api/v1/access"
+    headers = _auth(admin_tok)
+    password = "TargetPass!2026"
+    account = dict(username="revoke_target", display_name="Revoke Target", roles=["analyst"])
+    attr = await client.put(
+        path, headers=headers, json=dict(revision=0, attribute={"name": "region"})
     )
-    assert cr.status_code == 201
-    target_id = cr.json()["id"]
-
-    # 1. Role change immediately invalidates access & refresh tokens
-    t1, r1 = await _login(client, "revoke_target", "TargetPass!2026", test_settings)
-    assert (await client.get("/api/v1/auth/me", headers=_auth(t1))).status_code == 200
-    upd_role = await client.patch(
-        f"/api/v1/governance/users/{target_id}",
-        headers=_auth(admin_tok),
-        json={"roles": ["viewer"]},
+    assert attr.status_code == 200
+    cr = await client.put(
+        path, headers=headers, json=dict(revision=1, account={**account, "password": password})
     )
-    assert upd_role.status_code == 200
-    assert (await client.get("/api/v1/auth/me", headers=_auth(t1))).status_code == 401
-    client.cookies.set(
-        test_settings.refresh_cookie_name, r1, path=test_settings.refresh_cookie_path
+    assert cr.status_code == 200
+    snap = (await client.get(path, headers=headers)).json()
+    account["id"] = next(u["id"] for u in snap["users"] if u["username"] == "revoke_target")
+    for rev, change in enumerate(
+        [
+            {"roles": ["viewer"]},
+            {"values": {"region": "东"}},
+            {"password": "Replacement-2026"},
+            {"active": False},
+        ],
+        start=2,
+    ):
+        token, cookie = await _login(client, "revoke_target", password, test_settings)
+        assert (await client.get("/api/v1/auth/me", headers=_auth(token))).status_code == 200
+        account.update(change)
+        result = await client.put(path, headers=headers, json=dict(revision=rev, account=account))
+        assert result.status_code == 200, result.text
+        password = account.pop("password", password)
+        assert (await client.get("/api/v1/auth/me", headers=_auth(token))).status_code == 401
+        client.cookies.clear()
+        client.cookies.set(
+            test_settings.refresh_cookie_name, cookie, path=test_settings.refresh_cookie_path
+        )
+        assert (await client.post("/api/v1/auth/refresh")).status_code == 401
+    login = await client.post(
+        "/api/v1/auth/login", json=dict(username="revoke_target", password=password)
     )
-    assert (await client.post("/api/v1/auth/refresh")).status_code == 401
-
-    # 2. Attribute tightening immediately invalidates access & refresh tokens
-    t2, r2 = await _login(client, "revoke_target", "TargetPass!2026", test_settings)
-    upd_attr = await client.patch(
-        f"/api/v1/governance/users/{target_id}",
-        headers=_auth(admin_tok),
-        json={"attributes_json": {"region": ["华南"]}},
-    )
-    assert upd_attr.status_code == 200
-    assert (await client.get("/api/v1/auth/me", headers=_auth(t2))).status_code == 401
-    client.cookies.set(
-        test_settings.refresh_cookie_name, r2, path=test_settings.refresh_cookie_path
-    )
-    assert (await client.post("/api/v1/auth/refresh")).status_code == 401
-
-    # 3. Password reset revokes old sessions and accepts new password
-    t3, r3 = await _login(client, "revoke_target", "TargetPass!2026", test_settings)
-    rp = await client.post(
-        f"/api/v1/governance/users/{target_id}/reset-password",
-        headers=_auth(admin_tok),
-        json={"new_password": "NewTargetPass!2027"},
-    )
-    assert rp.status_code == 200
-    assert rp.json()["sessions_revoked"] >= 1
-    assert (await client.get("/api/v1/auth/me", headers=_auth(t3))).status_code == 401
-    client.cookies.set(
-        test_settings.refresh_cookie_name, r3, path=test_settings.refresh_cookie_path
-    )
-    assert (await client.post("/api/v1/auth/refresh")).status_code == 401
-
-    # 4. Disabling user immediately blocks active access token and future login
-    t4, r4 = await _login(client, "revoke_target", "NewTargetPass!2027", test_settings)
-    dis = await client.patch(
-        f"/api/v1/governance/users/{target_id}",
-        headers=_auth(admin_tok),
-        json={"is_active": False},
-    )
-    assert dis.status_code == 200
-    me_after = await client.get("/api/v1/auth/me", headers=_auth(t4))
-    assert me_after.status_code == 401
-    assert me_after.json()["code"] == "ACCOUNT_DISABLED"
-    client.cookies.set(
-        test_settings.refresh_cookie_name, r4, path=test_settings.refresh_cookie_path
-    )
-    assert (await client.post("/api/v1/auth/refresh")).status_code == 401
+    assert login.status_code == 401 and login.json()["code"] == "ACCOUNT_DISABLED"
 
 
 @pytest.mark.asyncio
@@ -328,78 +259,32 @@ async def test_policy_crud_blocks_sql_injection_and_validates_subjects(
     db_session.add(dataset)
     await db_session.commit()
 
-    # Reject SQL injection in RLS column
-    bad_rls = await client.post(
-        "/api/v1/governance/rls-policies",
-        headers=_auth(admin_tok),
-        json={
-            "dataset_id": str(dataset.id),
-            "name": "Evil",
-            "subject_type": "all",
-            "predicate": {"column": "region; DROP TABLE users--", "op": "in", "attr_key": "region"},
-        },
+    path = "/api/v1/access"
+    headers = _auth(admin_tok)
+    policy = dict(
+        dataset=str(dataset.id),
+        role="viewer",
+        columns={"order_id": "allow", "region": "allow", "customer_phone": "deny"},
     )
-    assert bad_rls.status_code == 422
 
-    # Reject SQL injection in CLS column
-    bad_cls = await client.post(
-        "/api/v1/governance/cls-policies",
-        headers=_auth(admin_tok),
-        json={
-            "dataset_id": str(dataset.id),
-            "column_name": "customer_phone' OR 1=1--",
-            "subject_type": "all",
-            "action": "deny",
-        },
-    )
-    assert bad_cls.status_code == 422
+    async def put(revision=0, **kw):
+        return await client.put(
+            path, headers=headers, json=dict(revision=revision, policy={**policy, **kw})
+        )
 
-    # Reject subject_type='all' with subject_id
-    bad_sub = await client.post(
-        "/api/v1/governance/rls-policies",
-        headers=_auth(admin_tok),
-        json={
-            "dataset_id": str(dataset.id),
-            "name": "BadSub",
-            "subject_type": "all",
-            "subject_id": str(uuid.uuid4()),
-            "predicate": {"column": "region", "op": "in", "attr_key": "region"},
-        },
-    )
-    assert bad_sub.status_code == 422
-
-    # Valid RLS CRUD
-    rls_cr = await client.post(
-        "/api/v1/governance/rls-policies",
-        headers=_auth(admin_tok),
-        json={
-            "dataset_id": str(dataset.id),
-            "name": "大区隔离",
-            "subject_type": "all",
-            "predicate": {
-                "column": "region",
-                "op": "in",
-                "attr_key": "region",
-                "bypass_roles": ["admin"],
-            },
-            "priority": 10,
-        },
-    )
-    assert rls_cr.status_code == 201, rls_cr.text
-    rls_id = rls_cr.json()["id"]
-
-    rls_patch = await client.patch(
-        f"/api/v1/governance/rls-policies/{rls_id}",
-        headers=_auth(admin_tok),
-        json={"is_active": False, "priority": 20},
-    )
-    assert rls_patch.status_code == 200
-    assert rls_patch.json()["is_active"] is False
-    assert rls_patch.json()["priority"] == 20
-
-    assert (
-        await client.delete(f"/api/v1/governance/rls-policies/{rls_id}", headers=_auth(admin_tok))
-    ).status_code == 200
+    bad = "region; DROP TABLE t"
+    assert (await put(allow=[[dict(column=bad, source="org")]])).status_code == 400
+    assert (await put(columns={bad: "allow"})).status_code == 400
+    assert (await put(subject_type="all", subject_id=str(uuid.uuid4()))).status_code == 422
+    assert (await put(role="unknown")).status_code == 400
+    assert (await put(allow=[[dict(column="region", source="org")]])).status_code == 200
+    assert (await put(1)).status_code == 200
+    snap = (await client.get(path, headers=headers)).json()
+    assert len(snap["policies"]) == 1 and not snap["policies"][0]["allow"]
+    assert not snap["policies"][0]["all_rows"]
+    for endpoint in ("rls-policies", "cls-policies", "domain-permissions"):
+        old = await client.post("/api/v1/governance/" + endpoint, headers=headers, json={})
+        assert old.status_code == 403
 
 
 @pytest.mark.asyncio
@@ -470,7 +355,7 @@ async def test_preview_effective_access_and_four_role_contrast(
 
     # /auth/me includes allowed_domain_codes & capabilities
     me_admin = (await client.get("/api/v1/auth/me", headers=_auth(admin_tok))).json()
-    assert "sales" in me_admin["allowed_domain_codes"]
+    assert not me_admin["allowed_domain_codes"]
     assert "governance:manage" in me_admin["capabilities"]
 
     east_tok, _ = await _login(client, "sales_east", "DemoContrast!2026", test_settings)
@@ -492,39 +377,24 @@ async def test_preview_effective_access_and_four_role_contrast(
     }
 
     async def _preview(uname: str) -> dict[str, Any]:
-        r = await client.post(
-            "/api/v1/governance/preview-effective-access",
+        r = await client.get(
+            "/api/v1/access/preview/" + users_by_name[uname]["id"],
+            params={"dataset": str(sales_ds.id)},
             headers=_auth(admin_tok),
-            json={"user_id": users_by_name[uname]["id"], "dataset_id": str(sales_ds.id)},
         )
         assert r.status_code == 200, r.text
-        return r.json()  # type: ignore[no-any-return]
+        return r.json()
 
     p_admin = await _preview("admin")
-    assert p_admin["fail_closed_triggered"] is False
-    assert p_admin["applied_rls_policies"] == []
-    assert p_admin["applied_cls_columns"] == []
-    assert p_admin["matched_rls_policies"][0]["status"] == "bypassed"
-    admin_col_map = {c["column_name"]: c["action"] for c in p_admin["column_policies"]}
-    assert admin_col_map["customer_phone"] == "allow"
-
-    p_east = await _preview("sales_east")
-    assert p_east["fail_closed_triggered"] is False
-    assert "华东" in (p_east["guarded_sql"] or "")
-    assert "customer_phone" in p_east["applied_cls_columns"]
-    east_col_map = {c["column_name"]: c["action"] for c in p_east["column_policies"]}
-    assert east_col_map["customer_phone"] == "mask_partial"
-
-    p_south = await _preview("analyst_south")
-    assert p_south["fail_closed_triggered"] is False
-    assert "华南" in (p_south["guarded_sql"] or "")
-    assert "customer_phone" in p_south["applied_cls_columns"]
-
-    p_viewer = await _preview("viewer_finance")
-    assert p_viewer["fail_closed_triggered"] is True
-    assert "1 = 0" in (p_viewer["guarded_sql"] or "")
-    viewer_col_map = {c["column_name"]: c["action"] for c in p_viewer["column_policies"]}
-    assert viewer_col_map["customer_phone"] == "deny"
+    assert p_admin["reason"] and p_admin["rows"] == []
+    for name in ("sales_east", "analyst_south"):
+        allowed = await _preview(name)
+        assert not allowed.get("reason") and allowed["policies"]
+        assert {"column": "customer_phone", "action": "mask_partial"} in allowed["protection"]
+        assert "guarded_sql" not in allowed
+    restricted = await _preview("viewer_finance")
+    assert not any(r["state"] == "ok" for r in restricted["rows"])
+    assert {"column": "customer_phone", "action": "deny"} in restricted["protection"]
 
     # Viewer cannot query denied column directly through Guardrail
     guardrail = SqlGlotQueryGuardrail()
@@ -639,19 +509,15 @@ async def test_second_admin_allows_disabling_first_admin(
 
     tok2, _ = await _login(client, "admin2", "Admin2Pass!2026", test_settings)
     first_id = str(seeded_users["admin"]["id"])
-    dis = await client.patch(
-        f"/api/v1/governance/users/{first_id}",
-        headers=_auth(tok2),
-        json={"is_active": False},
-    )
-    assert dis.status_code == 200
-    assert dis.json()["is_active"] is False
+    path = "/api/v1/access"
 
-    # Now disabling admin2 (the last remaining active admin) must fail with 409
-    dis2 = await client.patch(
-        f"/api/v1/governance/users/{second.id}",
-        headers=_auth(tok2),
-        json={"is_active": False},
-    )
-    assert dis2.status_code == 409
-    assert dis2.json()["code"] == "LAST_ADMIN_PROTECTION"
+    async def disable(rev, uid, username):
+        account = dict(
+            id=str(uid), username=username, display_name=username, roles=["admin"], active=False
+        )
+        return await client.put(path, headers=_auth(tok2), json=dict(revision=rev, account=account))
+
+    assert (await disable(0, first_id, "admin")).status_code == 200
+    assert (await disable(1, second.id, "admin2")).status_code == 403
+    users = (await client.get(path, headers=_auth(tok2))).json()["users"]
+    assert [u["username"] for u in users if u["active"] and "admin" in u["roles"]] == ["admin2"]

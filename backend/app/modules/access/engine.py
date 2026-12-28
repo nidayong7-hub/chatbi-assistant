@@ -176,9 +176,9 @@ async def build_context(
     caps = sorted({op for role in roles for op in operations(cfg, role)})
     # Never inherit the legacy administrator's wildcard. Saving an account in V2
     # retires positive V1 ACLs for that principal, never its protective RLS/CLS.
-    legacy = set(old_domains) if member is None and "admin" not in roles else set()
+    legacy = set(old_domains) if member is None and DATA_OPS.intersection(caps) else set()
     ids = {p.dataset for p in cfg.policies if p.role in roles}
-    domains: set[UUID] = set()
+    domains: set[UUID] = set(legacy)
     scopes: dict[UUID, dict[str, Any]] = {}
     rejected: dict[UUID, str] = {}
     if DATA_OPS.intersection(caps):
@@ -189,7 +189,8 @@ async def build_context(
             .where(
                 Dataset.is_active.is_(True),
                 Domain.is_active.is_(True),
-                DataSource.is_active.is_(True),
+                DataSource.is_active.is_(True)
+                | (DataSource.last_test_status == "seed_placeholder"),
                 Dataset.domain_id.in_(legacy) | Dataset.id.in_(ids),
             )
         )

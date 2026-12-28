@@ -903,7 +903,9 @@ class NL2SQLOrchestrator:
                     self._session,
                     question=rewritten_question,
                     domain_obj=domain_obj,
-                    allowed_dataset_ids=set(user_ctx.scopes or {}),
+                    allowed_dataset_ids=set(user_ctx.scopes)
+                    if user_ctx.scopes is not None
+                    else None,
                     allowed_domain_ids=allowed_domain_filter(user_ctx),
                     datasource_id=datasource_id,
                     allowed_datasource_ids=allowed_ds_ids,
@@ -911,11 +913,18 @@ class NL2SQLOrchestrator:
                     embedding_provider=self._embedding_provider,
                 )
 
-            stage2_allowed_dataset_ids = set(user_ctx.scopes or {})
+            stage2_allowed_dataset_ids = (
+                set(user_ctx.scopes) if user_ctx.scopes is not None else None
+            )
             skip_stage2_for_cold_start = False
             if stage1_res.catalog_available:
                 if stage1_res.preferred_route == "modeled" and stage1_res.scoped_dataset_ids:
-                    stage2_allowed_dataset_ids.intersection_update(stage1_res.scoped_dataset_ids)
+                    if stage2_allowed_dataset_ids is None:
+                        stage2_allowed_dataset_ids = set(stage1_res.scoped_dataset_ids)
+                    else:
+                        stage2_allowed_dataset_ids.intersection_update(
+                            stage1_res.scoped_dataset_ids
+                        )
                 elif stage1_res.preferred_route in ("unmodeled_cold_start", "clarify_scope"):
                     skip_stage2_for_cold_start = True
 

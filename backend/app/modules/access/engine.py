@@ -167,6 +167,16 @@ def rules_for(scope: dict[str, Any]) -> tuple[list[RLSPredicateRule], list[CLSRu
     return rls, cls
 
 
+def merge_protections(extra: list[CLSRule], protected: set[str]) -> list[CLSRule]:
+    """Never let a conditional projection relax an unconditional legacy mask."""
+    return [
+        CLSRule(column_name=c.column_name, action="deny")
+        if c.conditions and c.column_name.casefold() in protected
+        else c
+        for c in extra
+    ]
+
+
 async def build_context(
     db: AsyncSession, user: User, roles: list[str], old_domains: list[UUID]
 ) -> UserSecurityContext:

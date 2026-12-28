@@ -47,6 +47,11 @@ RESERVED = {
     "security_auditor",
     "auditor",
     "系统管理员",
+    "owner",
+    "superadmin",
+    "constructor",
+    "prototype",
+    "__proto__",
 }
 
 
@@ -313,6 +318,10 @@ async def apply(db: AsyncSession, ctx: UserSecurityContext, edit: Edit) -> int:
                         term.source != "attribute" or term.key in cfg.attributes, "草稿属性未定义"
                     )
             cfg.drafts.append(draft)
+    check(
+        not set(cfg.attributes).intersection({"__proto__", "constructor", "prototype"}),
+        "保留属性名称",
+    )
     for n in cfg.organizations:
         check(len(ancestors(cfg, n)) <= 50, "组织超过 50 层")
     if affected.intersection(ctx.roles):

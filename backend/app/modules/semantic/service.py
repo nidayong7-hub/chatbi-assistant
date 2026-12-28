@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import Literal
+from typing import Literal, TypeVar
 
 from pydantic import ValidationError
 from sqlalchemy import delete, select
@@ -107,6 +107,24 @@ def check_dataset(ctx: UserSecurityContext, ds: Dataset) -> None:
 
     if not ctx.dataset_allowed(ds.id, ds.domain_id):
         raise ForbiddenError("未授予此数据集", code="DATASET_FORBIDDEN")
+
+
+T = TypeVar("T", Dimension, Metric)
+
+
+def scrub_examples(row: T, ctx: UserSecurityContext) -> T:  # noqa: UP047 - Python 3.11
+    """Never serve stored enum/sample values as if they passed per-row filtering."""
+    scope = (ctx.scopes or {}).get(row.dataset_id, {})
+    if not scope or scope.get("legacy"):
+        return row
+    # Return a separate, unmapped-to-this-session instance for response serialization.
+    from sqlalchemy import inspect
+
+    projected = type(row)(**{c.key: getattr(row, c.key) for c in inspect(type(row)).column_attrs})
+    projected.metadata_json = {}
+    if isinstance(projected, Dimension):
+        projected.enum_values_json = []
+    return projected
 
 
 class SemanticService:
@@ -370,7 +388,7 @@ class SemanticService:
             dataset_id=dataset_id,
             status=status,
         )
-        return [v for v in items if v.dataset_id is None or v.dataset_id in (ctx.scopes or {})]
+        return [scrub_examples(v, ctx) for v in items if v.dataset_id in (ctx.scopes or {})]
 
     async def get_metric(self, metric_id: uuid.UUID, ctx: UserSecurityContext) -> Metric:
         m = await self._repo.get_metric_by_id(metric_id)
@@ -378,7 +396,7 @@ class SemanticService:
             raise NotFoundError("Metric not found", code="METRIC_NOT_FOUND")
         ds = await self._require_dataset(m.dataset_id)
         check_dataset(ctx, ds)
-        return m
+        return scrub_examples(m, ctx)
 
     async def create_metric(self, payload: MetricCreate, ctx: UserSecurityContext) -> Metric:
         ds = await self._require_dataset(payload.dataset_id)
@@ -542,7 +560,7 @@ class SemanticService:
             domain_id=domain_id,
             dataset_id=dataset_id,
         )
-        return [v for v in items if v.dataset_id is None or v.dataset_id in (ctx.scopes or {})]
+        return [scrub_examples(v, ctx) for v in items if v.dataset_id in (ctx.scopes or {})]
 
     async def get_dimension(self, dimension_id: uuid.UUID, ctx: UserSecurityContext) -> Dimension:
         dim = await self._repo.get_dimension_by_id(dimension_id)
@@ -550,7 +568,7 @@ class SemanticService:
             raise NotFoundError("Dimension not found", code="DIMENSION_NOT_FOUND")
         ds = await self._require_dataset(dim.dataset_id)
         check_dataset(ctx, ds)
-        return dim
+        return scrub_examples(dim, ctx)
 
     async def create_dimension(
         self, payload: DimensionCreate, ctx: UserSecurityContext

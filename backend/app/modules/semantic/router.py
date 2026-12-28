@@ -166,6 +166,23 @@ async def delete_domain(
 # ---------------------------------------------------------------------------
 # Datasets
 # ---------------------------------------------------------------------------
+def public_dataset(row: DatasetResponse, ctx: UserSecurityContext) -> DatasetResponse:
+    scope = (ctx.scopes or {}).get(row.id, {})
+    if not scope or scope.get("legacy"):
+        return row
+    public = []
+    for field in row.columns_json:
+        name = field.get("name")
+        if not name or all(g["columns"].get(name, "deny") == "deny" for g in scope["grants"]):
+            continue
+        public.append({k: v for k, v in field.items() if k in {"name", "type", "role"}})
+    row.columns_json = public
+    row.base_sql = None
+    if row.default_time_column not in {c["name"] for c in public}:
+        row.default_time_column = None
+    return row
+
+
 @router.get("/datasets", response_model=list[DatasetResponse])
 async def list_datasets(
     domain_id: uuid.UUID | None = Query(default=None),
@@ -177,7 +194,7 @@ async def list_datasets(
     rows = await service.list_datasets(
         ctx, domain_id=domain_id, datasource_id=datasource_id, active_only=active_only
     )
-    return [DatasetResponse.model_validate(r) for r in rows]
+    return [public_dataset(DatasetResponse.model_validate(r), ctx) for r in rows]
 
 
 @router.post("/datasets", response_model=DatasetResponse, status_code=status.HTTP_201_CREATED)
@@ -195,7 +212,9 @@ async def get_dataset(
     ctx: UserSecurityContext = Depends(require_operation("semantic:read")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> DatasetResponse:
-    return DatasetResponse.model_validate(await service.get_dataset(dataset_id, ctx))
+    return public_dataset(
+        DatasetResponse.model_validate(await service.get_dataset(dataset_id, ctx)), ctx
+    )
 
 
 @router.patch("/datasets/{dataset_id}", response_model=DatasetResponse)

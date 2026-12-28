@@ -24,7 +24,7 @@ from app.core.security import (
 from app.db.models import Domain
 from app.db.models.auth import User
 from app.db.models.governance import CLSPolicy, RLSPolicy
-from app.modules.access.engine import build_context, operations, rules_for
+from app.modules.access.engine import build_context, merge_protections, operations, rules_for
 from app.modules.access.models import Config
 from app.modules.auth.repository import AuthRepository
 from app.modules.auth.schemas import (
@@ -246,7 +246,33 @@ class AuthService:
         roles = await self._repo.get_user_roles(user.id)
         role_ids = await self._repo.get_user_role_ids(user.id)
         allowed_domains = await self._repo.get_allowed_domain_ids(user.id, role_ids)
-        return await build_context(self._repo.session, user, roles, allowed_domains)
+        ctx = await build_context(self._repo.session, user, roles, allowed_domains)
+        # Include legacy policy content in the history/cache stamp as well. Old rows
+        # can change independently of V2 (for example during an offline import).
+        scopes = ctx.scopes or {}
+        ids = list(scopes)
+        for r in await self._repo.get_applicable_rls_policies(
+            dataset_ids=ids, user_id=user.id, role_ids=role_ids
+        ):
+            scope = scopes[r.dataset_id]
+            pred = r.predicate_json or {}
+            scope.setdefault("legacy_rows", {})[str(r.id)] = pred
+            key = pred.get("attr_key")
+            if (
+                key
+                and ctx.attributes_json.get(key) in (None, "", [])
+                and not set(pred.get("bypass_roles") or []).intersection(roles)
+            ):
+                scope["missing"] = str(key)
+        for c in await self._repo.get_applicable_cls_policies(
+            dataset_ids=ids, user_id=user.id, role_ids=role_ids
+        ):
+            scopes[c.dataset_id].setdefault("legacy_cols", {})[str(c.id)] = [
+                c.column_name,
+                c.action,
+                c.mask_config_json,
+            ]
+        return ctx
 
     async def get_profile(self, user_id: uuid.UUID) -> UserProfile:
         user = await self._repo.get_user_by_id(user_id)
@@ -396,7 +422,14 @@ class AuthService:
             # never expose policy IDs, SQL templates, mask configs, or other roles/users.
             from app.modules.query_guard.contracts import CLSRule
 
-            protections: list[CLSPolicy | CLSRule] = [*extra_cls, *cls_by_ds.get(ds.id, [])]
+            legacy_cols = cls_by_ds.get(ds.id, [])
+            protections: list[CLSPolicy | CLSRule] = [
+                *merge_protections(
+                    extra_cls,
+                    {c.column_name.casefold() for c in legacy_cols if c.action != "allow"},
+                ),
+                *legacy_cols,
+            ]
             eff_cls: dict[str, str] = {}
             for protection in protections:
                 action = str(protection.action)

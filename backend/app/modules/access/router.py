@@ -88,6 +88,12 @@ async def preview(
         return dict(result, reason=f"资源不可用（{exc.code}）")
     result["protection"] = [dict(column=c.column_name, action=c.action) for c in bundle.cls_rules]
     result["policies"] = [p.policy_name for p in bundle.rls_rules]
+    if scope.get("missing"):
+        return dict(result, reason=f"缺少必要属性「{scope['missing']}」，默认拒绝")
+    if not {"chat:ask", "explorer:read_registered", "dashboard:read"}.intersection(
+        target.capabilities or []
+    ):
+        return dict(result, reason="没有查看业务记录的操作权限")
     try:
         result.update(await run_in_threadpool(simulate, target, bundle))
     except (duckdb.Error, QueryGuardError, ValueError):

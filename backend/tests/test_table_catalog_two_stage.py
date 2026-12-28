@@ -810,6 +810,8 @@ async def test_two_stage_selection_eval_suite_and_cold_start_end_to_end(
         username="admin",
         email="admin@example.com",
         roles=["admin", "developer"],
+        # Internal cold-start engine exercise only. No implicit admin bypass.
+        capabilities=["chat:ask", "chat:unmodeled_query", "trace:read", "trace:view_dev"],
         allowed_domain_ids=[fx["dom_police"].id, fx["dom_sales"].id],
     )
     viewer_ctx = UserSecurityContext(

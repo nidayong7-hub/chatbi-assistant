@@ -120,6 +120,24 @@ def test_synthetic_rows_execute_real_guard_with_ban_mask_and_hiding():
             )
     assert ctx.stamp != ctx.model_copy(update={"revision": 1}).stamp
 
+    # A second matching grant cannot reveal a hidden cell. A non-overlapping
+    # row must retain its original partial mask.
+    cfg.policies.append(
+        Policy(
+            role="限阅",
+            dataset=ds.id,
+            binding=binding(ds),
+            columns={**cfg.policies[0].columns, "contact": "deny"},
+            allow=[[Condition(column="zone", source="attribute", key="辖区")]],
+        )
+    )
+    scope = decision(ds, cfg, member, ["业务", "限阅"], False)
+    bundle.rls_rules, bundle.cls_rules = rules_for(scope)
+    ctx.scopes = {ds.id: scope}
+    rows = simulate(ctx, bundle)["rows"]
+    assert rows[0]["values"][2] is None
+    assert "****" in rows[1]["values"][2]
+
 
 async def test_admin_no_business_rights_and_atomic_edits(client, seeded_users):
     async def login(name, password):

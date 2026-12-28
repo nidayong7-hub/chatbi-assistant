@@ -394,21 +394,18 @@ async def resolve_dataset_bundle(
             )
         )
 
-    from app.modules.access.engine import binding, rules_for
+    from app.modules.access.engine import binding, merge_protections, rules_for
 
     scope = (user_ctx.scopes or {}).get(dataset.id, {})
     if scope and scope["binding"] != binding(dataset):
         raise ForbiddenError("资源映射已变更", code="STALE_BINDING")
     additional_rls, additional_cls = rules_for(scope)
     rls_rules.extend(additional_rls)
-    # Existing CLS stays authoritative when combining conditional and legacy masks.
-    for item in additional_cls:
-        if item.conditions and any(
-            c.column_name.casefold() == item.column_name.casefold() and c.action != "allow"
-            for c in cls_rules
-        ):
-            item = CLSRule(column_name=item.column_name, action="deny")
-        cls_rules.append(item)
+    cls_rules.extend(
+        merge_protections(
+            additional_cls, {c.column_name.casefold() for c in cls_rules if c.action != "allow"}
+        )
+    )
     level_order = {"L1": 1, "L2": 2, "L3": 3}
     dom_lv = domain.egress_dlp_level if domain.egress_dlp_level in level_order else "L1"
     ds_lv = dataset.egress_dlp_level if dataset.egress_dlp_level in level_order else "L1"

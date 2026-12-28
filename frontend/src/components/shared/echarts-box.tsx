@@ -6,10 +6,12 @@ import type { EChartsOption } from "echarts";
 
 export function EChartsBox({
   option,
+  onPoint,
   height = 240,
   className = "",
 }: {
   option: EChartsOption;
+  onPoint?: (index: number) => void;
   height?: number;
   className?: string;
 }) {
@@ -31,6 +33,13 @@ export function EChartsBox({
       instanceRef.current = null;
     };
   }, []);
+
+  React.useEffect(() => {
+    const chart = instanceRef.current;
+    if (!chart || !onPoint) return;
+    chart.on("click", (event) => onPoint(event.dataIndex));
+    return () => { chart.off("click"); };
+  }, [onPoint]);
 
   React.useEffect(() => {
     instanceRef.current?.setOption(option, { notMerge: true });

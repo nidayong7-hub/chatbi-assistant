@@ -158,6 +158,7 @@ export function isAbortError(err: unknown): boolean {
 export class ApiError extends Error {
   status: number;
   code?: string;
+  requestId?: string;
   rawDetail?: string;
   constructor(
     status: number,
@@ -187,7 +188,7 @@ export function isEndpointUnavailable(err: unknown): boolean {
   return err instanceof ApiError && (err.status === 404 || err.status === 501 || err.status === 405);
 }
 
-async function apiFetch<T>(
+export async function apiFetch<T>(
   path: string,
   options: RequestInit = {}
 ): Promise<T> {
@@ -221,8 +222,11 @@ async function apiFetch<T>(
     } catch {
       // Keep raw text strictly in rawDetail for privileged views only
     }
-    throw new ApiError(res.status, safeStatusMessage(res.status), code, rawDetail);
+    const error = new ApiError(res.status, safeStatusMessage(res.status), code, rawDetail);
+    error.requestId = res.headers.get("X-Request-ID") ?? undefined;
+    throw error;
   }
+  if (res.headers.get("content-type")?.startsWith("text/csv")) return (await res.blob()) as T;
   return (await res.json()) as T;
 }
 

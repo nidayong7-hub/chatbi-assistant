@@ -4,6 +4,7 @@ from app.db.base import Base
 from app.db.models.audit import LLMEgressAudit, QueryTrace, QueryTraceStep
 from app.db.models.auth import RefreshToken, Role, User, UserRole
 from app.db.models.chat import ChatMessage, ChatSession
+from app.db.models.dashboards import Dashboard, DashboardCard
 from app.db.models.datasources import DataSource, UploadedFile
 from app.db.models.eval import EvalCase, EvalDataset, EvalRun, EvalRunItem, UserFeedback
 from app.db.models.governance import CLSPolicy, DomainPermission, RLSPolicy
@@ -26,6 +27,8 @@ __all__ = [
     "CLSPolicy",
     "ChatMessage",
     "ChatSession",
+    "Dashboard",
+    "DashboardCard",
     "DataSource",
     "Dataset",
     "Dimension",

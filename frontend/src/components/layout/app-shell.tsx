@@ -5,6 +5,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   Activity,
+  LayoutDashboard,
   BookOpen,
   Database,
   FileSpreadsheet,
@@ -88,6 +89,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const primaryNav: NavItem[] = [
     { href: "/", label: "智能问数", icon: MessageSquare },
+    { href: "/dashboards", label: "数据看板", icon: LayoutDashboard },
     { href: "/explorer", label: "数据浏览", icon: Table2, badge: "NEW" },
     {
       href: "/uploads",

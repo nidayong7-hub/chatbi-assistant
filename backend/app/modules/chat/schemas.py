@@ -11,6 +11,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.modules.nl2sql.contracts import ChartSpec, DimensionBinding, SemanticQuerySpec
 
 
+class HandoffRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    handoff_ref: str = Field(min_length=32, max_length=32)
+
+
 class CreateChatSessionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -31,6 +36,12 @@ class UpdateChatSessionRequest(BaseModel):
 class ChatSessionResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
+    dashboard_locked: bool = False
+    prefill: str | None = None
+    dataset_name: str | None = None
+    domain_code: str | None = None
+    domain_name: str | None = None
+    block_reason: str | None = None
     id: uuid.UUID
     user_id: uuid.UUID
     domain_id: uuid.UUID | None = None

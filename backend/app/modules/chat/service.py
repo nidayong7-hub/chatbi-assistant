@@ -156,6 +156,17 @@ class ChatService:
             raise NotFoundError("Chat session not found", code="SESSION_NOT_FOUND")
         if sess.user_id != user_ctx.user_id and not user_ctx.has_role("admin"):
             raise ForbiddenError("You do not have access to this chat session", code="FORBIDDEN")
+        if sess.dashboard_locked:
+            if sess.user_id != user_ctx.user_id or not sess.domain_id or not sess.dataset_id:
+                raise ForbiddenError("看板会话不可用", code="SESSION_SCOPE_LOCKED")
+            bundle = await resolve_dataset_bundle(
+                self._repo.session,
+                user_ctx=user_ctx,
+                dataset_id=sess.dataset_id,
+                require_datasource_ready=True,
+            )
+            if bundle.domain.id != sess.domain_id or not bundle.datasource.is_read_only:
+                raise ForbiddenError("会话范围已变化", code="SESSION_SCOPE_LOCKED")
         return sess
 
     async def update_session(

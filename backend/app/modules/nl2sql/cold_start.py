@@ -29,6 +29,14 @@ def _ref(table: TableMeta) -> str:
     return ".".join(part for part in (table.schema_name, table.table_name) if part)
 
 
+def _chinese_overlapping_bigrams(text: str) -> list[str]:
+    bigrams: list[str] = []
+    for run in re.findall(r"[\u4e00-\u9fff]{2,}", text):
+        for i in range(len(run) - 1):
+            bigrams.append(run[i : i + 2])
+    return bigrams
+
+
 def _score(question: str, table: TableMeta) -> float:
     q = question.casefold()
     name = table.table_name.casefold()
@@ -37,7 +45,9 @@ def _score(question: str, table: TableMeta) -> float:
     comment = (table.comment or "").casefold()
     if comment and comment in q:
         return 0.9
-    tokens = re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]{2}", name + " " + comment)
+    ascii_tokens = re.findall(r"[a-z0-9]+", name + " " + comment)
+    cjk_bigrams = _chinese_overlapping_bigrams(name + " " + comment)
+    tokens = list(dict.fromkeys([*ascii_tokens, *cjk_bigrams]))
     overlap = sum(1 for token in tokens if token in q) / max(len(tokens), 1)
     return max(0.8 * overlap, trigram_similarity(q, name), trigram_similarity(q, comment))
 
@@ -51,6 +61,7 @@ async def resolve_cold_start(
     question: str,
     anchored_table: str | None,
     connector_resolver: Callable[[DataSource], DataSourceConnector],
+    preferred_table_refs: set[str] | None = None,
 ) -> ResolvedDatasetBundle | ClarificationEvent:
     if not user_ctx.has_any_role(("admin", "analyst")) or user_ctx.has_role("viewer"):
         raise ForbiddenError("当前角色不可查询未认证库表。", code="UNMODELED_QUERY_FORBIDDEN")
@@ -69,6 +80,23 @@ async def resolve_cold_start(
             for s in sources
             if s.engine_type.lower() != "duckdb" and can_access_datasource(s, user_ctx)
         ]
+        # Narrow automatically by session domain's associated datasources when unspecified
+        if domain is not None and len(eligible) > 1:
+            active_domain_ds_ids = set(
+                await session.scalars(
+                    select(Dataset.datasource_id).where(
+                        Dataset.domain_id == domain.id,
+                        Dataset.is_active.is_(True),
+                    )
+                )
+            )
+            all_domain_ds_ids = active_domain_ds_ids or set(
+                await session.scalars(
+                    select(Dataset.datasource_id).where(Dataset.domain_id == domain.id)
+                )
+            )
+            if all_domain_ds_ids:
+                eligible = [s for s in eligible if s.id in all_domain_ds_ids]
         if len(eligible) > 1:
             raise BadRequestError("请指定要查询的数据源。", code="DATASOURCE_REQUIRED")
         source = eligible[0] if eligible else None
@@ -115,6 +143,10 @@ async def resolve_cold_start(
         if anchored_table:
             anchor = anchored_table.strip().casefold()
             if anchor != _ref(table).casefold() and (anchor != name or table.ambiguous_bare_name):
+                continue
+        if preferred_table_refs:
+            pref_norm = {p.strip().casefold() for p in preferred_table_refs}
+            if _ref(table).casefold() not in pref_norm and name not in pref_norm:
                 continue
         candidates.append((_score(question, table), table))
     if not candidates:

@@ -23,6 +23,7 @@ from app.db.models.semantic import (
     Metric,
     SemanticEmbedding,
     SemanticEmbeddingProfile,
+    TableCatalogEntry,
 )
 from app.modules.semantic.embeddings.config import EmbeddingProfile
 from app.modules.semantic.embeddings.provider import (
@@ -37,6 +38,7 @@ from app.modules.semantic.embeddings.texts import (
     build_golden_document,
     build_metric_document,
     build_rule_document,
+    build_table_catalog_document,
 )
 
 logger = logging.getLogger("app.semantic.embeddings.indexer")
@@ -166,6 +168,20 @@ async def load_embedding_documents(
                 g,
                 ds=g_ds,
                 domain=domains.get(g_ds.domain_id) if g_ds else None,
+                for_external=for_external,
+            )
+        )
+
+    for entry in (await session.execute(select(TableCatalogEntry))).scalars().all():
+        if domain_id is not None and entry.domain_id != domain_id:
+            continue
+        e_ds = datasets.get(entry.dataset_id) if entry.dataset_id else None
+        e_dom = domains.get(entry.domain_id) if entry.domain_id else None
+        docs.append(
+            build_table_catalog_document(
+                entry,
+                domain=e_dom,
+                ds=e_ds,
                 for_external=for_external,
             )
         )
@@ -482,8 +498,10 @@ class SemanticEmbeddingIndexer:
                         row_existing.embedding = None
                         row_existing.error_code = exc.code
                         row_existing.error_message = safe_msg
-                # Stop immediately on config/dimension/auth/external-block errors
+                # Stop immediately on auth/config/dimension/external-block errors
                 if exc.code in {
+                    "EMBEDDING_AUTH_ERROR",
+                    "EMBEDDING_FORBIDDEN",
                     "EMBEDDING_DIMENSION_MISMATCH",
                     "EMBEDDING_EXTERNAL_DISABLED",
                     "EMBEDDING_API_KEY_MISSING",

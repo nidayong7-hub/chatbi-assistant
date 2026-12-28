@@ -90,6 +90,8 @@ import type {
   TraceSpanRetrieverMatch,
   TraceSpanRetrieverMeta,
   TraceSpanSelectionMeta,
+  TraceSpanTwoStageCandidate,
+  TraceSpanTwoStageSummary,
   TraceStatus,
   TraceStep,
   TraceStepCategory,
@@ -563,7 +565,35 @@ function parseChannelDiagnostics(raw: unknown): TraceSpanRetrievalChannel[] {
       Number.isFinite(Number(c.eligible_count))
         ? Number(c.eligible_count)
         : null,
+    matches: parseRetrieverMatches(c.matches),
   }));
+}
+
+function parseTwoStageSummary(raw: unknown): TraceSpanTwoStageSummary | null {
+  if (!isRecord(raw)) return null;
+  const parseCandList = (arr: unknown): TraceSpanTwoStageCandidate[] =>
+    (Array.isArray(arr) ? arr : []).filter(isRecord).map((it) => ({
+      tableRef: String(it.table_ref ?? it.table_name ?? ""),
+      displayName: String(it.display_name ?? it.table_name ?? ""),
+      isModeled: Boolean(it.is_modeled),
+      score: Number.isFinite(Number(it.score)) ? Number(it.score) : 0,
+      coverageRatio: Number.isFinite(Number(it.coverage_ratio)) ? Number(it.coverage_ratio) : 0,
+      coveredTerms: asStringArray(it.covered_terms),
+      missingTerms: asStringArray(it.missing_terms),
+      gatedOut: Boolean(it.gated_out),
+      gateReason: typeof it.gate_reason === "string" ? it.gate_reason : null,
+    }));
+  return {
+    catalogAvailable: Boolean(raw.catalog_available),
+    coreTerms: asStringArray(raw.core_terms),
+    preferredRoute: String(raw.preferred_route ?? "fallback"),
+    scopedDatasetIds: Array.isArray(raw.scoped_dataset_ids)
+      ? asStringArray(raw.scoped_dataset_ids)
+      : null,
+    stage1Candidates: parseCandList(raw.stage1_candidates),
+    gatedOutModeled: parseCandList(raw.gated_out_modeled),
+    unmodeledMatches: parseCandList(raw.unmodeled_matches),
+  };
 }
 
 function parseFusionSummary(raw: unknown): TraceSpanFusionSummary | null {
@@ -582,23 +612,49 @@ function parseFusionSummary(raw: unknown): TraceSpanFusionSummary | null {
     fusionLatencyMs: Number.isFinite(Number(raw.fusion_latency_ms))
       ? Number(raw.fusion_latency_ms)
       : undefined,
+    reliableVectorThreshold:
+      raw.reliable_vector_threshold !== undefined &&
+      raw.reliable_vector_threshold !== null &&
+      Number.isFinite(Number(raw.reliable_vector_threshold))
+        ? Number(raw.reliable_vector_threshold)
+        : undefined,
   };
 }
 
 function parseRetrieverMatches(raw: unknown): TraceSpanRetrieverMatch[] {
   const rawMatches = Array.isArray(raw) ? raw : [];
   return rawMatches.filter(isRecord).map((m) => {
-    const entityType = m.type ? String(m.type) : undefined;
+    const entityType = m.type ? String(m.type) : m.entity_type ? String(m.entity_type) : undefined;
     const code = m.code ? String(m.code) : undefined;
+    const datasetCode = m.dataset_code ? String(m.dataset_code) : null;
+    const tableName = m.table_name ? String(m.table_name) : null;
     const matchSource = m.match_source ? String(m.match_source) : undefined;
     const matchReason = m.match_reason ? String(m.match_reason) : undefined;
-    const parts = [entityType, code, matchSource].filter(Boolean);
+    const rawScoreVal =
+      m.raw_score !== undefined && m.raw_score !== null && Number.isFinite(Number(m.raw_score))
+        ? Number(m.raw_score)
+        : undefined;
+    const displayScore = Number.isFinite(Number(m.score))
+      ? Number(m.score)
+      : rawScoreVal !== undefined
+      ? rawScoreVal
+      : 0;
+    const parts = [entityType, code, datasetCode ?? tableName, matchSource ?? matchReason].filter(
+      Boolean
+    );
     return {
       name: String(m.name ?? code ?? "未命名对象"),
-      score: Number.isFinite(Number(m.score)) ? Number(m.score) : 0,
+      score: displayScore,
       note: parts.length > 0 ? parts.join(" · ") : undefined,
       entityType,
       code,
+      datasetCode,
+      tableName,
+      rawScore: rawScoreVal,
+      rank:
+        m.rank !== undefined && m.rank !== null && Number.isFinite(Number(m.rank))
+          ? Number(m.rank)
+          : undefined,
       matchSource,
       matchReason,
       channelScores: isRecord(m.channel_scores) ? asNumberRecord(m.channel_scores) : undefined,
@@ -611,6 +667,12 @@ function parseRetrieverMatches(raw: unknown): TraceSpanRetrieverMatch[] {
         m.rrf_norm !== undefined && m.rrf_norm !== null && Number.isFinite(Number(m.rrf_norm))
           ? Number(m.rrf_norm)
           : undefined,
+      fusedBase:
+        m.fused_base !== undefined && m.fused_base !== null && Number.isFinite(Number(m.fused_base))
+          ? Number(m.fused_base)
+          : undefined,
+      weakVectorOnly:
+        typeof m.weak_vector_only === "boolean" ? m.weak_vector_only : undefined,
       rrfContributions: isRecord(m.rrf_contributions)
         ? asNumberRecord(m.rrf_contributions)
         : undefined,
@@ -649,9 +711,14 @@ function parseRetrieverMeta(
     ? asNumberRecord(out.filtered_out_summary)
     : undefined;
 
-  const matches = parseRetrieverMatches(out.matches);
   const channels = parseChannelDiagnostics(out.channels ?? (out.channel ? out : []));
+  const matches = Array.isArray(out.matches)
+    ? parseRetrieverMatches(out.matches)
+    : out.channel && channels.length === 1 && Array.isArray(channels[0].matches)
+    ? channels[0].matches
+    : [];
   const fusionSummary = parseFusionSummary(out.fusion_summary);
+  const twoStageSummary = parseTwoStageSummary(out.two_stage_retrieval);
   const vectorStatus =
     typeof out.vector_status === "string"
       ? out.vector_status
@@ -704,6 +771,7 @@ function parseRetrieverMeta(
     vectorProfile,
     channels: channels.length > 0 ? channels : undefined,
     fusionSummary,
+    twoStageSummary,
   };
 }
 
@@ -778,6 +846,15 @@ function parseSelectionMeta(output: unknown): TraceSpanSelectionMeta | undefined
         : null,
     notes: asStringArray(output.notes),
     llmAssist: parseLLMAssistMeta(output.llm_assist),
+    coreTerms: asStringArray(output.core_terms),
+    gatedOutCandidates: Array.isArray(output.gated_out_candidates)
+      ? output.gated_out_candidates.filter(isRecord).map((g) => ({
+          code: String(g.code ?? ""),
+          name: String(g.name ?? g.code ?? ""),
+          missingTerms: asStringArray(g.missing_terms),
+          reason: String(g.reason ?? ""),
+        }))
+      : undefined,
   };
 }
 

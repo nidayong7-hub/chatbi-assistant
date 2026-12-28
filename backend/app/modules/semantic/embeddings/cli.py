@@ -20,6 +20,9 @@ from sqlalchemy import select
 from app.core.config import get_settings
 from app.db.models.semantic import Domain
 from app.db.session import dispose_db, get_session_factory, init_db
+from app.modules.datasources.repository import DatasourceRepository
+from app.modules.datasources.service import DatasourceService
+from app.modules.semantic.catalog import sync_table_catalog
 from app.modules.semantic.embeddings.indexer import (
     SemanticEmbeddingIndexer,
     SyncMode,
@@ -49,6 +52,19 @@ async def _run(args: argparse.Namespace) -> int:
                 )
                 print(json.dumps(status_payload, ensure_ascii=False, indent=2))
                 return 0
+
+            if args.command == "sync-catalog":
+                ds_id = uuid.UUID(args.datasource_id) if args.datasource_id else None
+                ds_svc = DatasourceService(DatasourceRepository(session), settings)
+                cat_report = await sync_table_catalog(
+                    session,
+                    connector_resolver=ds_svc.build_connector_for,
+                    datasource_id=ds_id,
+                    dry_run=args.dry_run,
+                    deactivate_missing=not args.no_deactivate_missing,
+                )
+                print(json.dumps(cat_report.to_dict(), ensure_ascii=False, indent=2))
+                return 0 if not cat_report.errors else 1
 
             _profile, provider, err_code, err_reason = resolve_embedding_provider(settings)
             if provider is None:
@@ -98,6 +114,18 @@ def main() -> None:
         "--deactivate-others",
         action="store_true",
         help="Mark other (model, version, dim) profiles inactive after rebuild",
+    )
+
+    p_cat = sub.add_parser(
+        "sync-catalog",
+        help="Sync modeled datasets and unmodeled physical tables into table_catalog_entries",
+    )
+    p_cat.add_argument("--datasource-id", type=str, default=None, help="Limit to one datasource")
+    p_cat.add_argument("--dry-run", action="store_true", help="Preview sync counts without writing")
+    p_cat.add_argument(
+        "--no-deactivate-missing",
+        action="store_true",
+        help="Do not deactivate catalog entries missing from physical schema",
     )
 
     args = parser.parse_args()

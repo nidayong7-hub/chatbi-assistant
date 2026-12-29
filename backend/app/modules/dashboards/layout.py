@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from functools import cached_property
+from functools import cached_property, lru_cache
 from itertools import zip_longest
 from typing import Any
 from uuid import UUID
@@ -11,6 +11,8 @@ from uuid import UUID
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
 
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationDomainError
 from app.db.models import (
@@ -26,7 +28,8 @@ from app.db.models import (
 from app.modules.audit.projection import can_view_dev_trace
 from app.modules.nl2sql.policy_loader import ResolvedDatasetBundle as Bundle
 from app.modules.nl2sql.policy_loader import resolve_dataset_bundle
-from app.modules.query_guard import UserSecurityContext
+from app.modules.query_guard import QueryGuardError, UserSecurityContext
+from app.modules.query_guard.bindings import config_column_key, name_key
 from app.modules.semantic.authz import assert_domain_read, has_explicit_manage
 
 from .cache import digest
@@ -51,16 +54,33 @@ def supports_group(m: Metric | None) -> bool:
     )
 
 
-def safe_column(b: Bundle, col: str | None) -> bool:
-    return bool(
-        col
-        and re.fullmatch(r"[A-Za-z_]\w*", col)
-        and col in b.build_guard_config().allowed_columns
-        and not any(
-            r.action != "allow" and r.column_name.strip('"\x60').lower() == col.lower()
-            for r in b.cls_rules
+# Cache only dialect-specific identifier parsing, never authorization decisions.
+_column_key = lru_cache(maxsize=4096)(config_column_key)
+
+
+def safe_column(b: Bundle, col: str | exp.Identifier | None) -> bool:
+    # Semantic fields are bare names. Compiled SQL must retain the AST quote flag.
+    if col is None:
+        return False
+    ident = exp.to_identifier(col, quoted=False) if isinstance(col, str) else col
+    if not re.fullmatch(r"[A-Za-z_]\w*", ident.name):
+        return False
+    cfg = b.build_guard_config()
+    try:
+        key = name_key(ident, b.dialect)
+        # Dashboards exclude masks as well as denies, conservatively across case variants.
+        if any(
+            rule.action != "allow"
+            and _column_key(rule.column_name, b.dialect).lower() == key.lower()
+            for rule in cfg.cls_rules
+        ):
+            return False
+        return any(
+            re.fullmatch(r'(["`]?)[A-Za-z_]\w*\1', entry) and _column_key(entry, b.dialect) == key
+            for entry in cfg.allowed_columns
         )
-    )
+    except (QueryGuardError, SqlglotError):
+        return False
 
 
 def fields(obj: Any) -> Json:
@@ -179,7 +199,8 @@ class Board:
             if d.value_mode == "enum"
             and not d.is_sensitive
             and not any(
-                x.column_expr == d.column_expr and (x.is_sensitive or x.value_mode == "open_entity")
+                x.column_expr.lower() == d.column_expr.lower()
+                and (x.is_sensitive or x.value_mode == "open_entity")
                 for x in b.dimensions
             )
             and safe_column(b, d.column_expr)
@@ -191,7 +212,8 @@ class Board:
             for b in bundles
             for d in b.dimensions
             if d.is_time_dimension
-            and d.column_expr == b.dataset.default_time_column
+            and b.dataset.default_time_column
+            and d.column_expr.lower() == b.dataset.default_time_column.lower()
             and safe_column(b, d.column_expr)
         }
         self.groups: dict[UUID, dict[UUID, Dimension]] = {}

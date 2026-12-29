@@ -33,7 +33,7 @@ from app.modules.nl2sql.execution import execute_inputs, fetch_input, guard_inpu
 from app.modules.nl2sql.policy_loader import ResolvedDatasetBundle as Bundle
 from app.modules.query_guard import SqlGlotQueryGuardrail
 
-from .cache import digest, limits, options, snapshot, user_limits
+from .cache import datasource_limit_for, digest, options, snapshot, user_limit_for
 from .layout import Board, Json, invalid, pending, safe_column
 from .schemas import Card, Filters, Run
 
@@ -75,19 +75,21 @@ def validate_aggregate(m: Metric, b: Bundle) -> None:
 
 
 def key_for(board: Board, c: Card, run: Run) -> str:
+    tid = board.ctx.effective_tenant_id
     return ":".join(
         [
-            "dbd:v1",
+            f"tenant:{tid}",
+            "dbd:v2",
             board.security,
-            digest(board.token, board.key(c)),
-            digest(run.filters.model_dump(mode="json"), "Asia/Shanghai"),
+            digest(board.token, board.key(c), tenant_id=tid),
+            digest(run.filters.model_dump(mode="json"), "Asia/Shanghai", tenant_id=tid),
         ]
     )
 
 
 async def read(board: Board, c: Card, run: Run, ref: str) -> Json:
     board.check(c)
-    result = await snapshot(key_for(board, c, run))
+    result = await snapshot(key_for(board, c, run), tenant_id=board.ctx.effective_tenant_id)
     if not result or result["result_ref"] != ref:
         raise ConflictError("结果已过期，请刷新", code="RESULT_EXPIRED")
     return dict(result)
@@ -96,6 +98,7 @@ async def read(board: Board, c: Card, run: Run, ref: str) -> Json:
 def filters_for(
     board: Board, b: Bundle, f: Filters
 ) -> tuple[list[SemanticFilter], list[str], list[Json]]:
+    tid = board.ctx.effective_tenant_id
     filters = []
     labels = []
     skipped = []
@@ -105,7 +108,10 @@ def filters_for(
             raise invalid()
         seen.add(sel.key)
         dim = board.enums[sel.key]
-        values = [options.get(digest(board.token, dim.id, ref)) for ref in sel.refs]
+        values = [
+            options.get(digest(board.token, dim.id, ref, tenant_id=tid), tenant_id=tid)
+            for ref in sel.refs
+        ]
         if any(v not in dim.enum_values_json for v in values):
             raise ConflictError("筛选已过期，请重新选择", code="RESULT_EXPIRED")
         target = board.groups[sel.key].get(b.dataset.id)
@@ -133,10 +139,11 @@ class Runner:
         top: int | None = None,
         history: bool = False,
     ) -> list[list[Any]]:
+        tid = self.board.ctx.effective_tenant_id
         try:
             async with (
-                user_limits[hash(self.board.ctx.user_id) % len(user_limits)],
-                limits[hash(self.b.datasource.id) % len(limits)],
+                user_limit_for(tid, self.board.ctx.user_id),
+                datasource_limit_for(tid, self.b.datasource.id),
             ):
                 return await self._execute(m, filters, window, group, top, history)
         except ForbiddenError as e:

@@ -12,6 +12,7 @@ import {
   ChartNoAxesColumn,
 } from "lucide-react";
 import { apiFetch, ApiError, getSessionSignal, USE_MOCK } from "@/lib/api";
+import { isAdminUser } from "@/lib/authz";
 import { useApp } from "@/components/providers/app-provider";
 import { UserMenu } from "@/components/layout/user-menu";
 import {
@@ -86,7 +87,9 @@ function RoleEditor({
             ＋ 新建角色
           </button>
           <button
-            disabled={!title.trim() || !r || name === "admin"}
+            disabled={
+              !title.trim() || !r || name === "admin" || name === "super_admin"
+            }
             onClick={() =>
               save(
                 title,
@@ -140,7 +143,7 @@ function RoleEditor({
 }
 
 export function AccessConsole({ initial = 0 }: { initial?: number }) {
-  const { user } = useApp();
+  const { user, activeTenant } = useApp();
   const [state, set] = useState<State>();
   const [page, selectPage] = useState(initial);
   const [member, edit] = useState<Account>();
@@ -157,10 +160,18 @@ export function AccessConsole({ initial = 0 }: { initial?: number }) {
   const [error, fail] = useState("");
   const [note, notify] = useState("");
   const top = useRef<HTMLDivElement>(null);
-  const admin = user?.roles.includes("admin");
+  const admin = isAdminUser(user);
   useEffect(() => {
     if (!admin || USE_MOCK) return;
     let alive = true;
+    set(undefined);
+    fail("");
+    notify("");
+    edit(undefined);
+    selectUser("");
+    selectRole("");
+    selectDataset("");
+    selectOrg("");
     get()
       .then((v) => {
         if (alive) set(v);
@@ -171,7 +182,7 @@ export function AccessConsole({ initial = 0 }: { initial?: number }) {
     return () => {
       alive = false;
     };
-  }, [admin, user?.id]);
+  }, [admin, user?.id, activeTenant?.id]);
   if (USE_MOCK || !admin)
     return (
       <div className="p-8">

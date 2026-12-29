@@ -5,18 +5,27 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import Boolean, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid
+from sqlalchemy import Boolean, ForeignKey, Index, Integer, String, Text, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base, JSONType, TimestampMixin, UUIDPrimaryKeyMixin
+from app.db.models.tenant import DEFAULT_TENANT_ID
 
 
 class DomainPermission(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "domain_permissions"
     __table_args__ = (
         UniqueConstraint("domain_id", "subject_type", "subject_id", name="domain_subject_unique"),
+        Index("ix_domain_permissions_tenant_subject", "tenant_id", "subject_type", "subject_id"),
     )
 
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
     domain_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("domains.id", ondelete="CASCADE"),
@@ -35,7 +44,17 @@ class RLSPolicy(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     """Row-level security predicate injected into SQL AST by QueryGuardrail."""
 
     __tablename__ = "rls_policies"
+    __table_args__ = (
+        Index("ix_rls_policies_tenant_dataset_active", "tenant_id", "dataset_id", "is_active"),
+    )
 
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
     dataset_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("datasets.id", ondelete="CASCADE"),
@@ -58,7 +77,17 @@ class CLSPolicy(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     """Column-level security rule (deny / mask) enforced by QueryGuardrail."""
 
     __tablename__ = "cls_policies"
+    __table_args__ = (
+        Index("ix_cls_policies_tenant_dataset_active", "tenant_id", "dataset_id", "is_active"),
+    )
 
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
     dataset_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("datasets.id", ondelete="CASCADE"),

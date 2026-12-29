@@ -42,6 +42,14 @@ class UserProfile(BaseModel):
     """Public user profile returned by /auth/me and /auth/login (never exposes password hash)."""
 
     id: uuid.UUID
+    tenant_id: uuid.UUID
+    tenant_code: str
+    tenant_name: str
+    tenant_status: str = "active"
+    acting_tenant_id: uuid.UUID | None = None
+    acting_tenant_code: str | None = None
+    acting_tenant_name: str | None = None
+    is_super_admin: bool = False
     email: str
     username: str
     display_name: str
@@ -90,11 +98,15 @@ class MyPermissionsResponse(BaseModel):
     """Read-only self-scoped data permission view returned by GET /api/v1/auth/me/permissions."""
 
     user_id: uuid.UUID
+    tenant_id: uuid.UUID
+    tenant_code: str
+    tenant_name: str
     username: str
     display_name: str
     email: str
     roles: list[str] = Field(default_factory=list)
     is_admin: bool = False
+    is_super_admin: bool = False
     attributes_json: dict[str, Any] = Field(default_factory=dict)
     capabilities: list[str] = Field(default_factory=list)
     access_revision: int = 0

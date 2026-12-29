@@ -10,6 +10,7 @@ import type {
 } from "@/types/contracts";
 
 const DEV_TRACE_ROLES = new Set([
+  "super_admin",
   "admin",
   "developer",
   "engineer",
@@ -31,9 +32,20 @@ export function canAccessDevTrace(user: UserProfile | null): boolean {
   return user.roles.some((r) => DEV_TRACE_ROLES.has(r.toLowerCase()));
 }
 
-export function isAdminUser(user: UserProfile | null): boolean {
+export function isSuperAdminUser(user: UserProfile | null): boolean {
+  if (!user) return false;
+  if (user.is_super_admin) return true;
+  if (!Array.isArray(user.roles)) return false;
+  return user.roles.some((r) => r.toLowerCase() === "super_admin");
+}
+
+export function isTenantAdminUser(user: UserProfile | null): boolean {
   if (!user || !Array.isArray(user.roles)) return false;
   return user.roles.some((r) => r.toLowerCase() === "admin");
+}
+
+export function isAdminUser(user: UserProfile | null): boolean {
+  return isSuperAdminUser(user) || isTenantAdminUser(user);
 }
 
 export function isViewerOnlyUser(user: UserProfile | null): boolean {
@@ -42,12 +54,13 @@ export function isViewerOnlyUser(user: UserProfile | null): boolean {
   }
   const lower = user.roles.map((r) => r.toLowerCase());
   return lower.includes("viewer") && !lower.some((r) =>
-    ["admin", "analyst", "data_steward", "developer"].includes(r)
+    ["super_admin", "admin", "analyst", "data_steward", "developer"].includes(r)
   );
 }
 
 const ROLE_LABEL_MAP: Record<string, string> = {
-  admin: "管理员",
+  super_admin: "平台超管",
+  admin: "租户管理员",
   analyst: "分析师",
   viewer: "查看员",
   data_steward: "数据管家",
@@ -130,6 +143,11 @@ const SAFE_SSE_ERROR_MESSAGES = new Map<string, string>([
   ["SSE_INCOMPLETE_STREAM", "连接在结果返回前中断，请重试查询。"],
   ["UNAUTHORIZED", "会话已过期或未授权，请重新登录。"],
   ["FORBIDDEN", "当前账号无权执行该查询或访问目标数据。"],
+  ["TENANT_SUSPENDED", "当前租户已被停用，请联系平台管理员。"],
+  ["CROSS_TENANT_FORBIDDEN", "禁止跨租户访问非归属组织的数据。"],
+  ["TENANT_QUOTA_EXCEEDED", "当前租户资源配额已达上限，请联系平台管理员扩容。"],
+  ["SUPER_ADMIN_REQUIRED", "该操作仅限平台超级管理员执行。"],
+  ["PLATFORM_ROLE_FORBIDDEN", "租户管理员不可分配或修改平台级角色。"],
   ["RATE_LIMITED", "请求过于频繁，请稍后再试。"],
 ]);
 

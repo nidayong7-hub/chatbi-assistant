@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
 import {
   AlertTriangle,
+  Building2,
   ChevronDown,
   Eye,
   EyeOff,
@@ -45,6 +46,7 @@ import {
   formatActiveRlsBadge,
   formatSafeErrorForUser,
   isAdminUser,
+  isSuperAdminUser,
   isViewerOnlyUser,
   roleDisplayLabel,
 } from "@/lib/authz";
@@ -100,7 +102,8 @@ function rowScopeBadge(
 
 export function UserMenu() {
   const router = useRouter();
-  const { user, setUser, canViewDevTrace, logout, toast } = useApp();
+  const { user, setUser, canViewDevTrace, activeTenant, logout, toast } =
+    useApp();
 
   const [menuOpen, setMenuOpen] = React.useState(false);
 
@@ -122,14 +125,24 @@ export function UserMenu() {
   const [pwSaving, setPwSaving] = React.useState(false);
   const [pwError, setPwError] = React.useState<string | null>(null);
 
+  const isSuperAdmin = isSuperAdminUser(user);
   const isAdmin = isAdminUser(user);
   const isViewerOnly = isViewerOnlyUser(user);
   const displayName = user?.display_name ?? "未登录";
-  const primaryRole = user?.roles?.[0]
-    ? roleDisplayLabel(user.roles[0])
-    : "业务用户";
+  const primaryRole = isSuperAdmin
+    ? "平台超管"
+    : user?.roles?.[0]
+      ? roleDisplayLabel(user.roles[0])
+      : "业务用户";
   const rlsBadge = formatActiveRlsBadge(user);
   const attrPairs = formatAttrPairs({...user?.attributes_json,...user?.properties});
+
+  // Clear and close the drawer whenever active tenant changes to avoid cross-tenant ghosts
+  React.useEffect(() => {
+    setPermData(null);
+    setPermError(null);
+    setPermOpen(false);
+  }, [activeTenant?.id]);
 
   // Fetch self permissions when drawer opens
   React.useEffect(() => {
@@ -165,7 +178,7 @@ export function UserMenu() {
       cancelled = true;
       controller.abort();
     };
-  }, [permOpen, canViewDevTrace, user?.id]);
+  }, [permOpen, canViewDevTrace, user?.id, activeTenant?.id]);
 
   const openPermissionsDrawer = () => {
     setMenuOpen(false);
@@ -307,6 +320,17 @@ export function UserMenu() {
                       {user.email}
                     </div>
                   )}
+                  {user?.tenant_name && (
+                    <div className="mt-1 inline-flex items-center gap-1 rounded border border-cb-border bg-cb-surface px-1.5 py-[1px] text-[10.5px] text-cb-text-2">
+                      <Building2 className="h-3 w-3 shrink-0 text-cb-text-3" />
+                      <span className="truncate">{user.tenant_name}</span>
+                      {user.tenant_code && (
+                        <span className="font-mono text-[10px] text-cb-text-4">
+                          ({user.tenant_code})
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -316,7 +340,7 @@ export function UserMenu() {
                     key={r}
                     className={cn(
                       "rounded px-1.5 py-[1px] font-mono text-[10.5px] font-semibold",
-                      r.toLowerCase() === "admin"
+                      r.toLowerCase() === "super_admin" || r.toLowerCase() === "admin"
                         ? "bg-purple-100 text-purple-800"
                         : r.toLowerCase() === "viewer"
                         ? "bg-amber-100 text-amber-800"
@@ -383,6 +407,16 @@ export function UserMenu() {
                     <Lock className="h-4 w-4 shrink-0 text-cb-indigo" />
                     <span>权限与审计</span>
                   </Link>
+                  {isSuperAdmin && (
+                    <Link
+                      href="/tenants"
+                      onClick={() => setMenuOpen(false)}
+                      className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-[12.5px] font-medium text-cb-text transition hover:bg-cb-surface-2"
+                    >
+                      <Building2 className="h-4 w-4 shrink-0 text-purple-700" />
+                      <span>平台租户管理</span>
+                    </Link>
+                  )}
                 </>
               )}
 

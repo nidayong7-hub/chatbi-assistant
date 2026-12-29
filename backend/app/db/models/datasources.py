@@ -6,16 +6,36 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text, Uuid
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base, JSONType, TimestampMixin, UUIDPrimaryKeyMixin
+from app.db.models.tenant import DEFAULT_TENANT_ID
 
 
 class DataSource(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "datasources"
+    __table_args__ = (UniqueConstraint("tenant_id", "name", name="uq_datasources_tenant_name"),)
 
-    name: Mapped[str] = mapped_column(String(120), nullable=False, unique=True, index=True)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
     # e.g. postgresql, mysql, clickhouse, starrocks, doris, duckdb
     engine_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
@@ -49,7 +69,17 @@ class UploadedFile(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     """Metadata for user-uploaded Excel/CSV files isolated in DuckDB sandboxes."""
 
     __tablename__ = "uploaded_files"
+    __table_args__ = (
+        Index("ix_uploaded_files_tenant_owner_status", "tenant_id", "owner_id", "status"),
+    )
 
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
     owner_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("users.id", ondelete="CASCADE"),

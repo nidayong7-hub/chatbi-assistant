@@ -73,6 +73,7 @@ def fields(obj: Any) -> Json:
 
 def fingerprint(ctx: UserSecurityContext, session: str, bundles: list[Bundle]) -> str:
     return digest(
+        ctx.effective_tenant_id,
         session,
         ctx.model_dump(mode="json"),
         [
@@ -92,6 +93,7 @@ def fingerprint(ctx: UserSecurityContext, session: str, bundles: list[Bundle]) -
             ]
             for b in bundles
         ],
+        tenant_id=ctx.effective_tenant_id,
     )
 
 
@@ -162,7 +164,11 @@ class Board:
         self.mode = config.mode if config else "auto"
         self.range = config.default_range_json if config else Relative().model_dump()
         self.bundles = {b.dataset.id: b for b in bundles}
-        self.security = digest(fingerprint(ctx, session, bundles), fields(domain))
+        self.security = digest(
+            fingerprint(ctx, session, bundles),
+            fields(domain),
+            tenant_id=ctx.effective_tenant_id,
+        )
         self.metrics = {
             m.id: m for b in bundles for m in b.metrics if m.status in ("certified", "draft")
         }
@@ -258,7 +264,15 @@ class Board:
             raise invalid()
 
     def key(self, c: Card) -> str:
-        return str(c.id) if c.id else digest(self.domain.id, c.model_dump(mode="json"))[:32]
+        return (
+            str(c.id)
+            if c.id
+            else digest(
+                self.domain.id,
+                c.model_dump(mode="json"),
+                tenant_id=self.ctx.effective_tenant_id,
+            )[:32]
+        )
 
     @cached_property
     def token(self) -> str:
@@ -269,6 +283,7 @@ class Board:
             self.range,
             self.config.bindings_json if self.config else {},
             [c.model_dump(mode="json") for c in self.cards],
+            tenant_id=self.ctx.effective_tenant_id,
         )
 
     def selection(self, token: str, ids: list[UUID]) -> list[Bundle]:
@@ -393,7 +408,8 @@ class Board:
             raise ForbiddenError("无看板管理权限", code="DASHBOARD_FORBIDDEN")
         if payload.revision != self.revision:
             raise ConflictError("布局版本冲突", code="REVISION_CONFLICT")
-        config = self.config or Dashboard(domain_id=self.domain.id)
+        tenant_id = self.ctx.effective_tenant_id
+        config = self.config or Dashboard(tenant_id=tenant_id, domain_id=self.domain.id)
         config.revision = self.revision + 1
         config.updated_by = self.ctx.user_id
         config.mode = "custom" if isinstance(payload, Save) else "auto"
@@ -404,7 +420,12 @@ class Board:
         )
         self.db.add(config)
         await self.db.flush()
-        await self.db.execute(delete(DashboardCard).where(DashboardCard.dashboard_id == config.id))
+        await self.db.execute(
+            delete(DashboardCard).where(
+                DashboardCard.tenant_id == tenant_id,
+                DashboardCard.dashboard_id == config.id,
+            )
+        )
         if isinstance(payload, Save):
             available = {c.id for c in self.cards if c.id}
             for i, c in enumerate(payload.cards):
@@ -415,6 +436,7 @@ class Board:
                     available.remove(c.id)
                 self.db.add(
                     DashboardCard(
+                        tenant_id=tenant_id,
                         dashboard_id=config.id,
                         **c.model_dump(exclude={"options"}),
                         options_json=c.options.model_dump(mode="json"),
@@ -431,23 +453,32 @@ async def load(
     *,
     write: bool = False,
 ) -> Board:
+    tenant_id = ctx.effective_tenant_id
     assert_domain_read(ctx, domain_id)
-    stmt = select(Domain).where(Domain.id == domain_id, Domain.is_active)
+    stmt = select(Domain).where(
+        Domain.tenant_id == tenant_id, Domain.id == domain_id, Domain.is_active
+    )
     domain = await db.scalar(stmt.with_for_update() if write else stmt)
     if not domain:
         raise NotFoundError("业务域不可用")
     edit = await can_edit(db, ctx, domain_id)
     if write and not edit:
         raise ForbiddenError("无看板管理权限", code="DASHBOARD_FORBIDDEN")
-    config = await db.scalar(select(Dashboard).where(Dashboard.domain_id == domain_id))
+    config = await db.scalar(
+        select(Dashboard).where(Dashboard.tenant_id == tenant_id, Dashboard.domain_id == domain_id)
+    )
     core = (config.bindings_json if config else {}).get("core_dataset_ids", [])
     bundles = []
     ids = await db.scalars(
         select(Dataset.id).where(
+            Dataset.tenant_id == tenant_id,
             Dataset.domain_id == domain_id,
             Dataset.is_active,
             ~select(UploadedFile.id)
-            .where(UploadedFile.datasource_id == Dataset.datasource_id)
+            .where(
+                UploadedFile.tenant_id == tenant_id,
+                UploadedFile.datasource_id == Dataset.datasource_id,
+            )
             .exists(),
         )
     )
@@ -478,7 +509,10 @@ async def load(
             if d.value_mode == "enum" and not d.enum_values_json:
                 values = await db.scalars(
                     select(DimensionValueEntry.canonical_value)
-                    .where(DimensionValueEntry.dimension_id == d.id)
+                    .where(
+                        DimensionValueEntry.tenant_id == tenant_id,
+                        DimensionValueEntry.dimension_id == d.id,
+                    )
                     .order_by(DimensionValueEntry.canonical_value)
                 )
 
@@ -498,7 +532,10 @@ async def load(
         board.tier, board.cards = "custom", []
         rows = await db.scalars(
             select(DashboardCard)
-            .where(DashboardCard.dashboard_id == config.id)
+            .where(
+                DashboardCard.tenant_id == tenant_id,
+                DashboardCard.dashboard_id == config.id,
+            )
             .order_by(DashboardCard.position)
         )
         for row in rows:

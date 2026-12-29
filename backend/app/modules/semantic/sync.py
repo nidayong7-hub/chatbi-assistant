@@ -29,12 +29,17 @@ async def sync_values(
     ctx: UserSecurityContext,
     resolver: ConnectorResolver,
 ) -> SyncResult:
+    tenant_id = ctx.effective_tenant_id
     dim = await session.scalar(
-        select(Dimension).where(Dimension.id == dimension_id).with_for_update()
+        select(Dimension)
+        .where(Dimension.id == dimension_id, Dimension.tenant_id == tenant_id)
+        .with_for_update()
     )
     if not dim or not dim.is_active:
         raise NotFoundError("维度不存在或已停用", code="DIMENSION_NOT_FOUND")
-    ds = await session.get(Dataset, dim.dataset_id)
+    ds = await session.scalar(
+        select(Dataset).where(Dataset.id == dim.dataset_id, Dataset.tenant_id == tenant_id)
+    )
     if not ds or not ds.is_active:
         raise NotFoundError("未找到已启用的数据集", code="DATASET_NOT_FOUND")
     await assert_domain_manage(session, ctx, ds.domain_id)
@@ -43,6 +48,7 @@ async def sync_values(
     if dim.sync_source_table and dim.sync_source_table != table_name(ds):
         allowed = await session.scalars(
             select(Dataset).where(
+                Dataset.tenant_id == tenant_id,
                 Dataset.domain_id == ds.domain_id,
                 Dataset.datasource_id == ds.datasource_id,
                 Dataset.is_active.is_(True),
@@ -109,6 +115,7 @@ async def sync_values(
                     insert(DimensionValueEntry),
                     [
                         dict(
+                            tenant_id=tenant_id,
                             dimension_id=dim.id,
                             canonical_value=v,
                             normalized_value=normalize(v),

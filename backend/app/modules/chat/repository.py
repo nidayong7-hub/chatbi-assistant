@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.chat import ChatMessage, ChatSession
 from app.db.models.eval import UserFeedback
+from app.db.models.tenant import DEFAULT_TENANT_ID
 
 
 class ChatRepository:
@@ -23,6 +24,7 @@ class ChatRepository:
     async def create_session(
         self,
         *,
+        tenant_id: uuid.UUID = DEFAULT_TENANT_ID,
         user_id: uuid.UUID,
         title: str,
         domain_id: uuid.UUID | None = None,
@@ -30,6 +32,7 @@ class ChatRepository:
         uploaded_file_id: uuid.UUID | None = None,
     ) -> ChatSession:
         obj = ChatSession(
+            tenant_id=tenant_id,
             user_id=user_id,
             title=title,
             domain_id=domain_id,
@@ -41,13 +44,19 @@ class ChatRepository:
         await self._session.flush()
         return obj
 
-    async def get_session_by_id(self, session_id: uuid.UUID) -> ChatSession | None:
-        res = await self._session.execute(select(ChatSession).where(ChatSession.id == session_id))
+    async def get_session_by_id(
+        self, session_id: uuid.UUID, *, tenant_id: uuid.UUID | None = None
+    ) -> ChatSession | None:
+        stmt = select(ChatSession).where(ChatSession.id == session_id)
+        if tenant_id is not None:
+            stmt = stmt.where(ChatSession.tenant_id == tenant_id)
+        res = await self._session.execute(stmt)
         return res.scalar_one_or_none()
 
     async def list_sessions(
         self,
         *,
+        tenant_id: uuid.UUID | None = None,
         user_id: uuid.UUID | None = None,
         limit: int = 50,
         offset: int = 0,
@@ -58,6 +67,8 @@ class ChatRepository:
             .limit(limit)
             .offset(offset)
         )
+        if tenant_id is not None:
+            stmt = stmt.where(ChatSession.tenant_id == tenant_id)
         if user_id is not None:
             stmt = stmt.where(ChatSession.user_id == user_id)
         return list((await self._session.execute(stmt)).scalars().all())
@@ -136,6 +147,7 @@ class ChatRepository:
     async def create_feedback(
         self,
         *,
+        tenant_id: uuid.UUID = DEFAULT_TENANT_ID,
         user_id: uuid.UUID,
         chat_message_id: uuid.UUID,
         query_trace_id: uuid.UUID | None,
@@ -145,6 +157,7 @@ class ChatRepository:
         corrected_sql: str | None = None,
     ) -> UserFeedback:
         fb = UserFeedback(
+            tenant_id=tenant_id,
             user_id=user_id,
             chat_message_id=chat_message_id,
             query_trace_id=query_trace_id,

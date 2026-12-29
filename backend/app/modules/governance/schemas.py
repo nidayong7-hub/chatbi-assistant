@@ -22,7 +22,9 @@ DomainSubjectType = Literal["role", "user"]
 DomainPermissionLevel = Literal["read", "manage"]
 RLSOperator = Literal["eq", "neq", "in", "not_in", "gt", "gte", "lt", "lte"]
 
-ALLOWED_BYPASS_ROLES = frozenset({"admin", "developer", "data_steward", "analyst", "viewer"})
+ALLOWED_BYPASS_ROLES = frozenset(
+    {"super_admin", "admin", "developer", "data_steward", "analyst", "viewer"}
+)
 
 
 def validate_attributes_dict(value: dict[str, Any]) -> dict[str, Any]:
@@ -78,6 +80,7 @@ class GovernanceUserItem(BaseModel):
     """Admin-facing user representation (strictly excludes password_hash)."""
 
     id: uuid.UUID
+    tenant_id: uuid.UUID
     username: str
     email: str
     display_name: str
@@ -210,6 +213,7 @@ class GovernanceRoleItem(BaseModel):
     id: uuid.UUID
     name: str
     description: str
+    scope: str = "tenant"
     is_system: bool
     member_count: int
     capabilities: list[str] = Field(default_factory=list)

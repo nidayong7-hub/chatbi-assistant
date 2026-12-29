@@ -181,6 +181,7 @@ async def sync_table_catalog(
     session: AsyncSession,
     *,
     connector_resolver: ConnectorResolver,
+    tenant_id: uuid.UUID | None = None,
     datasource_id: uuid.UUID | None = None,
     dry_run: bool = False,
     deactivate_missing: bool = True,
@@ -189,18 +190,21 @@ async def sync_table_catalog(
     report = TableCatalogSyncReport(dry_run=dry_run)
 
     ds_stmt = select(DataSource)
+    if tenant_id is not None:
+        ds_stmt = ds_stmt.where(DataSource.tenant_id == tenant_id)
     if datasource_id is not None:
         ds_stmt = ds_stmt.where(DataSource.id == datasource_id)
     sources = list((await session.execute(ds_stmt)).scalars().all())
     if datasource_id is not None and not sources:
         raise BadRequestError("未找到指定数据源。", code="DATASOURCE_NOT_FOUND")
 
-    domains = {d.id: d for d in (await session.execute(select(Domain))).scalars().all()}
-    cls_rows = (
-        (await session.execute(select(CLSPolicy).where(CLSPolicy.is_active.is_(True))))
-        .scalars()
-        .all()
-    )
+    dom_stmt = select(Domain)
+    cls_stmt = select(CLSPolicy).where(CLSPolicy.is_active.is_(True))
+    if tenant_id is not None:
+        dom_stmt = dom_stmt.where(Domain.tenant_id == tenant_id)
+        cls_stmt = cls_stmt.where(CLSPolicy.tenant_id == tenant_id)
+    domains = {d.id: d for d in (await session.execute(dom_stmt)).scalars().all()}
+    cls_rows = (await session.execute(cls_stmt)).scalars().all()
     restricted_by_ds: dict[uuid.UUID, set[str]] = {}
     for c in cls_rows:
         if c.action != "allow":
@@ -222,7 +226,14 @@ async def sync_table_catalog(
         src_no_egress = bool(src_meta.get("no_egress"))
 
         datasets_for_src = list(
-            (await session.execute(select(Dataset).where(Dataset.datasource_id == source.id)))
+            (
+                await session.execute(
+                    select(Dataset).where(
+                        Dataset.tenant_id == source.tenant_id,
+                        Dataset.datasource_id == source.id,
+                    )
+                )
+            )
             .scalars()
             .all()
         )
@@ -247,7 +258,10 @@ async def sync_table_catalog(
             (_normalize_schema(e.schema_name).casefold(), e.table_name.strip().casefold()): e
             for e in (
                 await session.execute(
-                    select(TableCatalogEntry).where(TableCatalogEntry.datasource_id == source.id)
+                    select(TableCatalogEntry).where(
+                        TableCatalogEntry.tenant_id == source.tenant_id,
+                        TableCatalogEntry.datasource_id == source.id,
+                    )
                 )
             )
             .scalars()
@@ -307,6 +321,7 @@ async def sync_table_catalog(
                                 session,
                                 entity_type="table_catalog",
                                 entity_id=existing.id,
+                                tenant_id=source.tenant_id,
                             )
                     continue
 
@@ -370,6 +385,7 @@ async def sync_table_catalog(
                 if not dry_run:
                     session.add(
                         TableCatalogEntry(
+                            tenant_id=source.tenant_id,
                             datasource_id=source.id,
                             domain_id=domain_id_val,
                             dataset_id=dataset_id_val,
@@ -419,6 +435,7 @@ async def sync_table_catalog(
                         session,
                         entity_type="table_catalog",
                         entity_id=existing.id,
+                        tenant_id=source.tenant_id,
                     )
 
         # Ensure active modeled datasets backed by base_sql (virtual view) stay cataloged
@@ -472,6 +489,7 @@ async def sync_table_catalog(
                 if not dry_run:
                     session.add(
                         TableCatalogEntry(
+                            tenant_id=source.tenant_id,
                             datasource_id=source.id,
                             domain_id=ds.domain_id,
                             dataset_id=ds.id,
@@ -510,6 +528,7 @@ async def sync_table_catalog(
                         session,
                         entity_type="table_catalog",
                         entity_id=existing.id,
+                        tenant_id=source.tenant_id,
                     )
 
         # Deactivate entries whose physical tables were deleted or dropped
@@ -524,6 +543,7 @@ async def sync_table_catalog(
                             session,
                             entity_type="table_catalog",
                             entity_id=entry.id,
+                            tenant_id=source.tenant_id,
                         )
 
     if not dry_run:
@@ -557,6 +577,8 @@ class TableCatalogDescriptionImportRequest(BaseModel):
 async def import_table_catalog_descriptions(
     session: AsyncSession,
     payload: TableCatalogDescriptionImportRequest,
+    *,
+    tenant_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
     """Validate and apply manually confirmed table descriptions (never auto-guesses mappings)."""
     items: list[TableCatalogDescriptionItem] = []
@@ -599,15 +621,14 @@ async def import_table_catalog_descriptions(
     for idx, item in enumerate(items):
         schema_norm = _normalize_schema(item.schema_name)
         table_norm = item.table_name.strip()
-        row = (
-            await session.execute(
-                select(TableCatalogEntry).where(
-                    TableCatalogEntry.datasource_id == item.datasource_id,
-                    TableCatalogEntry.schema_name == schema_norm,
-                    TableCatalogEntry.table_name == table_norm,
-                )
-            )
-        ).scalar_one_or_none()
+        cat_lookup = select(TableCatalogEntry).where(
+            TableCatalogEntry.datasource_id == item.datasource_id,
+            TableCatalogEntry.schema_name == schema_norm,
+            TableCatalogEntry.table_name == table_norm,
+        )
+        if tenant_id is not None:
+            cat_lookup = cat_lookup.where(TableCatalogEntry.tenant_id == tenant_id)
+        row = (await session.execute(cat_lookup)).scalar_one_or_none()
         if row is None:
             errors.append(
                 {
@@ -683,6 +704,7 @@ async def import_table_catalog_descriptions(
                 session,
                 entity_type="table_catalog",
                 entity_id=row.id,
+                tenant_id=row.tenant_id,
             )
 
     if not payload.dry_run and updated > 0:
@@ -702,12 +724,15 @@ async def import_table_catalog_descriptions(
 async def list_table_catalog_entries(
     session: AsyncSession,
     *,
+    tenant_id: uuid.UUID | None = None,
     datasource_id: uuid.UUID | None = None,
     domain_id: uuid.UUID | None = None,
     is_modeled: bool | None = None,
     is_active: bool | None = None,
 ) -> list[TableCatalogEntry]:
     stmt = select(TableCatalogEntry)
+    if tenant_id is not None:
+        stmt = stmt.where(TableCatalogEntry.tenant_id == tenant_id)
     if datasource_id is not None:
         stmt = stmt.where(TableCatalogEntry.datasource_id == datasource_id)
     if domain_id is not None:

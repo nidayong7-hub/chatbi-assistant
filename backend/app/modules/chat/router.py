@@ -91,13 +91,21 @@ async def create_chat_session(
 ) -> ChatSessionResponse:
     if isinstance(payload, HandoffRequest):
         token = request.headers.get("authorization", "")
-        item = handoffs.get(digest(token, ctx.user_id, payload.handoff_ref), consume=True)
+        tid = ctx.effective_tenant_id
+        item = handoffs.get(
+            digest(token, ctx.user_id, payload.handoff_ref, tenant_id=tid),
+            consume=True,
+            tenant_id=tid,
+        )
         if not item:
             raise ConflictError("预填已过期", code="HANDOFF_EXPIRED")
-        domain, dataset, version, prefill = item
+        item_tid, domain, dataset, version, prefill = item
+        if item_tid != tid:
+            raise ConflictError("预填已过期", code="HANDOFF_EXPIRED")
         board = await load(db, ctx, domain, token)
         board.selection(version, [dataset])
         locked = ChatSession(
+            tenant_id=tid,
             user_id=ctx.user_id,
             domain_id=domain,
             dataset_id=dataset,
@@ -306,7 +314,7 @@ async def _stream_ask_response(
             from app.db.models import AccessState
 
             revision = await db_session.scalar(
-                select(AccessState.revision).where(AccessState.id == 1)
+                select(AccessState.revision).where(AccessState.tenant_id == ctx.effective_tenant_id)
             )
             if (revision or 0) != ctx.revision:
                 return

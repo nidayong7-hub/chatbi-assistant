@@ -16,6 +16,7 @@ from app.db.models.semantic import (
     GoldenSQL,
     Metric,
 )
+from app.db.models.tenant import DEFAULT_TENANT_ID
 from app.modules.python_metrics.config import PythonConfig
 from app.modules.python_metrics.governance import check_columns, revoke_trial, snapshot
 from app.modules.semantic.dimensions import options, reset_index, validate_options
@@ -151,9 +152,11 @@ async def _resolve_datasource_id(
     repo: SemanticRepository,
     ds_item: YamlDatasetItem,
     default_datasource_id: uuid.UUID | None,
+    *,
+    tenant_id: uuid.UUID,
 ) -> uuid.UUID:
     if ds_item.datasource_id is not None:
-        ds = await repo.get_datasource_by_id(ds_item.datasource_id)
+        ds = await repo.get_datasource_by_id(ds_item.datasource_id, tenant_id=tenant_id)
         if ds is None:
             raise NotFoundError(
                 f"Datasource '{ds_item.datasource_id}' not found for dataset '{ds_item.code}'",
@@ -161,7 +164,7 @@ async def _resolve_datasource_id(
             )
         return ds.id
     if ds_item.datasource_name:
-        ds = await repo.get_datasource_by_name(ds_item.datasource_name)
+        ds = await repo.get_datasource_by_name(ds_item.datasource_name, tenant_id=tenant_id)
         if ds is None:
             raise NotFoundError(
                 f"Datasource named '{ds_item.datasource_name}' not found "
@@ -170,7 +173,7 @@ async def _resolve_datasource_id(
             )
         return ds.id
     if default_datasource_id is not None:
-        ds = await repo.get_datasource_by_id(default_datasource_id)
+        ds = await repo.get_datasource_by_id(default_datasource_id, tenant_id=tenant_id)
         if ds is None:
             raise NotFoundError(
                 f"Default datasource '{default_datasource_id}' not found",
@@ -188,6 +191,7 @@ async def import_yaml_bundle(
     repo: SemanticRepository,
     yaml_content: str,
     *,
+    tenant_id: uuid.UUID = DEFAULT_TENANT_ID,
     owner_id: uuid.UUID | None = None,
     default_datasource_id: uuid.UUID | None = None,
     dry_run: bool = False,
@@ -202,16 +206,17 @@ async def import_yaml_bundle(
     resolved_ds_ids: dict[str, uuid.UUID] = {}
     for ds_item in bundle.datasets:
         resolved_ds_ids[ds_item.code] = await _resolve_datasource_id(
-            repo, ds_item, default_datasource_id
+            repo, ds_item, default_datasource_id, tenant_id=tenant_id
         )
 
     # 1. Upsert Domain
-    domain = await repo.get_domain_by_code(bundle.domain.code)
+    domain = await repo.get_domain_by_code(bundle.domain.code, tenant_id=tenant_id)
     domain_id: uuid.UUID | None = None
     if domain is None:
         _bump(created, "domain")
         if not dry_run:
             domain = Domain(
+                tenant_id=tenant_id,
                 code=bundle.domain.code,
                 name=bundle.domain.name,
                 description=bundle.domain.description,
@@ -232,7 +237,9 @@ async def import_yaml_bundle(
         changed |= _set_if_changed(domain, "no_egress", bundle.domain.no_egress)
         changed |= _set_if_changed(domain, "is_active", bundle.domain.is_active)
         if changed and not dry_run and (not domain.is_active or domain.no_egress):
-            await invalidate_domain_embeddings(repo.session, domain_id=domain.id)
+            await invalidate_domain_embeddings(
+                repo.session, domain_id=domain.id, tenant_id=tenant_id
+            )
         _bump(updated if changed else unchanged, "domain")
 
     # 2. Upsert Datasets + nested Metrics / Dimensions / GoldenSQLs
@@ -250,6 +257,7 @@ async def import_yaml_bundle(
             if not dry_run:
                 assert domain is not None
                 dataset = Dataset(
+                    tenant_id=tenant_id,
                     domain_id=domain.id,
                     datasource_id=datasource_id,
                     code=ds_item.code,
@@ -287,7 +295,7 @@ async def import_yaml_bundle(
                 dataset.source_table,
             ) != (datasource_id, ds_item.source_schema, ds_item.source_table)
             if dataset_rebound and not dry_run:
-                for bound in await repo.list_dimensions(dataset_id=dataset.id):
+                for bound in await repo.list_dimensions(tenant_id=tenant_id, dataset_id=dataset.id):
                     if bound.value_mode == "open_entity":
                         await reset_index(repo.session, bound)
             changed |= _set_if_changed(dataset, "datasource_id", datasource_id)
@@ -304,10 +312,15 @@ async def import_yaml_bundle(
             changed |= _set_if_changed(dataset, "is_active", ds_item.is_active)
             if changed and not dry_run:
                 if not dataset.is_active or dataset.no_egress:
-                    await invalidate_dataset_embeddings(repo.session, dataset_id=dataset.id)
+                    await invalidate_dataset_embeddings(
+                        repo.session, dataset_id=dataset.id, tenant_id=tenant_id
+                    )
                 else:
                     await mark_entity_stale(
-                        repo.session, entity_type="dataset", entity_id=dataset.id
+                        repo.session,
+                        entity_type="dataset",
+                        entity_id=dataset.id,
+                        tenant_id=tenant_id,
                     )
             _bump(updated if changed else unchanged, "datasets")
 
@@ -325,6 +338,7 @@ async def import_yaml_bundle(
                 if not dry_run:
                     assert dataset is not None
                     metric = Metric(
+                        tenant_id=tenant_id,
                         dataset_id=dataset.id,
                         code=m_item.code,
                         name=m_item.name,
@@ -368,11 +382,17 @@ async def import_yaml_bundle(
                         or (metric.compute_mode == "python" and metric.status != "certified")
                     ):
                         await invalidate_entity_embeddings(
-                            repo.session, entity_type="metric", entity_id=metric.id
+                            repo.session,
+                            entity_type="metric",
+                            entity_id=metric.id,
+                            tenant_id=tenant_id,
                         )
                     else:
                         await mark_entity_stale(
-                            repo.session, entity_type="metric", entity_id=metric.id
+                            repo.session,
+                            entity_type="metric",
+                            entity_id=metric.id,
+                            tenant_id=tenant_id,
                         )
                 _bump(updated if changed else unchanged, "metrics")
 
@@ -396,6 +416,7 @@ async def import_yaml_bundle(
                     assert dataset is not None
                     dim = Dimension(
                         **config,
+                        tenant_id=tenant_id,
                         dataset_id=dataset.id,
                         code=dim_item.code,
                         name=dim_item.name,
@@ -448,11 +469,17 @@ async def import_yaml_bundle(
                 if changed and not dry_run:
                     if not dim.is_active or dim.no_egress or dim.is_sensitive:
                         await invalidate_entity_embeddings(
-                            repo.session, entity_type="dimension", entity_id=dim.id
+                            repo.session,
+                            entity_type="dimension",
+                            entity_id=dim.id,
+                            tenant_id=tenant_id,
                         )
                     else:
                         await mark_entity_stale(
-                            repo.session, entity_type="dimension", entity_id=dim.id
+                            repo.session,
+                            entity_type="dimension",
+                            entity_id=dim.id,
+                            tenant_id=tenant_id,
                         )
                 _bump(updated if changed else unchanged, "dimensions")
 
@@ -470,6 +497,7 @@ async def import_yaml_bundle(
                 if not dry_run:
                     assert dataset is not None
                     gs = GoldenSQL(
+                        tenant_id=tenant_id,
                         dataset_id=dataset.id,
                         code=g_item.code,
                         question=g_item.question,
@@ -506,11 +534,17 @@ async def import_yaml_bundle(
                         "rejected",
                     }:
                         await invalidate_entity_embeddings(
-                            repo.session, entity_type="golden_sql", entity_id=gs.id
+                            repo.session,
+                            entity_type="golden_sql",
+                            entity_id=gs.id,
+                            tenant_id=tenant_id,
                         )
                     else:
                         await mark_entity_stale(
-                            repo.session, entity_type="golden_sql", entity_id=gs.id
+                            repo.session,
+                            entity_type="golden_sql",
+                            entity_id=gs.id,
+                            tenant_id=tenant_id,
                         )
                 _bump(updated if changed else unchanged, "golden_sqls")
 
@@ -532,6 +566,7 @@ async def import_yaml_bundle(
             if not dry_run:
                 assert domain is not None
                 rule = BusinessRule(
+                    tenant_id=tenant_id,
                     domain_id=domain.id,
                     dataset_id=target_dataset_id,
                     code=r_item.code,
@@ -560,11 +595,17 @@ async def import_yaml_bundle(
             if changed and not dry_run:
                 if not rule.is_active:
                     await invalidate_entity_embeddings(
-                        repo.session, entity_type="business_rule", entity_id=rule.id
+                        repo.session,
+                        entity_type="business_rule",
+                        entity_id=rule.id,
+                        tenant_id=tenant_id,
                     )
                 else:
                     await mark_entity_stale(
-                        repo.session, entity_type="business_rule", entity_id=rule.id
+                        repo.session,
+                        entity_type="business_rule",
+                        entity_id=rule.id,
+                        tenant_id=tenant_id,
                     )
             _bump(updated if changed else unchanged, "business_rules")
 

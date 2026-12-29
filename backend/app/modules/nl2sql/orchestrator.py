@@ -643,11 +643,15 @@ class NL2SQLOrchestrator:
         allowed_datasource_ids: set[uuid.UUID] | None = None,
     ) -> set[uuid.UUID]:
         """Return authorized dataset IDs matching the local open-entity index."""
+        tenant_id = user_ctx.effective_tenant_id
         stmt = (
             select(Dimension, Dataset.id)
             .join(Dataset, Dataset.id == Dimension.dataset_id)
             .join(Domain, Domain.id == Dataset.domain_id)
             .where(
+                Dataset.tenant_id == tenant_id,
+                Domain.tenant_id == tenant_id,
+                Dimension.tenant_id == tenant_id,
                 Dataset.is_active.is_(True),
                 Domain.is_active.is_(True),
                 Dimension.is_active.is_(True),
@@ -675,7 +679,9 @@ class NL2SQLOrchestrator:
         dim_to_ds: dict[uuid.UUID, uuid.UUID] = {dim.id: ds_id for dim, ds_id in rows}
         matched_ds_ids: set[uuid.UUID] = {
             dim_to_ds[dim_id]
-            for dim_id, _, _ in await indexed_terms(self._session, question, list(dim_to_ds.keys()))
+            for dim_id, _, _ in await indexed_terms(
+                self._session, question, list(dim_to_ds.keys()), tenant_id=tenant_id
+            )
         }
         if not matched_ds_ids:
             q_norm = normalize_term(question)
@@ -721,6 +727,7 @@ class NL2SQLOrchestrator:
             return max(0, int((time.perf_counter() - t_start) * 1000))
 
         trace = QueryTrace(
+            tenant_id=user_ctx.effective_tenant_id,
             access_stamp=user_ctx.stamp,
             request_id=req_id,
             user_id=user_ctx.user_id,
@@ -789,7 +796,11 @@ class NL2SQLOrchestrator:
             await mask_messages(self._session, bundle, messages)
             calls_used += 1
             return await self._llm.structured_json(
-                response_model=response_model, messages=messages, max_retries=0, **kwargs
+                response_model=response_model,
+                messages=messages,
+                max_retries=0,
+                tenant_id=user_ctx.effective_tenant_id,
+                **kwargs,
             )
 
         async def route_step(reason: str, *, cold: bool = False) -> StepTraceEvent:
@@ -882,7 +893,10 @@ class NL2SQLOrchestrator:
                 ds_unmod_rows = list(
                     (
                         await self._session.execute(
-                            select(DataSource).where(DataSource.id.in_(allowed_ds_ids))
+                            select(DataSource).where(
+                                DataSource.tenant_id == user_ctx.effective_tenant_id,
+                                DataSource.id.in_(allowed_ds_ids),
+                            )
                         )
                     )
                     .scalars()
@@ -902,6 +916,7 @@ class NL2SQLOrchestrator:
                 stage1_res = await run_stage1_catalog_retrieval(
                     self._session,
                     question=rewritten_question,
+                    tenant_id=user_ctx.effective_tenant_id,
                     domain_obj=domain_obj,
                     allowed_dataset_ids=set(user_ctx.scopes)
                     if user_ctx.scopes is not None
@@ -963,6 +978,7 @@ class NL2SQLOrchestrator:
                 search_resp = await hybrid_search(
                     self._session,
                     search_req,
+                    tenant_id=user_ctx.effective_tenant_id,
                     allowed_domain_ids=allowed_domain_filter(user_ctx),
                     datasource_id=datasource_id,
                     allowed_datasource_ids=allowed_ds_ids,

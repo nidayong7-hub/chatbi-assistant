@@ -9,6 +9,8 @@ import time
 import uuid
 from typing import Any
 
+from sqlalchemy import select
+
 from app.core.errors import (
     AppError,
     BadRequestError,
@@ -19,6 +21,7 @@ from app.core.errors import (
 from app.core.logging import get_request_id
 from app.db.models.audit import QueryTrace, QueryTraceStep
 from app.db.models.chat import ChatMessage, ChatSession
+from app.db.models.datasources import UploadedFile
 from app.db.models.eval import UserFeedback
 from app.modules.audit.projection import can_view_dev_trace
 from app.modules.chat.repository import ChatRepository
@@ -125,7 +128,22 @@ class ChatService:
                 self._repo.session, domain_id=domain_id, user_ctx=user_ctx
             )
 
+        if payload.uploaded_file_id is not None:
+            uf = (
+                await self._repo.session.execute(
+                    select(UploadedFile).where(
+                        UploadedFile.id == payload.uploaded_file_id,
+                        UploadedFile.tenant_id == user_ctx.effective_tenant_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if uf is None:
+                raise NotFoundError("Uploaded file not found", code="FILE_NOT_FOUND")
+            if uf.owner_id != user_ctx.user_id and not user_ctx.has_role("admin"):
+                raise ForbiddenError("You do not have access to this file", code="FILE_FORBIDDEN")
+
         sess = await self._repo.create_session(
+            tenant_id=user_ctx.effective_tenant_id,
             user_id=user_ctx.user_id,
             title=payload.title.strip(),
             domain_id=domain_id,
@@ -144,14 +162,21 @@ class ChatService:
         offset: int = 0,
     ) -> list[ChatSession]:
         scoped_user = user_ctx.user_id
-        return await self._repo.list_sessions(user_id=scoped_user, limit=limit, offset=offset)
+        return await self._repo.list_sessions(
+            tenant_id=user_ctx.effective_tenant_id,
+            user_id=scoped_user,
+            limit=limit,
+            offset=offset,
+        )
 
     async def get_owned_session(
         self,
         session_id: uuid.UUID,
         user_ctx: UserSecurityContext,
     ) -> ChatSession:
-        sess = await self._repo.get_session_by_id(session_id)
+        sess = await self._repo.get_session_by_id(
+            session_id, tenant_id=user_ctx.effective_tenant_id
+        )
         if sess is None:
             raise NotFoundError("Chat session not found", code="SESSION_NOT_FOUND")
         if sess.user_id != user_ctx.user_id:
@@ -297,6 +322,7 @@ class ChatService:
         except QueryGuardError as exc:
             gr_ms = max(0, int((time.perf_counter() - t_gr) * 1000))
             trace = QueryTrace(
+                tenant_id=user_ctx.effective_tenant_id,
                 access_stamp=user_ctx.stamp,
                 request_id=req_id,
                 user_id=user_ctx.user_id,
@@ -360,6 +386,7 @@ class ChatService:
             db_ms = max(0, int((time.perf_counter() - t_db) * 1000))
             total_ms = max(0, int((time.perf_counter() - t_total) * 1000))
             trace = QueryTrace(
+                tenant_id=user_ctx.effective_tenant_id,
                 access_stamp=user_ctx.stamp,
                 request_id=req_id,
                 user_id=user_ctx.user_id,
@@ -422,6 +449,7 @@ class ChatService:
 
         total_ms = max(1, int((time.perf_counter() - t_total) * 1000))
         trace = QueryTrace(
+            tenant_id=user_ctx.effective_tenant_id,
             access_stamp=user_ctx.stamp,
             request_id=req_id,
             user_id=user_ctx.user_id,
@@ -623,7 +651,23 @@ class ChatService:
         payload: ChatFeedbackRequest,
         user_ctx: UserSecurityContext,
     ) -> UserFeedback:
+        tenant_id = user_ctx.effective_tenant_id
         msg = await self.get_owned_message(message_id, user_ctx)
+        if payload.query_trace_id is not None:
+            trace = (
+                await self._repo.session.execute(
+                    select(QueryTrace).where(
+                        QueryTrace.id == payload.query_trace_id,
+                        QueryTrace.tenant_id == tenant_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if trace is None:
+                raise NotFoundError("Query trace not found", code="TRACE_NOT_FOUND")
+            if not user_ctx.is_any_admin and trace.user_id != user_ctx.user_id:
+                raise NotFoundError("Query trace not found", code="TRACE_NOT_FOUND")
+            if msg.query_trace_id is not None and msg.query_trace_id != payload.query_trace_id:
+                raise NotFoundError("Query trace not found", code="TRACE_NOT_FOUND")
         existing = await self._repo.get_feedback_by_user_message(
             user_id=user_ctx.user_id, message_id=msg.id
         )
@@ -639,6 +683,7 @@ class ChatService:
             return existing
 
         fb = await self._repo.create_feedback(
+            tenant_id=user_ctx.effective_tenant_id,
             user_id=user_ctx.user_id,
             chat_message_id=msg.id,
             query_trace_id=payload.query_trace_id or msg.query_trace_id,

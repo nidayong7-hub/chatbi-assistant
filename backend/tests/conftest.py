@@ -9,7 +9,18 @@ import pytest
 from app.core.config import Settings, get_settings
 from app.core.crypto import generate_master_key_b64
 from app.core.security import hash_password
-from app.db.models import Base, Domain, DomainPermission, Role, User, UserRole
+from app.db.models import (
+    DEFAULT_TENANT_CODE,
+    DEFAULT_TENANT_ID,
+    DEFAULT_TENANT_NAME,
+    Base,
+    Domain,
+    DomainPermission,
+    Role,
+    Tenant,
+    User,
+    UserRole,
+)
 from app.db.session import get_db_session
 from app.main import create_app
 from app.modules.auth.dependencies import require_roles
@@ -50,6 +61,26 @@ async def db_engine() -> AsyncIterator[AsyncEngine]:
     )
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    async with factory() as seed_session:
+        seed_session.add(
+            Tenant(
+                id=DEFAULT_TENANT_ID,
+                code=DEFAULT_TENANT_CODE,
+                name=DEFAULT_TENANT_NAME,
+                status="active",
+                plan="enterprise",
+                is_default=True,
+                quota_json={},
+                settings_json={},
+            )
+        )
+        await seed_session.commit()
     try:
         yield engine
     finally:

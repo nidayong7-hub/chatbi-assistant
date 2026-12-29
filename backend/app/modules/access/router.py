@@ -5,6 +5,7 @@ from uuid import UUID
 
 import duckdb
 from fastapi import APIRouter, Depends
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
@@ -30,12 +31,12 @@ DB = Annotated[AsyncSession, Depends(get_db_session)]
 
 @router.get("")
 async def read(ctx: Admin, db: DB) -> dict[str, Any]:
-    return await snapshot(db)
+    return await snapshot(db, ctx)
 
 
 @router.get("/template")
 async def export(ctx: Admin, db: DB) -> Template:
-    state = await db.get(AccessState, 1)
+    state = await db.get(AccessState, ctx.effective_tenant_id)
     return portable(Config.model_validate(state.config if state else {}))
 
 
@@ -58,11 +59,12 @@ async def preview(
     dataset: UUID | None = None,
     auth: AuthService = Depends(get_auth_service),
 ) -> dict[str, Any]:
-    u = await db.get(User, user_id)
+    tenant_id = ctx.effective_tenant_id
+    u = await db.scalar(select(User).where(User.id == user_id, User.tenant_id == tenant_id))
     if not u or not u.is_active:
         return dict(reason="账号已停用", operations={}, rows=[])
     target = await auth.security_context(user_id)
-    state = await db.get(AccessState, 1)
+    state = await db.get(AccessState, tenant_id)
     cfg = Config.model_validate(state.config if state else {})
     result: dict[str, Any] = dict(
         operations={

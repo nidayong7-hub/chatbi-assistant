@@ -64,6 +64,7 @@ async def has_explicit_manage(
         )
 
     stmt = select(DomainPermission.id).where(
+        DomainPermission.tenant_id == ctx.effective_tenant_id,
         DomainPermission.domain_id == domain_id,
         DomainPermission.permission == "manage",
         DomainPermission.is_active.is_(True),

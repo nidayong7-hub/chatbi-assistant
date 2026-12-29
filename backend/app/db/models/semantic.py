@@ -27,12 +27,21 @@ from app.db.base import (
     UUIDPrimaryKeyMixin,
     utc_now,
 )
+from app.db.models.tenant import DEFAULT_TENANT_ID
 
 
 class Domain(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "domains"
+    __table_args__ = (UniqueConstraint("tenant_id", "code", name="uq_domains_tenant_code"),)
 
-    code: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
+    code: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     # Default LLM egress DLP level for datasets inside this domain: L1 | L2 | L3
@@ -50,8 +59,18 @@ class Domain(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
 class Dataset(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "datasets"
-    __table_args__ = (UniqueConstraint("domain_id", "code", name="domain_dataset_code_unique"),)
+    __table_args__ = (
+        UniqueConstraint("domain_id", "code", name="domain_dataset_code_unique"),
+        Index("ix_datasets_tenant_datasource", "tenant_id", "datasource_id"),
+    )
 
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
     domain_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("domains.id", ondelete="CASCADE"),
@@ -89,8 +108,18 @@ class Dataset(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
 class Metric(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "metrics"
-    __table_args__ = (UniqueConstraint("dataset_id", "code", name="dataset_metric_code_unique"),)
+    __table_args__ = (
+        UniqueConstraint("dataset_id", "code", name="dataset_metric_code_unique"),
+        Index("ix_metrics_tenant_status", "tenant_id", "status"),
+    )
 
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
     dataset_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("datasets.id", ondelete="CASCADE"),
@@ -131,8 +160,18 @@ class MetricTrial(Base):
 
 class Dimension(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "dimensions"
-    __table_args__ = (UniqueConstraint("dataset_id", "code", name="dataset_dimension_code_unique"),)
+    __table_args__ = (
+        UniqueConstraint("dataset_id", "code", name="dataset_dimension_code_unique"),
+        Index("ix_dimensions_tenant_value_mode", "tenant_id", "value_mode"),
+    )
 
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
     dataset_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("datasets.id", ondelete="CASCADE"),
@@ -183,12 +222,20 @@ class DimensionValueEntry(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "dimension_value_entries"
     __table_args__ = (
         UniqueConstraint("dimension_id", "canonical_value", name="uq_dimension_canonical"),
+        Index("ix_dim_val_entries_tenant_dim", "tenant_id", "dimension_id"),
         Index(
             "ix_dimension_values_trgm",
             "normalized_value",
             postgresql_using="gin",
             postgresql_ops={"normalized_value": "gin_trgm_ops"},
         ).ddl_if(dialect="postgresql"),
+    )
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
     )
     dimension_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("dimensions.id", ondelete="CASCADE"))
     canonical_value: Mapped[str] = mapped_column(Text)
@@ -200,8 +247,18 @@ class DimensionValueEntry(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
 class BusinessRule(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "business_rules"
-    __table_args__ = (UniqueConstraint("domain_id", "code", name="domain_rule_code_unique"),)
+    __table_args__ = (
+        UniqueConstraint("domain_id", "code", name="domain_rule_code_unique"),
+        Index("ix_business_rules_tenant_active", "tenant_id", "is_active"),
+    )
 
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
     domain_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("domains.id", ondelete="CASCADE"),
@@ -229,8 +286,16 @@ class GoldenSQL(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "golden_sqls"
     __table_args__ = (
         UniqueConstraint("dataset_id", "code", name="dataset_golden_sql_code_unique"),
+        Index("ix_golden_sqls_tenant_verified", "tenant_id", "is_verified"),
     )
 
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
     dataset_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("datasets.id", ondelete="CASCADE"),
@@ -258,11 +323,12 @@ class GoldenSQL(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
 
 class SemanticEmbeddingProfile(Base, UUIDPrimaryKeyMixin, TimestampMixin):
-    """Tracks readiness and stats for an isolated (model_name, model_version, dimension) index."""
+    """Tracks readiness and stats for an isolated (tenant, model, version, dimension) index."""
 
     __tablename__ = "semantic_embedding_profiles"
     __table_args__ = (
         UniqueConstraint(
+            "tenant_id",
             "model_name",
             "model_version",
             "dimension",
@@ -270,6 +336,13 @@ class SemanticEmbeddingProfile(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         ),
     )
 
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
     provider: Mapped[str] = mapped_column(String(48), nullable=False)
     model_name: Mapped[str] = mapped_column(String(160), nullable=False)
     model_version: Mapped[str] = mapped_column(String(64), nullable=False, default="v1")
@@ -295,6 +368,7 @@ class SemanticEmbedding(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "semantic_embeddings"
     __table_args__ = (
         UniqueConstraint(
+            "tenant_id",
             "entity_type",
             "entity_id",
             "model_name",
@@ -310,8 +384,24 @@ class SemanticEmbedding(Base, UUIDPrimaryKeyMixin, TimestampMixin):
             "status",
             "entity_type",
         ),
+        Index(
+            "ix_semantic_emb_tenant_profile_status",
+            "tenant_id",
+            "model_name",
+            "model_version",
+            "dimension",
+            "status",
+            "entity_type",
+        ),
     )
 
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
     entity_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     entity_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False, index=True)
     domain_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -352,10 +442,17 @@ class TableCatalogEntry(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "table_catalog_entries"
     __table_args__ = (
         UniqueConstraint(
+            "tenant_id",
             "datasource_id",
             "schema_name",
             "table_name",
             name="uq_table_catalog_ds_schema_table",
+        ),
+        Index(
+            "ix_table_catalog_tenant_ds_active",
+            "tenant_id",
+            "datasource_id",
+            "is_active",
         ),
         Index(
             "ix_table_catalog_datasource_active",
@@ -374,6 +471,13 @@ class TableCatalogEntry(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         ),
     )
 
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
     datasource_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("datasources.id", ondelete="CASCADE"),

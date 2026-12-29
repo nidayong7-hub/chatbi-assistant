@@ -21,8 +21,17 @@ from app.db.models.semantic import (
     SemanticEmbeddingProfile,
     TableCatalogEntry,
 )
+from app.db.models.tenant import (
+    DEFAULT_TENANT_CODE,
+    DEFAULT_TENANT_ID,
+    DEFAULT_TENANT_NAME,
+    Tenant,
+)
 
 __all__ = [
+    "DEFAULT_TENANT_CODE",
+    "DEFAULT_TENANT_ID",
+    "DEFAULT_TENANT_NAME",
     "AccessChange",
     "AccessState",
     "Base",
@@ -53,6 +62,7 @@ __all__ = [
     "SemanticEmbedding",
     "SemanticEmbeddingProfile",
     "TableCatalogEntry",
+    "Tenant",
     "UploadedFile",
     "User",
     "UserFeedback",

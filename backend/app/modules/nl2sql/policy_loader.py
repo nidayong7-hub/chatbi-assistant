@@ -203,10 +203,17 @@ async def resolve_domain_by_key_or_id(
     domain_code: str | None = None,
     user_ctx: UserSecurityContext,
 ) -> Domain | None:
+    tenant_id = user_ctx.effective_tenant_id
     if domain_id is not None:
-        dom = await session.get(Domain, domain_id)
+        dom = (
+            await session.execute(
+                select(Domain).where(Domain.id == domain_id, Domain.tenant_id == tenant_id)
+            )
+        ).scalar_one_or_none()
     elif domain_code:
-        res = await session.execute(select(Domain).where(Domain.code == domain_code.strip()))
+        res = await session.execute(
+            select(Domain).where(Domain.tenant_id == tenant_id, Domain.code == domain_code.strip())
+        )
         dom = res.scalar_one_or_none()
     else:
         return None
@@ -232,7 +239,8 @@ async def resolve_dataset_bundle(
     require_datasource_ready: bool = True,
 ) -> ResolvedDatasetBundle:
     """Resolve an authorized Dataset and load its complete semantic & security bundle."""
-    stmt = select(Dataset).where(Dataset.is_active.is_(True))
+    tenant_id = user_ctx.effective_tenant_id
+    stmt = select(Dataset).where(Dataset.tenant_id == tenant_id, Dataset.is_active.is_(True))
     if datasource_id is not None:
         stmt = stmt.where(Dataset.datasource_id == datasource_id)
     if dataset_id is not None:
@@ -241,7 +249,12 @@ async def resolve_dataset_bundle(
         stmt = stmt.where(Dataset.domain_id == domain_id)
 
     candidates = list((await session.execute(stmt)).scalars().all())
-    domains_map = {d.id: d for d in (await session.execute(select(Domain))).scalars().all()}
+    domains_map = {
+        d.id: d
+        for d in (await session.execute(select(Domain).where(Domain.tenant_id == tenant_id)))
+        .scalars()
+        .all()
+    }
 
     if domain_code and domain_id is None:
         code_lower = domain_code.strip().lower()
@@ -254,9 +267,15 @@ async def resolve_dataset_bundle(
     if dataset_ref:
         matched = [ds for ds in candidates if _dataset_matches_ref(ds, dataset_ref)]
         if not matched and domain_code and datasource_id is None:
-            # Retry across all active datasets when caller passed a table ref from another domain
+            # Retry across all active datasets in the same tenant if ref came from another domain
             all_active = list(
-                (await session.execute(select(Dataset).where(Dataset.is_active.is_(True))))
+                (
+                    await session.execute(
+                        select(Dataset).where(
+                            Dataset.tenant_id == tenant_id, Dataset.is_active.is_(True)
+                        )
+                    )
+                )
                 .scalars()
                 .all()
             )
@@ -282,7 +301,14 @@ async def resolve_dataset_bundle(
     if domain is None or not domain.is_active:
         raise NotFoundError("Semantic domain not found or inactive", code="DOMAIN_NOT_FOUND")
 
-    datasource = await session.get(DataSource, dataset.datasource_id)
+    datasource = (
+        await session.execute(
+            select(DataSource).where(
+                DataSource.id == dataset.datasource_id,
+                DataSource.tenant_id == tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
     if datasource is None:
         raise NotFoundError("Target datasource not found", code="DATASOURCE_NOT_FOUND")
     if not can_access_datasource(datasource, user_ctx):
@@ -353,7 +379,11 @@ async def resolve_dataset_bundle(
         (
             await session.execute(
                 select(RLSPolicy)
-                .where(RLSPolicy.dataset_id == dataset.id, RLSPolicy.is_active.is_(True))
+                .where(
+                    RLSPolicy.tenant_id == tenant_id,
+                    RLSPolicy.dataset_id == dataset.id,
+                    RLSPolicy.is_active.is_(True),
+                )
                 .order_by(RLSPolicy.priority.asc())
             )
         )
@@ -370,7 +400,9 @@ async def resolve_dataset_bundle(
         (
             await session.execute(
                 select(CLSPolicy).where(
-                    CLSPolicy.dataset_id == dataset.id, CLSPolicy.is_active.is_(True)
+                    CLSPolicy.tenant_id == tenant_id,
+                    CLSPolicy.dataset_id == dataset.id,
+                    CLSPolicy.is_active.is_(True),
                 )
             )
         )

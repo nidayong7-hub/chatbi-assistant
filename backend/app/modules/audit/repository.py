@@ -31,13 +31,19 @@ class AuditRepository:
             await self._session.flush()
         return trace
 
-    async def get_trace_by_id(self, trace_id: uuid.UUID) -> QueryTrace | None:
-        res = await self._session.execute(select(QueryTrace).where(QueryTrace.id == trace_id))
+    async def get_trace_by_id(
+        self, trace_id: uuid.UUID, *, tenant_id: uuid.UUID | None = None
+    ) -> QueryTrace | None:
+        stmt = select(QueryTrace).where(QueryTrace.id == trace_id)
+        if tenant_id is not None:
+            stmt = stmt.where(QueryTrace.tenant_id == tenant_id)
+        res = await self._session.execute(stmt)
         return res.scalar_one_or_none()
 
     async def list_traces(
         self,
         *,
+        tenant_id: uuid.UUID | None = None,
         user_id: uuid.UUID | None = None,
         access_stamp: str | None = None,
         execution_status: str | None = None,
@@ -47,6 +53,8 @@ class AuditRepository:
         offset: int = 0,
     ) -> tuple[list[QueryTrace], int]:
         filters = []
+        if tenant_id is not None:
+            filters.append(QueryTrace.tenant_id == tenant_id)
         if access_stamp is not None:
             filters.append(QueryTrace.access_stamp == access_stamp)
         if user_id is not None:

@@ -407,6 +407,7 @@ async def run_stage1_catalog_retrieval(
     session: AsyncSession,
     *,
     question: str,
+    tenant_id: uuid.UUID | None = None,
     domain_obj: Domain | None,
     allowed_domain_ids: set[uuid.UUID] | None,
     datasource_id: uuid.UUID | None,
@@ -420,8 +421,10 @@ async def run_stage1_catalog_retrieval(
     core_terms = extract_core_business_terms(question)
     res = Stage1CatalogResult(core_terms=core_terms)
 
-    # Check if catalog has any active entries within the caller's authorized scope
+    # Check if catalog has any active entries within the caller's authorized tenant & scope
     cat_stmt = select(TableCatalogEntry).where(TableCatalogEntry.is_active.is_(True))
+    if tenant_id is not None:
+        cat_stmt = cat_stmt.where(TableCatalogEntry.tenant_id == tenant_id)
     if datasource_id is not None:
         cat_stmt = cat_stmt.where(TableCatalogEntry.datasource_id == datasource_id)
     if allowed_dataset_ids is not None:
@@ -449,42 +452,32 @@ async def run_stage1_catalog_retrieval(
     rules_by_ds: dict[uuid.UUID, list[BusinessRule]] = {}
     goldens_by_ds: dict[uuid.UUID, list[GoldenSQL]] = {}
     if ds_ids:
-        datasets_map = {
-            d.id: d
-            for d in (await session.execute(select(Dataset).where(Dataset.id.in_(ds_ids))))
-            .scalars()
-            .all()
-        }
-        for m in (
-            await session.execute(
-                select(Metric).where(Metric.dataset_id.in_(ds_ids), Metric.is_active.is_(True))
-            )
-        ).scalars():
+        ds_q = select(Dataset).where(Dataset.id.in_(ds_ids))
+        m_q = select(Metric).where(Metric.dataset_id.in_(ds_ids), Metric.is_active.is_(True))
+        d_q = select(Dimension).where(
+            Dimension.dataset_id.in_(ds_ids), Dimension.is_active.is_(True)
+        )
+        r_q = select(BusinessRule).where(
+            BusinessRule.dataset_id.in_(ds_ids), BusinessRule.is_active.is_(True)
+        )
+        g_q = select(GoldenSQL).where(
+            GoldenSQL.dataset_id.in_(ds_ids), GoldenSQL.is_verified.is_(True)
+        )
+        if tenant_id is not None:
+            ds_q = ds_q.where(Dataset.tenant_id == tenant_id)
+            m_q = m_q.where(Metric.tenant_id == tenant_id)
+            d_q = d_q.where(Dimension.tenant_id == tenant_id)
+            r_q = r_q.where(BusinessRule.tenant_id == tenant_id)
+            g_q = g_q.where(GoldenSQL.tenant_id == tenant_id)
+        datasets_map = {d.id: d for d in (await session.execute(ds_q)).scalars().all()}
+        for m in (await session.execute(m_q)).scalars():
             metrics_by_ds.setdefault(m.dataset_id, []).append(m)
-        for dim in (
-            await session.execute(
-                select(Dimension).where(
-                    Dimension.dataset_id.in_(ds_ids), Dimension.is_active.is_(True)
-                )
-            )
-        ).scalars():
+        for dim in (await session.execute(d_q)).scalars():
             dims_by_ds.setdefault(dim.dataset_id, []).append(dim)
-        for r in (
-            await session.execute(
-                select(BusinessRule).where(
-                    BusinessRule.dataset_id.in_(ds_ids), BusinessRule.is_active.is_(True)
-                )
-            )
-        ).scalars():
+        for r in (await session.execute(r_q)).scalars():
             if r.dataset_id is not None:
                 rules_by_ds.setdefault(r.dataset_id, []).append(r)
-        for g in (
-            await session.execute(
-                select(GoldenSQL).where(
-                    GoldenSQL.dataset_id.in_(ds_ids), GoldenSQL.is_verified.is_(True)
-                )
-            )
-        ).scalars():
+        for g in (await session.execute(g_q)).scalars():
             goldens_by_ds.setdefault(g.dataset_id, []).append(g)
 
     eligible_entries: list[TableCatalogEntry] = []
@@ -510,6 +503,7 @@ async def run_stage1_catalog_retrieval(
             top_k=max(top_k, 10),
         ),
         allowed_domain_ids=allowed_domain_ids,
+        tenant_id=tenant_id,
         datasource_id=datasource_id,
         allowed_datasource_ids=allowed_datasource_ids,
         allowed_dataset_ids=allowed_dataset_ids,

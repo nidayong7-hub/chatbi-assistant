@@ -1,4 +1,4 @@
-"""Compile one authenticated principal's resource scopes for every consumer."""
+"""Compile one authenticated principal's tenant-scoped resource scopes for every consumer."""
 
 import hashlib
 import json
@@ -8,7 +8,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import AccessState, Dataset, DataSource, Domain, User
+from app.db.models import AccessState, Dataset, DataSource, Domain, Tenant, User
 from app.modules.access.models import Config, Groups, Membership
 from app.modules.query_guard.contracts import CLSRule, RLSPredicateRule, UserSecurityContext
 
@@ -22,10 +22,26 @@ LEGACY = [
     "files:upload",
     "trace:read",
 ]
+SUPER_ADMIN_OPS = [
+    "platform:manage_tenants",
+    *MANAGEMENT,
+    "chat:ask",
+    "chat:unmodeled_query",
+    "explorer:read_registered",
+    "explorer:browse_raw",
+    "dashboard:read",
+    "results:export",
+    "semantic:read",
+    "files:upload",
+    "trace:read",
+    "trace:view_dev",
+]
 DATA_OPS = {"chat:ask", "explorer:read_registered", "dashboard:read", "semantic:read"}
 
 
 def operations(cfg: Config, role: str) -> list[str]:
+    if role == "super_admin":
+        return SUPER_ADMIN_OPS.copy()
     if role == "admin":
         return MANAGEMENT.copy()
     if role in cfg.operations:
@@ -178,15 +194,27 @@ def merge_protections(extra: list[CLSRule], protected: set[str]) -> list[CLSRule
 
 
 async def build_context(
-    db: AsyncSession, user: User, roles: list[str], old_domains: list[UUID]
+    db: AsyncSession,
+    user: User,
+    roles: list[str],
+    old_domains: list[UUID],
+    *,
+    home_tenant: Tenant | None = None,
+    acting_tenant: Tenant | None = None,
 ) -> UserSecurityContext:
-    state = await db.get(AccessState, 1)
+    scope_tenant = acting_tenant or home_tenant
+    effective_tenant_id = scope_tenant.id if scope_tenant is not None else user.tenant_id
+    state = await db.get(AccessState, effective_tenant_id)
     cfg = Config.model_validate(state.config if state else {})
     member = cfg.members.get(str(user.id))
     caps = sorted({op for role in roles for op in operations(cfg, role)})
-    # Never inherit the legacy administrator's wildcard. Saving an account in V2
+    is_super = "super_admin" in roles
+    # Never inherit the legacy tenant administrator's wildcard. Saving an account in V2
     # retires positive V1 ACLs for that principal, never its protective RLS/CLS.
-    legacy = set(old_domains) if member is None and DATA_OPS.intersection(caps) else set()
+    # Platform super_admin keeps active-domain visibility within the acting tenant.
+    legacy = (
+        set(old_domains) if is_super or (member is None and DATA_OPS.intersection(caps)) else set()
+    )
     ids = {p.dataset for p in cfg.policies if p.role in roles}
     domains: set[UUID] = set(legacy)
     scopes: dict[UUID, dict[str, Any]] = {}
@@ -197,6 +225,9 @@ async def build_context(
             .join(Domain, Dataset.domain_id == Domain.id)
             .join(DataSource, Dataset.datasource_id == DataSource.id)
             .where(
+                Dataset.tenant_id == effective_tenant_id,
+                Domain.tenant_id == effective_tenant_id,
+                DataSource.tenant_id == effective_tenant_id,
                 Dataset.is_active.is_(True),
                 Domain.is_active.is_(True),
                 DataSource.is_active.is_(True)
@@ -208,7 +239,9 @@ async def build_context(
             owner = (source.connection_meta_json or {}).get("owner_id")
             if (owner or source.engine_type.lower() == "duckdb") and str(owner) != str(user.id):
                 continue
-            result = decision(ds, cfg, member or Membership(), roles, ds.domain_id in legacy)
+            result = decision(
+                ds, cfg, member or Membership(), roles, is_super or ds.domain_id in legacy
+            )
             if "reason" in result:
                 rejected[ds.id] = result["reason"]
                 continue
@@ -217,6 +250,12 @@ async def build_context(
             scopes[ds.id] = result
     return UserSecurityContext(
         user_id=user.id,
+        tenant_id=home_tenant.id if home_tenant is not None else user.tenant_id,
+        tenant_code=home_tenant.code if home_tenant is not None else "default",
+        tenant_name=home_tenant.name if home_tenant is not None else "默认租户",
+        acting_tenant_id=scope_tenant.id if scope_tenant is not None else user.tenant_id,
+        acting_tenant_code=scope_tenant.code if scope_tenant is not None else "default",
+        acting_tenant_name=scope_tenant.name if scope_tenant is not None else "默认租户",
         username=user.username,
         email=user.email,
         roles=roles,

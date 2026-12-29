@@ -90,7 +90,7 @@ async def delete_uploaded_file(
 
 @router.post("/cleanup", response_model=CleanupExpiredResponse)
 async def cleanup_expired_files(
-    _ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
     service: FileUploadService = Depends(get_file_upload_service),
 ) -> CleanupExpiredResponse:
-    return await service.cleanup_expired_files()
+    return await service.cleanup_expired_files(tenant_id=ctx.effective_tenant_id)

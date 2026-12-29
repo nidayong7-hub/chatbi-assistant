@@ -5,15 +5,34 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import Boolean, Float, ForeignKey, Integer, String, Text, Uuid
+from sqlalchemy import (
+    Boolean,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, JSONType, TimestampMixin, UUIDPrimaryKeyMixin
+from app.db.models.tenant import DEFAULT_TENANT_ID
 
 
 class UserFeedback(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "user_feedbacks"
+    __table_args__ = (Index("ix_user_feedbacks_tenant_created", "tenant_id", "created_at"),)
 
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
     user_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("users.id", ondelete="CASCADE"),
@@ -41,8 +60,16 @@ class UserFeedback(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
 class EvalDataset(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "eval_datasets"
+    __table_args__ = (UniqueConstraint("tenant_id", "name", name="uq_eval_datasets_tenant_name"),)
 
-    name: Mapped[str] = mapped_column(String(160), nullable=False, unique=True)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
+    name: Mapped[str] = mapped_column(String(160), nullable=False, index=True)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     domain_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
@@ -85,7 +112,17 @@ class EvalCase(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
 class EvalRun(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "eval_runs"
+    __table_args__ = (
+        Index("ix_eval_runs_tenant_dataset_status", "tenant_id", "eval_dataset_id", "status"),
+    )
 
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
     eval_dataset_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("eval_datasets.id", ondelete="CASCADE"),

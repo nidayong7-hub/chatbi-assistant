@@ -134,6 +134,34 @@ class FileUploadService:
                 code="FILE_TOO_LARGE",
             )
 
+        from sqlalchemy import func, or_
+
+        from app.modules.tenants.service import enforce_tenant_quota
+
+        tenant_id = user_ctx.effective_tenant_id
+        now_check = utc_now()
+        active_file_count = int(
+            (
+                await self._session.execute(
+                    select(func.count(UploadedFile.id)).where(
+                        UploadedFile.tenant_id == tenant_id,
+                        UploadedFile.status == "ready",
+                        or_(
+                            UploadedFile.expires_at.is_(None),
+                            UploadedFile.expires_at > now_check,
+                        ),
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        await enforce_tenant_quota(
+            self._session,
+            tenant_id=tenant_id,
+            quota_key="max_files",
+            current_count=active_file_count,
+        )
+
         bounded_ttl = max(MIN_TTL_HOURS, min(ttl_hours, MAX_TTL_HOURS))
         parsed = (
             await asyncio.to_thread(parse_xlsx_bytes, content)
@@ -143,13 +171,17 @@ class FileUploadService:
 
         file_id = uuid.uuid4()
         sha256 = hashlib.sha256(content).hexdigest()
+        tenant_id = user_ctx.effective_tenant_id
+        tenant_dir = str(tenant_id)
         owner_dir = str(user_ctx.user_id)
         schema_name = f"sandbox_u{user_ctx.user_id.hex[:8]}"
         stem_slug = sanitize_identifier(Path(safe_name).stem, fallback="upload")
         table_name = f"{stem_slug}_{file_id.hex[:6]}"
 
-        raw_path = self._storage_root / "uploads" / owner_dir / f"{file_id.hex}{ext}"
-        duckdb_path = self._storage_root / "sandboxes" / owner_dir / f"{file_id.hex}.duckdb"
+        raw_path = self._storage_root / "uploads" / tenant_dir / owner_dir / f"{file_id.hex}{ext}"
+        duckdb_path = (
+            self._storage_root / "sandboxes" / tenant_dir / owner_dir / f"{file_id.hex}.duckdb"
+        )
 
         async def _compensate_files() -> None:
             for p in (raw_path, duckdb_path):
@@ -176,6 +208,7 @@ class FileUploadService:
             encrypted, key_version = encrypt_credentials(self._settings, ds_id, {})
             ds = DataSource(
                 id=ds_id,
+                tenant_id=tenant_id,
                 name=f"沙箱: {safe_name[:60]} ({file_id.hex[:6]})",
                 engine_type="duckdb",
                 description=f"DuckDB 私有文件沙箱 · TTL {bounded_ttl}h · 明细零出网",
@@ -212,6 +245,7 @@ class FileUploadService:
             ]
             uf = UploadedFile(
                 id=file_id,
+                tenant_id=tenant_id,
                 owner_id=user_ctx.user_id,
                 datasource_id=ds.id,
                 original_filename=safe_name,
@@ -259,7 +293,10 @@ class FileUploadService:
     async def list_files(self, user_ctx: UserSecurityContext) -> list[UploadedFileItem]:
         stmt = (
             select(UploadedFile)
-            .where(UploadedFile.status == "ready")
+            .where(
+                UploadedFile.tenant_id == user_ctx.effective_tenant_id,
+                UploadedFile.status == "ready",
+            )
             .order_by(UploadedFile.created_at.desc())
         )
         stmt = stmt.where(UploadedFile.owner_id == user_ctx.user_id)
@@ -289,7 +326,12 @@ class FileUploadService:
 
     async def delete_file(self, file_id: uuid.UUID, user_ctx: UserSecurityContext) -> None:
         uf = (
-            await self._session.execute(select(UploadedFile).where(UploadedFile.id == file_id))
+            await self._session.execute(
+                select(UploadedFile).where(
+                    UploadedFile.id == file_id,
+                    UploadedFile.tenant_id == user_ctx.effective_tenant_id,
+                )
+            )
         ).scalar_one_or_none()
         if uf is None:
             raise NotFoundError("Uploaded file not found", code="FILE_NOT_FOUND")
@@ -319,9 +361,13 @@ class FileUploadService:
         uf.status = "deleted"
         await self._session.commit()
 
-    async def cleanup_expired_files(self) -> CleanupExpiredResponse:
+    async def cleanup_expired_files(
+        self, *, tenant_id: uuid.UUID | None = None
+    ) -> CleanupExpiredResponse:
         now = utc_now()
         stmt = select(UploadedFile).where(UploadedFile.status == "ready")
+        if tenant_id is not None:
+            stmt = stmt.where(UploadedFile.tenant_id == tenant_id)
         candidates = list((await self._session.execute(stmt)).scalars().all())
         expired: list[UploadedFile] = []
         for uf in candidates:

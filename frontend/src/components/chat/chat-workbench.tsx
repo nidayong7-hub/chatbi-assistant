@@ -20,12 +20,14 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { scheduleUrlAsk } from "@/lib/url-ask";
 import { DOMAINS } from "@/lib/mock-data";
 import {
   api,
   buildTrack1SemanticSpec,
   computeTrack1Result,
   getSessionEpoch,
+  getSessionSignal,
   isAbortError,
   USE_MOCK,
 } from "@/lib/api";
@@ -154,6 +156,22 @@ function LiveRecompute({ spec, onResult }: {
   );
 }
 
+function failedMessage(message: LiveStreamMessage, detail: string): LiveStreamMessage {
+  return {
+    ...message,
+    hasError: true,
+    status: "error",
+    errorDetail: detail,
+    columns: undefined,
+    rows: undefined,
+    truncated: undefined,
+    summary: undefined,
+    sqlPreview: undefined,
+    clarification: undefined,
+    asyncJob: undefined,
+  };
+}
+
 export function ChatWorkbench() {
   const searchParams = useSearchParams();
   const {
@@ -218,6 +236,7 @@ export function ChatWorkbench() {
   React.useEffect(() => {
     return () => {
       askAbortRef.current?.abort();
+      askAbortRef.current = null;
     };
   }, []);
 
@@ -256,13 +275,17 @@ export function ChatWorkbench() {
   const currentDomainName = locked?.domain_name ?? activeLiveDomain?.name ?? currentDomain.name;
 
   const ensureSessionId = React.useCallback(
-    async (reqEpoch: number, signal: AbortSignal, source?: string | null): Promise<string | null> => {
+    async (reqEpoch: number, signal: AbortSignal, activeDomain: string, source?: string | null): Promise<string | null> => {
       if (liveSessionId) return liveSessionId;
       if (USE_MOCK) return "sess-demo-001";
+      const name = activeDomain === domain
+        ? currentDomainName
+        : liveDomains.find((d) => d.code === activeDomain)?.name ??
+          DOMAINS[activeDomain as DomainKey]?.name ?? activeDomain;
       const created = await api.createChatSession(
         {
-          title: source ? "指定数据源问数" : `${currentDomainName} 会话`,
-          domain: source ? undefined : domain,
+          title: source ? "指定数据源问数" : `${name} 会话`,
+          domain: source ? undefined : activeDomain,
         },
         signal
       );
@@ -272,7 +295,7 @@ export function ChatWorkbench() {
       setLiveSessionId(created.id);
       return created.id;
     },
-    [currentDomainName, domain, liveSessionId]
+    [currentDomainName, domain, liveDomains, liveSessionId]
   );
 
   const handleTrack1Recompute = React.useCallback(
@@ -346,9 +369,14 @@ export function ChatWorkbench() {
       askAbortRef.current?.abort();
       const controller = new AbortController();
       askAbortRef.current = controller;
+      // Bound both session creation and a silent or stalled SSE connection.
+      const timeout = AbortSignal.timeout(120_000);
+      const signal = AbortSignal.any([controller.signal, getSessionSignal(), timeout]);
 
       setLiveMessages((prev) => [
-        ...prev,
+        ...prev.map((m) => m.status === "running"
+          ? failedMessage(m, "已被新提问中止。")
+          : m),
         {
           id: msgId,
           bindings: opts?.bindings,
@@ -370,14 +398,9 @@ export function ChatWorkbench() {
       );
 
       try {
-        const sessionId = await ensureSessionId(reqEpoch, controller.signal, source);
-        if (
-          !sessionId ||
-          reqEpoch !== getSessionEpoch() ||
-          controller.signal.aborted
-        ) {
-          return;
-        }
+        const sessionId = await ensureSessionId(reqEpoch, signal, activeDom, source);
+        if (!sessionId) throw new Error("无法创建问数会话");
+        signal.throwIfAborted();
         for await (const evt of api.streamAsk({
           sessionId,
           domain: locked?.domain_code ?? activeDom,
@@ -390,11 +413,9 @@ export function ChatWorkbench() {
           mockDimensions: USE_MOCK ? dimensions : undefined,
           simulateError: opts?.simulateError,
           includeDevFields: canViewDevTrace,
-          signal: controller.signal,
+          signal,
         })) {
-          if (reqEpoch !== getSessionEpoch() || controller.signal.aborted) {
-            return;
-          }
+          signal.throwIfAborted();
           setLiveMessages((prev) =>
             prev.map((m) => {
               if (m.id !== msgId) return m;
@@ -466,22 +487,9 @@ export function ChatWorkbench() {
                 return { ...m, summary: evt.content };
               }
               if (evt.event === "error") {
-                // Terminal error lock: wipe any partial result/SQL/summary so stale data is not shown.
-                return {
-                  ...m,
-                  hasError: true,
-                  status: "error",
-                  errorDetail: canViewDevTrace
-                    ? `${evt.code}: ${evt.detail}`
-                    : safeBusinessSseError(evt.code),
-                  columns: undefined,
-                  rows: undefined,
-                  truncated: undefined,
-                  summary: undefined,
-                  sqlPreview: undefined,
-                  clarification: undefined,
-                  asyncJob: undefined,
-                };
+                return failedMessage(m, canViewDevTrace
+                  ? `${evt.code}: ${evt.detail}`
+                  : safeBusinessSseError(evt.code));
               }
               if (evt.event === "done") {
                 const nextStatus: StepperStatus =
@@ -502,40 +510,24 @@ export function ChatWorkbench() {
               return m;
             })
           );
+          // An error may still be followed by done with a trace ID.
+          if (evt.event === "error") setIsStreaming(false);
         }
       } catch (err) {
-        if (
-          reqEpoch !== getSessionEpoch() ||
-          controller.signal.aborted ||
-          isAbortError(err)
-        ) {
-          return;
-        }
+        if (askAbortRef.current !== controller || controller.signal.aborted) return;
+        const detail = timeout.aborted
+          ? "问数请求超时，请稍后重试。"
+          : formatSafeErrorForUser(err, canViewDevTrace, "流式请求异常，请稍后重试。");
         setLiveMessages((prev) =>
-          prev.map((m) =>
-            m.id === msgId
-              ? {
-                  ...m,
-                  hasError: true,
-                  status: "error",
-                  errorDetail: formatSafeErrorForUser(
-                    err,
-                    canViewDevTrace,
-                    "流式请求异常，请稍后重试。"
-                  ),
-                  columns: undefined,
-                  rows: undefined,
-                  truncated: undefined,
-                  summary: undefined,
-                  sqlPreview: undefined,
-                  clarification: undefined,
-                  asyncJob: undefined,
-                }
-              : m
-          )
+          prev.map((m) => m.id === msgId && !m.hasError ? failedMessage(m, detail) : m)
         );
       } finally {
-        if (reqEpoch === getSessionEpoch() && !controller.signal.aborted) {
+        if (askAbortRef.current === controller) {
+          askAbortRef.current = null;
+          if (reqEpoch !== getSessionEpoch()) {
+            setLiveMessages([]);
+            setLiveSessionId(null);
+          }
           setIsStreaming(false);
           setTimeout(
             () => feedEndRef.current?.scrollIntoView({ behavior: "smooth" }),
@@ -615,23 +607,23 @@ export function ChatWorkbench() {
     const qParam = searchParams.get("q");
     const sig = `${source ?? ""}|${domParam ?? ""}|${tblParam ?? ""}|${qParam ?? ""}`;
     if (sig === "|||" || initializedQueryRef.current === sig) return;
-    initializedQueryRef.current = sig;
-
-    const nextDom =
-      domParam && (domParam in DOMAINS || !USE_MOCK) ? domParam : undefined;
-    if (nextDom) setDomain(nextDom);
-    setDatasourceId(source);
-    setAnchoredTable(tblParam);
-    if (tblParam) {
-      toast(`已挂载锚定表：${tblParam}`);
-    }
-    if (qParam) {
-      runLiveAsk(qParam, {
-        datasourceId: source,
-        overrideDomain: nextDom,
-        overrideTable: tblParam ?? null,
-      });
-    }
+    return scheduleUrlAsk(initializedQueryRef, sig, () => {
+      const nextDom =
+        domParam && (domParam in DOMAINS || !USE_MOCK) ? domParam : undefined;
+      if (nextDom) setDomain(nextDom);
+      setDatasourceId(source);
+      setAnchoredTable(tblParam);
+      if (tblParam) {
+        toast(`已挂载锚定表：${tblParam}`);
+      }
+      if (qParam) {
+        runLiveAsk(qParam, {
+          datasourceId: source,
+          overrideDomain: nextDom,
+          overrideTable: tblParam ?? null,
+        });
+      }
+    });
   }, [runLiveAsk, searchParams, toast]);
 
   // Reset chat session & streamed messages whenever authenticated user changes

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable, Coroutine
 from typing import Any
 
@@ -10,7 +11,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
-from app.core.errors import ForbiddenError, UnauthorizedError
+from app.core.errors import BadRequestError, ForbiddenError, UnauthorizedError
+from app.core.logging import set_tenant_id
 from app.db.session import get_db_session
 from app.modules.auth.repository import AuthRepository
 from app.modules.auth.service import AuthService
@@ -18,6 +20,7 @@ from app.modules.query_guard.contracts import UserSecurityContext
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 _FORBIDDEN_QUERY_TOKEN_PARAMS = ("token", "access_token", "auth_token", "jwt")
+TENANT_HEADER = "X-Tenant-Id"
 
 
 def get_auth_service(
@@ -48,7 +51,48 @@ async def get_current_user_context(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    return await service.authenticate_access_token(credentials.credentials)
+    raw_tenant_hdr = request.headers.get(TENANT_HEADER, "").strip()
+    requested_tenant_id: uuid.UUID | None = None
+    if raw_tenant_hdr:
+        try:
+            requested_tenant_id = uuid.UUID(raw_tenant_hdr)
+        except ValueError as exc:
+            raise BadRequestError(
+                "Invalid X-Tenant-Id header (must be a valid UUID)",
+                code="INVALID_TENANT_HEADER",
+            ) from exc
+
+    ctx = await service.authenticate_access_token(
+        credentials.credentials,
+        requested_tenant_id=requested_tenant_id,
+    )
+    set_tenant_id(str(ctx.effective_tenant_id))
+    request.state.tenant_id = str(ctx.effective_tenant_id)
+    return ctx
+
+
+async def require_super_admin(
+    ctx: UserSecurityContext = Depends(get_current_user_context),
+) -> UserSecurityContext:
+    """Enforce that the caller holds the platform-level super_admin role."""
+    if not ctx.is_super_admin:
+        raise ForbiddenError(
+            "Platform super_admin role is required for this resource",
+            code="SUPER_ADMIN_REQUIRED",
+        )
+    return ctx
+
+
+async def require_tenant_admin(
+    ctx: UserSecurityContext = Depends(get_current_user_context),
+) -> UserSecurityContext:
+    """Enforce that the caller is either tenant admin or platform super_admin."""
+    if not ctx.is_any_admin:
+        raise ForbiddenError(
+            "Tenant administrator permissions are required for this resource",
+            code="INSUFFICIENT_ROLE",
+        )
+    return ctx
 
 
 def require_roles(

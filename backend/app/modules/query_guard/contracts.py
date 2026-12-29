@@ -7,13 +7,21 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
 
+from app.db.models.tenant import DEFAULT_TENANT_CODE, DEFAULT_TENANT_ID, DEFAULT_TENANT_NAME
+
 CLSAction = Literal["deny", "mask_hash", "mask_partial", "allow"]
 
 
 class UserSecurityContext(BaseModel):
-    """Authenticated caller identity, RBAC roles, and ABAC row-access attributes."""
+    """Authenticated caller identity, tenant boundary, RBAC roles, and ABAC attributes."""
 
     user_id: uuid.UUID
+    tenant_id: uuid.UUID = DEFAULT_TENANT_ID
+    tenant_code: str = DEFAULT_TENANT_CODE
+    tenant_name: str = DEFAULT_TENANT_NAME
+    acting_tenant_id: uuid.UUID | None = None
+    acting_tenant_code: str | None = None
+    acting_tenant_name: str | None = None
     username: str
     email: str
     roles: list[str] = Field(default_factory=list)
@@ -26,6 +34,30 @@ class UserSecurityContext(BaseModel):
     revision: int = 0
     organizations: list[str] = Field(default_factory=list)
     properties: dict[str, str] = Field(default_factory=dict)
+
+    @property
+    def effective_tenant_id(self) -> uuid.UUID:
+        return self.acting_tenant_id or self.tenant_id
+
+    @property
+    def effective_tenant_code(self) -> str:
+        return self.acting_tenant_code or self.tenant_code
+
+    @property
+    def effective_tenant_name(self) -> str:
+        return self.acting_tenant_name or self.tenant_name
+
+    @property
+    def is_super_admin(self) -> bool:
+        return "super_admin" in self.roles
+
+    @property
+    def is_tenant_admin(self) -> bool:
+        return "admin" in self.roles
+
+    @property
+    def is_any_admin(self) -> bool:
+        return self.is_super_admin or self.is_tenant_admin
 
     @property
     def stamp(self) -> str:
@@ -54,10 +86,14 @@ class UserSecurityContext(BaseModel):
             raise ForbiddenError("未授予此操作", code="OPERATION_FORBIDDEN")
 
     def has_role(self, role: str) -> bool:
+        if role == "admin" and "super_admin" in self.roles:
+            return True
         return role in self.roles
 
     def has_any_role(self, roles: tuple[str, ...] | list[str]) -> bool:
         role_set = set(self.roles)
+        if "super_admin" in role_set and "admin" in roles:
+            return True
         return any(role in role_set for role in roles)
 
 

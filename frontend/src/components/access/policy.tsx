@@ -157,7 +157,7 @@ export function Editor({
         请先在语义层登记数据集和业务字段。未映射的授权不会生效。
       </div>
     );
-  if (role === "admin")
+  if (role === "admin" || role === "super_admin")
     return (
       <div className="box">
         系统管理员仅有管理权限。需要业务数据时，请为成员另行分配业务角色。

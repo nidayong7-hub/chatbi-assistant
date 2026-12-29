@@ -15,7 +15,7 @@ from pydantic import BaseModel
 
 from app.core.config import Settings, get_settings
 from app.core.errors import ServiceUnavailableError, register_exception_handlers
-from app.core.logging import configure_logging, set_request_id
+from app.core.logging import configure_logging, set_request_id, set_tenant_id
 from app.db.session import check_db_ready, dispose_db, init_db
 from app.modules.access.router import router as access_router
 from app.modules.audit.router import router as audit_router
@@ -27,6 +27,7 @@ from app.modules.explorer.router import router as explorer_router
 from app.modules.files.router import router as files_router
 from app.modules.governance.router import router as governance_router
 from app.modules.semantic.router import router as semantic_router
+from app.modules.tenants.router import router as tenants_router
 
 logger = logging.getLogger("app.main")
 
@@ -174,6 +175,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         incoming_id = request.headers.get(REQUEST_ID_HEADER, "").strip()
         request_id = incoming_id[:64] if incoming_id else uuid.uuid4().hex
         set_request_id(request_id)
+        set_tenant_id("-")
         request.state.request_id = request_id
 
         response = await call_next(request)
@@ -202,6 +204,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.include_router(access_router, prefix=cfg.api_v1_prefix)
     app.include_router(auth_router, prefix=cfg.api_v1_prefix)
+    app.include_router(tenants_router, prefix=cfg.api_v1_prefix)
     app.include_router(datasources_router, prefix=cfg.api_v1_prefix)
     app.include_router(explorer_router, prefix=cfg.api_v1_prefix)
     app.include_router(files_router, prefix=cfg.api_v1_prefix)

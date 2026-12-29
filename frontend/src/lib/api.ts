@@ -41,6 +41,8 @@ import type {
   CLSPolicyItem,
   CLSPolicyUpdatePayload,
   CreateDatasourcePayload,
+  CreateTenantPayload,
+  CreateTenantResponse,
   DatasourceItem,
   DatasourceTestResult,
   DomainKey,
@@ -79,6 +81,9 @@ import type {
   SemanticQuerySpec,
   SemanticWorkspaceResponse,
   SpanKind,
+  TenantItem,
+  TenantListResponse,
+  TenantStatusActionResponse,
   TokenResponse,
   TraceSpan,
   TraceSpanCandidateScore,
@@ -100,6 +105,7 @@ import type {
   Track1ExcludeKey,
   Track1MetricKey,
   Track1RangeKey,
+  UpdateTenantPayload,
   UserProfile,
   YamlExportJsonResponse,
   YamlImportSummary,
@@ -112,8 +118,17 @@ export const USE_MOCK =
   (process.env.NEXT_PUBLIC_USE_MOCK ?? "true").toLowerCase() !== "false";
 
 let accessTokenMemory: string | null = null;
+let activeTenantIdMemory: string | null = null;
 let sessionEpoch = 0;
 let sessionAbortController = new AbortController();
+
+export function setActiveTenantId(tenantId: string | null): void {
+  activeTenantIdMemory = tenantId && tenantId.trim() ? tenantId.trim() : null;
+}
+
+export function getActiveTenantId(): string | null {
+  return activeTenantIdMemory;
+}
 
 export function getSessionEpoch(): number {
   return sessionEpoch;
@@ -200,6 +215,13 @@ export async function apiFetch<T>(
   }
   if (accessTokenMemory) {
     headers.set("Authorization", `Bearer ${accessTokenMemory}`);
+  }
+  if (
+    activeTenantIdMemory &&
+    !headers.has("X-Tenant-Id") &&
+    !path.startsWith("/platform/")
+  ) {
+    headers.set("X-Tenant-Id", activeTenantIdMemory);
   }
   const res = await fetch(`${API_BASE_URL}${path}`, {
     ...options,
@@ -1277,6 +1299,9 @@ export const api = {
     // Pass expectedEpoch to setAccessToken so an older logout finishing after
     // a newer login can NEVER wipe the new session's access token.
     setAccessToken(null, expectedEpoch);
+    if (expectedEpoch === sessionEpoch) {
+      setActiveTenantId(null);
+    }
     try {
       if (!USE_MOCK) {
         return await apiFetch<{ ok: boolean }>("/auth/logout", {
@@ -1354,11 +1379,15 @@ export const api = {
     }
     return {
       user_id: DEMO_USER.id,
+      tenant_id: DEMO_USER.tenant_id,
+      tenant_code: DEMO_USER.tenant_code,
+      tenant_name: DEMO_USER.tenant_name,
       username: DEMO_USER.username,
       display_name: DEMO_USER.display_name,
       email: DEMO_USER.email,
       roles: DEMO_USER.roles,
       is_admin: false,
+      is_super_admin: false,
       attributes_json: { region: ["华东"], dept: "sales" },
       capabilities: ["chat:ask", "explorer:read_registered", "semantic:read"],
       domains: [
@@ -1474,6 +1503,9 @@ export const api = {
       if (accessTokenMemory) {
         headers.set("Authorization", `Bearer ${accessTokenMemory}`);
       }
+      if (activeTenantIdMemory) {
+        headers.set("X-Tenant-Id", activeTenantIdMemory);
+      }
       const res = await fetch(
         `${API_BASE_URL}/chat/messages/${encodeURIComponent(messageId)}/export?format=${format}`,
         { headers, credentials: "include" }
@@ -1581,6 +1613,9 @@ export const api = {
             "Content-Type": "application/json",
             ...(accessTokenMemory
               ? { Authorization: `Bearer ${accessTokenMemory}` }
+              : {}),
+            ...(activeTenantIdMemory
+              ? { "X-Tenant-Id": activeTenantIdMemory }
               : {}),
           },
           credentials: "include",
@@ -2676,6 +2711,111 @@ export const api = {
       {
         method: "POST",
         body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  // --- Platform Tenants (/api/v1/platform/tenants, super_admin only) ---
+  async getPlatformTenants(params?: {
+    keyword?: string;
+    status?: string;
+    page?: number;
+    page_size?: number;
+    signal?: AbortSignal;
+  }): Promise<TenantListResponse> {
+    if (USE_MOCK) {
+      const now = new Date().toISOString();
+      return {
+        items: [
+          {
+            id: "00000000-0000-0000-0000-000000000001",
+            code: "default",
+            name: "默认租户",
+            status: "active",
+            plan: "enterprise",
+            is_default: true,
+            quota_json: { max_users: 500, max_datasources: 50 },
+            settings_json: {},
+            user_count: 4,
+            datasource_count: 2,
+            domain_count: 2,
+            created_at: now,
+            updated_at: now,
+          },
+          {
+            id: "00000000-0000-0000-0000-000000000002",
+            code: "acme",
+            name: "Acme 商业分析",
+            status: "active",
+            plan: "standard",
+            is_default: false,
+            quota_json: { max_users: 50, max_datasources: 10 },
+            settings_json: {},
+            user_count: 2,
+            datasource_count: 1,
+            domain_count: 1,
+            created_at: now,
+            updated_at: now,
+          },
+        ],
+        total: 2,
+        page: params?.page ?? 1,
+        page_size: params?.page_size ?? 20,
+      };
+    }
+    const qs = new URLSearchParams();
+    if (params?.keyword) qs.set("keyword", params.keyword);
+    if (params?.status) qs.set("status", params.status);
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.page_size) qs.set("page_size", String(params.page_size));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch<TenantListResponse>(`/platform/tenants${suffix}`, {
+      signal: params?.signal,
+    });
+  },
+
+  async createPlatformTenant(
+    payload: CreateTenantPayload
+  ): Promise<CreateTenantResponse> {
+    return apiFetch<CreateTenantResponse>("/platform/tenants", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updatePlatformTenant(
+    tenantId: string,
+    payload: UpdateTenantPayload
+  ): Promise<TenantItem> {
+    return apiFetch<TenantItem>(
+      `/platform/tenants/${encodeURIComponent(tenantId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  async suspendPlatformTenant(
+    tenantId: string,
+    reason?: string
+  ): Promise<TenantStatusActionResponse> {
+    return apiFetch<TenantStatusActionResponse>(
+      `/platform/tenants/${encodeURIComponent(tenantId)}/suspend`,
+      {
+        method: "POST",
+        body: JSON.stringify(reason ? { reason } : {}),
+      }
+    );
+  },
+
+  async activatePlatformTenant(
+    tenantId: string
+  ): Promise<TenantStatusActionResponse> {
+    return apiFetch<TenantStatusActionResponse>(
+      `/platform/tenants/${encodeURIComponent(tenantId)}/activate`,
+      {
+        method: "POST",
       }
     );
   },

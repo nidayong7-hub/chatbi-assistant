@@ -30,6 +30,7 @@ class GovernanceRepository:
     async def list_users(
         self,
         *,
+        tenant_id: uuid.UUID,
         keyword: str | None = None,
         role_name: str | None = None,
         is_active: bool | None = None,
@@ -39,7 +40,7 @@ class GovernanceRepository:
         stmt = select(User)
         count_stmt = select(func.count(User.id))
 
-        filters = []
+        filters: list[object] = [User.tenant_id == tenant_id]
         if keyword and keyword.strip():
             pat = f"%{keyword.strip().lower()}%"
             filters.append(
@@ -60,9 +61,8 @@ class GovernanceRepository:
             )
             filters.append(User.id.in_(role_user_ids))
 
-        if filters:
-            stmt = stmt.where(*filters)
-            count_stmt = count_stmt.where(*filters)
+        stmt = stmt.where(*filters)  # type: ignore[arg-type]
+        count_stmt = count_stmt.where(*filters)  # type: ignore[arg-type]
 
         total = int((await self._session.execute(count_stmt)).scalar_one())
         stmt = stmt.order_by(User.created_at.asc(), User.username.asc())
@@ -70,8 +70,17 @@ class GovernanceRepository:
         users = list((await self._session.execute(stmt)).scalars().all())
         return users, total
 
-    async def get_user_by_id(self, user_id: uuid.UUID) -> User | None:
-        return await self._session.get(User, user_id)
+    async def count_users(self, tenant_id: uuid.UUID) -> int:
+        stmt = select(func.count(User.id)).where(User.tenant_id == tenant_id)
+        return int((await self._session.execute(stmt)).scalar_one() or 0)
+
+    async def get_user_by_id(
+        self, user_id: uuid.UUID, *, tenant_id: uuid.UUID | None = None
+    ) -> User | None:
+        stmt = select(User).where(User.id == user_id)
+        if tenant_id is not None:
+            stmt = stmt.where(User.tenant_id == tenant_id)
+        return (await self._session.execute(stmt)).scalar_one_or_none()
 
     async def get_user_by_username_or_email(self, username: str, email: str) -> User | None:
         stmt = select(User).where(
@@ -79,6 +88,15 @@ class GovernanceRepository:
                 func.lower(User.username) == username.strip().lower(),
                 func.lower(User.email) == email.strip().lower(),
             )
+        )
+        return (await self._session.execute(stmt)).scalars().first()
+
+    async def get_user_by_email_excluding(
+        self, email: str, *, exclude_user_id: uuid.UUID
+    ) -> User | None:
+        stmt = select(User).where(
+            func.lower(User.email) == email.strip().lower(),
+            User.id != exclude_user_id,
         )
         return (await self._session.execute(stmt)).scalars().first()
 
@@ -119,21 +137,50 @@ class GovernanceRepository:
         stmt = select(Role).where(func.lower(Role.name).in_([r.lower() for r in role_names]))
         return list((await self._session.execute(stmt)).scalars().all())
 
-    async def list_roles_with_counts(self) -> list[tuple[Role, int]]:
+    async def list_roles_with_counts(
+        self,
+        *,
+        tenant_id: uuid.UUID,
+        include_platform_roles: bool = False,
+    ) -> list[tuple[Role, int]]:
+        tenant_user_roles = (
+            select(UserRole.role_id.label("role_id"), UserRole.id.label("ur_id"))
+            .join(User, User.id == UserRole.user_id)
+            .where(User.tenant_id == tenant_id)
+            .subquery()
+        )
         stmt = (
-            select(Role, func.count(UserRole.id))
-            .outerjoin(UserRole, UserRole.role_id == Role.id)
+            select(Role, func.count(tenant_user_roles.c.ur_id))
+            .outerjoin(tenant_user_roles, tenant_user_roles.c.role_id == Role.id)
             .group_by(Role.id)
             .order_by(Role.is_system.desc(), Role.name.asc())
         )
+        if not include_platform_roles:
+            stmt = stmt.where(Role.scope == "tenant")
         return [(role, int(cnt)) for role, cnt in (await self._session.execute(stmt)).all()]
 
-    async def count_active_admins(self) -> int:
+    async def count_active_admins(self, tenant_id: uuid.UUID) -> int:
         stmt = (
             select(func.count(func.distinct(User.id)))
             .join(UserRole, UserRole.user_id == User.id)
             .join(Role, Role.id == UserRole.role_id)
-            .where(User.is_active.is_(True), Role.name == "admin")
+            .where(
+                User.tenant_id == tenant_id,
+                User.is_active.is_(True),
+                Role.name == "admin",
+            )
+        )
+        return int((await self._session.execute(stmt)).scalar_one())
+
+    async def count_active_super_admins(self) -> int:
+        stmt = (
+            select(func.count(func.distinct(User.id)))
+            .join(UserRole, UserRole.user_id == User.id)
+            .join(Role, Role.id == UserRole.role_id)
+            .where(
+                User.is_active.is_(True),
+                Role.name == "super_admin",
+            )
         )
         return int((await self._session.execute(stmt)).scalar_one())
 
@@ -163,42 +210,71 @@ class GovernanceRepository:
         res = await self._session.execute(select(Role).where(Role.id.in_(role_ids)))
         return {r.id: r for r in res.scalars().all()}
 
-    async def get_users_map(self, user_ids: set[uuid.UUID]) -> dict[uuid.UUID, User]:
+    async def get_users_map(
+        self, user_ids: set[uuid.UUID], *, tenant_id: uuid.UUID
+    ) -> dict[uuid.UUID, User]:
         if not user_ids:
             return {}
-        res = await self._session.execute(select(User).where(User.id.in_(user_ids)))
+        res = await self._session.execute(
+            select(User).where(User.tenant_id == tenant_id, User.id.in_(user_ids))
+        )
         return {u.id: u for u in res.scalars().all()}
 
     # ------------------------------------------------------------------
     # Domains, Datasets, Datasources
     # ------------------------------------------------------------------
-    async def list_domains(self) -> list[Domain]:
-        res = await self._session.execute(select(Domain).order_by(Domain.code.asc()))
+    async def list_domains(self, *, tenant_id: uuid.UUID) -> list[Domain]:
+        res = await self._session.execute(
+            select(Domain).where(Domain.tenant_id == tenant_id).order_by(Domain.code.asc())
+        )
         return list(res.scalars().all())
 
-    async def get_domains_map(self) -> dict[uuid.UUID, Domain]:
-        return {d.id: d for d in await self.list_domains()}
+    async def get_domains_map(self, *, tenant_id: uuid.UUID) -> dict[uuid.UUID, Domain]:
+        return {d.id: d for d in await self.list_domains(tenant_id=tenant_id)}
 
     async def list_datasets_with_refs(
         self,
+        *,
+        tenant_id: uuid.UUID,
     ) -> list[tuple[Dataset, Domain, DataSource]]:
         stmt = (
             select(Dataset, Domain, DataSource)
             .join(Domain, Domain.id == Dataset.domain_id)
             .join(DataSource, DataSource.id == Dataset.datasource_id)
+            .where(Dataset.tenant_id == tenant_id)
             .order_by(Domain.code.asc(), Dataset.code.asc())
         )
         rows = (await self._session.execute(stmt)).all()
         return [(ds, dom, src) for ds, dom, src in rows]
 
-    async def get_dataset_by_id(self, dataset_id: uuid.UUID) -> Dataset | None:
-        return await self._session.get(Dataset, dataset_id)
+    async def get_dataset_by_id(
+        self, dataset_id: uuid.UUID, *, tenant_id: uuid.UUID
+    ) -> Dataset | None:
+        return (
+            await self._session.execute(
+                select(Dataset).where(Dataset.id == dataset_id, Dataset.tenant_id == tenant_id)
+            )
+        ).scalar_one_or_none()
 
-    async def get_domain_by_id(self, domain_id: uuid.UUID) -> Domain | None:
-        return await self._session.get(Domain, domain_id)
+    async def get_domain_by_id(
+        self, domain_id: uuid.UUID, *, tenant_id: uuid.UUID
+    ) -> Domain | None:
+        return (
+            await self._session.execute(
+                select(Domain).where(Domain.id == domain_id, Domain.tenant_id == tenant_id)
+            )
+        ).scalar_one_or_none()
 
-    async def get_datasource_by_id(self, datasource_id: uuid.UUID) -> DataSource | None:
-        return await self._session.get(DataSource, datasource_id)
+    async def get_datasource_by_id(
+        self, datasource_id: uuid.UUID, *, tenant_id: uuid.UUID
+    ) -> DataSource | None:
+        return (
+            await self._session.execute(
+                select(DataSource).where(
+                    DataSource.id == datasource_id, DataSource.tenant_id == tenant_id
+                )
+            )
+        ).scalar_one_or_none()
 
     # ------------------------------------------------------------------
     # Domain Permissions
@@ -206,11 +282,12 @@ class GovernanceRepository:
     async def list_domain_permissions(
         self,
         *,
+        tenant_id: uuid.UUID,
         domain_id: uuid.UUID | None = None,
         subject_type: str | None = None,
         subject_id: uuid.UUID | None = None,
     ) -> list[DomainPermission]:
-        stmt = select(DomainPermission)
+        stmt = select(DomainPermission).where(DomainPermission.tenant_id == tenant_id)
         if domain_id is not None:
             stmt = stmt.where(DomainPermission.domain_id == domain_id)
         if subject_type is not None:
@@ -220,17 +297,28 @@ class GovernanceRepository:
         stmt = stmt.order_by(DomainPermission.created_at.asc())
         return list((await self._session.execute(stmt)).scalars().all())
 
-    async def get_domain_permission_by_id(self, perm_id: uuid.UUID) -> DomainPermission | None:
-        return await self._session.get(DomainPermission, perm_id)
+    async def get_domain_permission_by_id(
+        self, perm_id: uuid.UUID, *, tenant_id: uuid.UUID
+    ) -> DomainPermission | None:
+        return (
+            await self._session.execute(
+                select(DomainPermission).where(
+                    DomainPermission.id == perm_id,
+                    DomainPermission.tenant_id == tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
 
     async def find_domain_permission(
         self,
         *,
+        tenant_id: uuid.UUID,
         domain_id: uuid.UUID,
         subject_type: str,
         subject_id: uuid.UUID,
     ) -> DomainPermission | None:
         stmt = select(DomainPermission).where(
+            DomainPermission.tenant_id == tenant_id,
             DomainPermission.domain_id == domain_id,
             DomainPermission.subject_type == subject_type,
             DomainPermission.subject_id == subject_id,
@@ -243,10 +331,11 @@ class GovernanceRepository:
     async def list_rls_policies(
         self,
         *,
+        tenant_id: uuid.UUID,
         dataset_id: uuid.UUID | None = None,
         is_active: bool | None = None,
     ) -> list[RLSPolicy]:
-        stmt = select(RLSPolicy)
+        stmt = select(RLSPolicy).where(RLSPolicy.tenant_id == tenant_id)
         if dataset_id is not None:
             stmt = stmt.where(RLSPolicy.dataset_id == dataset_id)
         if is_active is not None:
@@ -254,16 +343,23 @@ class GovernanceRepository:
         stmt = stmt.order_by(RLSPolicy.priority.asc(), RLSPolicy.created_at.asc())
         return list((await self._session.execute(stmt)).scalars().all())
 
-    async def get_rls_policy_by_id(self, policy_id: uuid.UUID) -> RLSPolicy | None:
-        return await self._session.get(RLSPolicy, policy_id)
+    async def get_rls_policy_by_id(
+        self, policy_id: uuid.UUID, *, tenant_id: uuid.UUID
+    ) -> RLSPolicy | None:
+        return (
+            await self._session.execute(
+                select(RLSPolicy).where(RLSPolicy.id == policy_id, RLSPolicy.tenant_id == tenant_id)
+            )
+        ).scalar_one_or_none()
 
     async def list_cls_policies(
         self,
         *,
+        tenant_id: uuid.UUID,
         dataset_id: uuid.UUID | None = None,
         is_active: bool | None = None,
     ) -> list[CLSPolicy]:
-        stmt = select(CLSPolicy)
+        stmt = select(CLSPolicy).where(CLSPolicy.tenant_id == tenant_id)
         if dataset_id is not None:
             stmt = stmt.where(CLSPolicy.dataset_id == dataset_id)
         if is_active is not None:
@@ -271,12 +367,19 @@ class GovernanceRepository:
         stmt = stmt.order_by(CLSPolicy.column_name.asc(), CLSPolicy.created_at.asc())
         return list((await self._session.execute(stmt)).scalars().all())
 
-    async def get_cls_policy_by_id(self, policy_id: uuid.UUID) -> CLSPolicy | None:
-        return await self._session.get(CLSPolicy, policy_id)
+    async def get_cls_policy_by_id(
+        self, policy_id: uuid.UUID, *, tenant_id: uuid.UUID
+    ) -> CLSPolicy | None:
+        return (
+            await self._session.execute(
+                select(CLSPolicy).where(CLSPolicy.id == policy_id, CLSPolicy.tenant_id == tenant_id)
+            )
+        ).scalar_one_or_none()
 
     async def get_user_effective_domains(
         self,
         *,
+        tenant_id: uuid.UUID,
         user_id: uuid.UUID,
         role_ids: list[uuid.UUID],
     ) -> dict[uuid.UUID, str]:
@@ -290,6 +393,7 @@ class GovernanceRepository:
                 & (DomainPermission.subject_id.in_(role_ids))
             )
         stmt = select(DomainPermission.domain_id, DomainPermission.permission).where(
+            DomainPermission.tenant_id == tenant_id,
             DomainPermission.is_active.is_(True),
             or_(*clauses),
         )

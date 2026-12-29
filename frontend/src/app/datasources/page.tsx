@@ -30,7 +30,7 @@ import {
   isEndpointUnavailable,
   USE_MOCK,
 } from "@/lib/api";
-import { formatSafeErrorForUser } from "@/lib/authz";
+import { formatSafeErrorForUser, isAdminUser } from "@/lib/authz";
 import { cn } from "@/lib/utils";
 import type {
   DatasourceCategory,
@@ -496,12 +496,12 @@ export default function DatasourcesPage() {
                         <input
                           type="checkbox"
                           checked={ds.allow_unmodeled_query ?? true}
-                          disabled={updatingId !== null || (!USE_MOCK && !user?.roles.includes("admin"))}
+                          disabled={updatingId !== null || (!USE_MOCK && !isAdminUser(user))}
                           onChange={(event) => void updateAccess(ds, event.target.checked)}
                         />
                         允许无语义层单表冷启动问数
                       </label>
-                      {!USE_MOCK && user?.roles.some((role) => ["admin", "analyst"].includes(role)) && (
+                      {!USE_MOCK && (isAdminUser(user) || user?.roles.includes("analyst")) && (
                         <Link className="text-cb-primary hover:underline" href={`/?datasource_id=${encodeURIComponent(ds.id)}`}>
                           去问数 →
                         </Link>

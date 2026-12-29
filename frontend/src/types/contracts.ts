@@ -10,6 +10,14 @@ export interface LoginRequest {
 
 export interface UserProfile {
   id: string;
+  tenant_id?: string;
+  tenant_code?: string;
+  tenant_name?: string;
+  tenant_status?: string;
+  acting_tenant_id?: string | null;
+  acting_tenant_code?: string | null;
+  acting_tenant_name?: string | null;
+  is_super_admin?: boolean;
   email: string;
   username: string;
   display_name: string;
@@ -23,6 +31,79 @@ export interface UserProfile {
   organizations?: string[];
   properties?: Record<string,string>;
   last_login_at: string | null;
+}
+
+export type TenantStatus = "active" | "suspended" | "archived";
+export type TenantPlan = "standard" | "enterprise" | "custom";
+
+export interface TenantQuota {
+  max_users?: number;
+  max_datasources?: number;
+  max_files?: number;
+}
+
+export interface TenantItem {
+  id: string;
+  code: string;
+  name: string;
+  status: TenantStatus | string;
+  plan: TenantPlan | string;
+  is_default: boolean;
+  quota_json: TenantQuota & Record<string, unknown>;
+  settings_json: Record<string, unknown>;
+  user_count: number;
+  datasource_count: number;
+  domain_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TenantListResponse {
+  items: TenantItem[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface InitialAdminPayload {
+  username: string;
+  email: string;
+  display_name: string;
+  password: string;
+}
+
+export interface CreateTenantPayload {
+  code: string;
+  name: string;
+  plan: TenantPlan;
+  quota_json?: TenantQuota;
+  settings_json?: Record<string, unknown>;
+  initial_admin: InitialAdminPayload;
+}
+
+export interface CreateTenantResponse {
+  tenant: TenantItem;
+  initial_admin_id: string;
+  initial_admin_username: string;
+}
+
+export interface UpdateTenantPayload {
+  name?: string;
+  plan?: TenantPlan;
+  quota_json?: TenantQuota;
+  settings_json?: Record<string, unknown>;
+}
+
+export interface TenantStatusActionResponse {
+  tenant: TenantItem;
+  revoked_sessions: number;
+}
+
+export interface ActiveTenantContext {
+  id: string;
+  code: string;
+  name: string;
+  isDelegated: boolean;
 }
 
 export interface TokenResponse {
@@ -1039,6 +1120,7 @@ export type CLSAction = "deny" | "mask_hash" | "mask_partial" | "allow";
 
 export interface GovernanceUserItem {
   id: string;
+  tenant_id?: string;
   username: string;
   email: string;
   display_name: string;
@@ -1087,6 +1169,7 @@ export interface GovernanceRoleItem {
   id: string;
   name: string;
   description: string;
+  scope?: "platform" | "tenant" | string;
   is_system: boolean;
   member_count: number;
   capabilities: string[];
@@ -1318,11 +1401,15 @@ export interface MyDomainAccessItem {
 
 export interface MyPermissionsResponse {
   user_id: string;
+  tenant_id?: string;
+  tenant_code?: string;
+  tenant_name?: string;
   username: string;
   display_name: string;
   email: string;
   roles: string[];
   is_admin: boolean;
+  is_super_admin?: boolean;
   attributes_json: Record<string, unknown>;
   capabilities: string[];
   organizations?: string[];

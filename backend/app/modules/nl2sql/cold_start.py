@@ -65,11 +65,19 @@ async def resolve_cold_start(
 ) -> ResolvedDatasetBundle | ClarificationEvent:
     if not user_ctx.permits("chat:unmodeled_query") or user_ctx.has_role("viewer"):
         raise ForbiddenError("当前角色不可查询未认证库表。", code="UNMODELED_QUERY_FORBIDDEN")
+    tenant_id = user_ctx.effective_tenant_id
     if datasource_id:
-        source = await session.get(DataSource, datasource_id)
+        source = (
+            await session.execute(
+                select(DataSource).where(
+                    DataSource.id == datasource_id, DataSource.tenant_id == tenant_id
+                )
+            )
+        ).scalar_one_or_none()
     else:
         sources = await session.scalars(
             select(DataSource).where(
+                DataSource.tenant_id == tenant_id,
                 DataSource.is_active.is_(True),
                 DataSource.last_test_status == "ok_readonly",
                 DataSource.allow_unmodeled_query.is_(True),

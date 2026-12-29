@@ -89,18 +89,32 @@ class EmbeddingSyncReport:
 async def load_embedding_documents(
     session: AsyncSession,
     *,
+    tenant_id: uuid.UUID | None = None,
     domain_id: uuid.UUID | None = None,
     for_external: bool = False,
 ) -> list[EmbeddingDocument]:
-    """Collect canonical semantic documents across all 5 types with CLS/no_egress filtering."""
-    domains = {d.id: d for d in (await session.execute(select(Domain))).scalars().all()}
-    datasets = {d.id: d for d in (await session.execute(select(Dataset))).scalars().all()}
+    """Collect canonical semantic documents across all 6 types with tenant/CLS/no_egress filter."""
+    dom_stmt = select(Domain)
+    ds_stmt = select(Dataset)
+    cls_stmt = select(CLSPolicy).where(CLSPolicy.is_active.is_(True))
+    m_stmt = select(Metric)
+    dim_stmt = select(Dimension)
+    rule_stmt = select(BusinessRule)
+    g_stmt = select(GoldenSQL)
+    cat_stmt = select(TableCatalogEntry)
+    if tenant_id is not None:
+        dom_stmt = dom_stmt.where(Domain.tenant_id == tenant_id)
+        ds_stmt = ds_stmt.where(Dataset.tenant_id == tenant_id)
+        cls_stmt = cls_stmt.where(CLSPolicy.tenant_id == tenant_id)
+        m_stmt = m_stmt.where(Metric.tenant_id == tenant_id)
+        dim_stmt = dim_stmt.where(Dimension.tenant_id == tenant_id)
+        rule_stmt = rule_stmt.where(BusinessRule.tenant_id == tenant_id)
+        g_stmt = g_stmt.where(GoldenSQL.tenant_id == tenant_id)
+        cat_stmt = cat_stmt.where(TableCatalogEntry.tenant_id == tenant_id)
+    domains = {d.id: d for d in (await session.execute(dom_stmt)).scalars().all()}
+    datasets = {d.id: d for d in (await session.execute(ds_stmt)).scalars().all()}
 
-    cls_rows = (
-        (await session.execute(select(CLSPolicy).where(CLSPolicy.is_active.is_(True))))
-        .scalars()
-        .all()
-    )
+    cls_rows = (await session.execute(cls_stmt)).scalars().all()
     restricted_by_ds: dict[uuid.UUID, set[str]] = {}
     for c in cls_rows:
         if c.action != "allow":
@@ -120,7 +134,7 @@ async def load_embedding_documents(
             )
         )
 
-    for m in (await session.execute(select(Metric))).scalars().all():
+    for m in (await session.execute(m_stmt)).scalars().all():
         m_ds = datasets.get(m.dataset_id)
         if domain_id is not None and (m_ds is None or m_ds.domain_id != domain_id):
             continue
@@ -133,7 +147,7 @@ async def load_embedding_documents(
             )
         )
 
-    for dim in (await session.execute(select(Dimension))).scalars().all():
+    for dim in (await session.execute(dim_stmt)).scalars().all():
         d_ds = datasets.get(dim.dataset_id)
         if domain_id is not None and (d_ds is None or d_ds.domain_id != domain_id):
             continue
@@ -146,7 +160,7 @@ async def load_embedding_documents(
             )
         )
 
-    for rule in (await session.execute(select(BusinessRule))).scalars().all():
+    for rule in (await session.execute(rule_stmt)).scalars().all():
         if domain_id is not None and rule.domain_id != domain_id:
             continue
         r_ds = datasets.get(rule.dataset_id) if rule.dataset_id else None
@@ -159,7 +173,7 @@ async def load_embedding_documents(
             )
         )
 
-    for g in (await session.execute(select(GoldenSQL))).scalars().all():
+    for g in (await session.execute(g_stmt)).scalars().all():
         g_ds = datasets.get(g.dataset_id)
         if domain_id is not None and (g_ds is None or g_ds.domain_id != domain_id):
             continue
@@ -172,7 +186,7 @@ async def load_embedding_documents(
             )
         )
 
-    for entry in (await session.execute(select(TableCatalogEntry))).scalars().all():
+    for entry in (await session.execute(cat_stmt)).scalars().all():
         if domain_id is not None and entry.domain_id != domain_id:
             continue
         e_ds = datasets.get(entry.dataset_id) if entry.dataset_id else None
@@ -194,24 +208,23 @@ async def invalidate_entity_embeddings(
     *,
     entity_type: str,
     entity_id: uuid.UUID,
+    tenant_id: uuid.UUID | None = None,
     delete_rows: bool = False,
 ) -> int:
     """Clear vectors or delete rows across ALL model profiles when entity is disabled/deleted."""
+    conds = [
+        SemanticEmbedding.entity_type == entity_type,
+        SemanticEmbedding.entity_id == entity_id,
+    ]
+    if tenant_id is not None:
+        conds.append(SemanticEmbedding.tenant_id == tenant_id)
     if delete_rows:
-        res = await session.execute(
-            delete(SemanticEmbedding).where(
-                SemanticEmbedding.entity_type == entity_type,
-                SemanticEmbedding.entity_id == entity_id,
-            )
-        )
+        res = await session.execute(delete(SemanticEmbedding).where(*conds))
         return int(getattr(res, "rowcount", 0) or 0)
 
     res = await session.execute(
         update(SemanticEmbedding)
-        .where(
-            SemanticEmbedding.entity_type == entity_type,
-            SemanticEmbedding.entity_id == entity_id,
-        )
+        .where(*conds)
         .values(
             status="invalidated",
             embedding=None,
@@ -227,17 +240,19 @@ async def invalidate_domain_embeddings(
     session: AsyncSession,
     *,
     domain_id: uuid.UUID,
+    tenant_id: uuid.UUID | None = None,
     delete_rows: bool = False,
 ) -> int:
     """Invalidate or remove all embeddings belonging to a domain."""
+    conds = [SemanticEmbedding.domain_id == domain_id]
+    if tenant_id is not None:
+        conds.append(SemanticEmbedding.tenant_id == tenant_id)
     if delete_rows:
-        res = await session.execute(
-            delete(SemanticEmbedding).where(SemanticEmbedding.domain_id == domain_id)
-        )
+        res = await session.execute(delete(SemanticEmbedding).where(*conds))
         return int(getattr(res, "rowcount", 0) or 0)
     res = await session.execute(
         update(SemanticEmbedding)
-        .where(SemanticEmbedding.domain_id == domain_id)
+        .where(*conds)
         .values(
             status="invalidated",
             embedding=None,
@@ -253,17 +268,19 @@ async def invalidate_dataset_embeddings(
     session: AsyncSession,
     *,
     dataset_id: uuid.UUID,
+    tenant_id: uuid.UUID | None = None,
     delete_rows: bool = False,
 ) -> int:
     """Invalidate or remove all embeddings scoped to a dataset."""
+    conds = [SemanticEmbedding.dataset_id == dataset_id]
+    if tenant_id is not None:
+        conds.append(SemanticEmbedding.tenant_id == tenant_id)
     if delete_rows:
-        res = await session.execute(
-            delete(SemanticEmbedding).where(SemanticEmbedding.dataset_id == dataset_id)
-        )
+        res = await session.execute(delete(SemanticEmbedding).where(*conds))
         return int(getattr(res, "rowcount", 0) or 0)
     res = await session.execute(
         update(SemanticEmbedding)
-        .where(SemanticEmbedding.dataset_id == dataset_id)
+        .where(*conds)
         .values(
             status="invalidated",
             embedding=None,
@@ -280,16 +297,18 @@ async def mark_entity_stale(
     *,
     entity_type: str,
     entity_id: uuid.UUID,
+    tenant_id: uuid.UUID | None = None,
 ) -> int:
     """Mark existing vectors stale after metadata edits so retrieval ignores outdated vectors."""
+    conds = [
+        SemanticEmbedding.entity_type == entity_type,
+        SemanticEmbedding.entity_id == entity_id,
+        SemanticEmbedding.status == "ready",
+    ]
+    if tenant_id is not None:
+        conds.append(SemanticEmbedding.tenant_id == tenant_id)
     res = await session.execute(
-        update(SemanticEmbedding)
-        .where(
-            SemanticEmbedding.entity_type == entity_type,
-            SemanticEmbedding.entity_id == entity_id,
-            SemanticEmbedding.status == "ready",
-        )
-        .values(status="stale", updated_at=utc_now())
+        update(SemanticEmbedding).where(*conds).values(status="stale", updated_at=utc_now())
     )
     return int(getattr(res, "rowcount", 0) or 0)
 
@@ -297,10 +316,13 @@ async def mark_entity_stale(
 async def _get_or_create_profile_row(
     session: AsyncSession,
     profile: EmbeddingProfile,
+    *,
+    tenant_id: uuid.UUID,
 ) -> SemanticEmbeddingProfile:
     row = (
         await session.execute(
             select(SemanticEmbeddingProfile).where(
+                SemanticEmbeddingProfile.tenant_id == tenant_id,
                 SemanticEmbeddingProfile.model_name == profile.model_name,
                 SemanticEmbeddingProfile.model_version == profile.model_version,
                 SemanticEmbeddingProfile.dimension == profile.dimension,
@@ -309,6 +331,7 @@ async def _get_or_create_profile_row(
     ).scalar_one_or_none()
     if row is None:
         row = SemanticEmbeddingProfile(
+            tenant_id=tenant_id,
             provider=profile.provider,
             model_name=profile.model_name,
             model_version=profile.model_version,
@@ -332,10 +355,14 @@ class SemanticEmbeddingIndexer:
         self,
         *,
         mode: SyncMode = "incremental",
+        tenant_id: uuid.UUID | None = None,
         domain_id: uuid.UUID | None = None,
         dry_run: bool = False,
         deactivate_other_profiles: bool = False,
     ) -> EmbeddingSyncReport:
+        from app.db.models.tenant import DEFAULT_TENANT_ID
+
+        eff_tenant_id = tenant_id or DEFAULT_TENANT_ID
         profile = self._provider.profile
         report = EmbeddingSyncReport(
             mode=mode,
@@ -346,12 +373,14 @@ class SemanticEmbeddingIndexer:
 
         docs = await load_embedding_documents(
             self._session,
+            tenant_id=eff_tenant_id,
             domain_id=domain_id,
             for_external=profile.is_external_endpoint,
         )
         report.total_candidates = len(docs)
 
         existing_stmt = select(SemanticEmbedding).where(
+            SemanticEmbedding.tenant_id == eff_tenant_id,
             SemanticEmbedding.model_name == profile.model_name,
             SemanticEmbedding.model_version == profile.model_version,
             SemanticEmbedding.dimension == profile.dimension,
@@ -441,7 +470,9 @@ class SemanticEmbeddingIndexer:
                 ):
                     prev.status = "stale"
 
-        prof_row = await _get_or_create_profile_row(self._session, profile)
+        prof_row = await _get_or_create_profile_row(
+            self._session, profile, tenant_id=eff_tenant_id
+        )
         prof_row.provider = profile.provider
         prof_row.is_active = True
         prof_row.status = "building"
@@ -451,7 +482,10 @@ class SemanticEmbeddingIndexer:
         if deactivate_other_profiles:
             await self._session.execute(
                 update(SemanticEmbeddingProfile)
-                .where(SemanticEmbeddingProfile.id != prof_row.id)
+                .where(
+                    SemanticEmbeddingProfile.tenant_id == eff_tenant_id,
+                    SemanticEmbeddingProfile.id != prof_row.id,
+                )
                 .values(is_active=False, updated_at=utc_now())
             )
 
@@ -475,6 +509,7 @@ class SemanticEmbeddingIndexer:
                     row_existing = existing_rows.get((d.entity_type, d.entity_id))
                     if row_existing is None:
                         new_row = SemanticEmbedding(
+                            tenant_id=eff_tenant_id,
                             entity_type=d.entity_type,
                             entity_id=d.entity_id,
                             domain_id=d.domain_id,
@@ -520,6 +555,7 @@ class SemanticEmbeddingIndexer:
                 row_cur = existing_rows.get((doc.entity_type, doc.entity_id))
                 if row_cur is None:
                     created_row = SemanticEmbedding(
+                        tenant_id=eff_tenant_id,
                         entity_type=doc.entity_type,
                         entity_id=doc.entity_id,
                         domain_id=doc.domain_id,
@@ -556,11 +592,12 @@ class SemanticEmbeddingIndexer:
 
         await self._session.flush()
 
-        # Recompute global profile stats (not just single-domain slice)
+        # Recompute tenant-scoped profile stats (not just single-domain slice)
         prof_rows = (
             (
                 await self._session.execute(
                     select(SemanticEmbedding).where(
+                        SemanticEmbedding.tenant_id == eff_tenant_id,
                         SemanticEmbedding.model_name == profile.model_name,
                         SemanticEmbedding.model_version == profile.model_version,
                         SemanticEmbedding.dimension == profile.dimension,
@@ -601,16 +638,20 @@ async def get_embedding_index_status(
     session: AsyncSession,
     settings: Settings,
     *,
+    tenant_id: uuid.UUID | None = None,
     domain_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
     """Return safe readiness and isolation status for configured and existing profiles."""
+    from app.db.models.tenant import DEFAULT_TENANT_ID
+
+    eff_tenant_id = tenant_id or DEFAULT_TENANT_ID
     profile, _provider, err_code, err_reason = resolve_embedding_provider(settings)
     profiles = (
         (
             await session.execute(
-                select(SemanticEmbeddingProfile).order_by(
-                    SemanticEmbeddingProfile.updated_at.desc()
-                )
+                select(SemanticEmbeddingProfile)
+                .where(SemanticEmbeddingProfile.tenant_id == eff_tenant_id)
+                .order_by(SemanticEmbeddingProfile.updated_at.desc())
             )
         )
         .scalars()
@@ -620,6 +661,7 @@ async def get_embedding_index_status(
     ready_count = 0
     if profile is not None:
         stmt = select(SemanticEmbedding).where(
+            SemanticEmbedding.tenant_id == eff_tenant_id,
             SemanticEmbedding.model_name == profile.model_name,
             SemanticEmbedding.model_version == profile.model_version,
             SemanticEmbedding.dimension == profile.dimension,

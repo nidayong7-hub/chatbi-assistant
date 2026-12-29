@@ -87,7 +87,7 @@ async def me(
     ctx: UserSecurityContext = Depends(get_current_user_context),
     service: AuthService = Depends(get_auth_service),
 ) -> UserProfile:
-    return await service.get_profile(ctx.user_id)
+    return await service.get_profile(ctx.user_id, effective_tenant_id=ctx.effective_tenant_id)
 
 
 @router.get("/me/permissions", response_model=MyPermissionsResponse)
@@ -95,7 +95,10 @@ async def my_permissions(
     ctx: UserSecurityContext = Depends(get_current_user_context),
     service: AuthService = Depends(get_auth_service),
 ) -> MyPermissionsResponse:
-    return await service.get_my_permissions(ctx.user_id)
+    return await service.get_my_permissions(
+        ctx.user_id,
+        effective_tenant_id=ctx.effective_tenant_id,
+    )
 
 
 @router.post("/change-password", response_model=TokenResponse)

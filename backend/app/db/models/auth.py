@@ -6,15 +6,33 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text, UniqueConstraint, Uuid
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, JSONType, TimestampMixin, UUIDPrimaryKeyMixin
+from app.db.models.tenant import DEFAULT_TENANT_ID, Tenant
 
 
 class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "users"
+    __table_args__ = (Index("ix_users_tenant_active", "tenant_id", "is_active"),)
 
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
     email: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
     username: Mapped[str] = mapped_column(String(100), nullable=False, unique=True, index=True)
     display_name: Mapped[str] = mapped_column(String(120), nullable=False)
@@ -28,6 +46,7 @@ class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    tenant: Mapped[Tenant] = relationship()
     user_roles: Mapped[list[UserRole]] = relationship(
         back_populates="user",
         cascade="all, delete-orphan",
@@ -43,6 +62,14 @@ class Role(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     name: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
     description: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    # "platform" (super_admin) | "tenant" (admin, analyst, viewer, data_steward, developer)
+    scope: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="tenant",
+        server_default="tenant",
+        index=True,
+    )
     is_system: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
     user_roles: Mapped[list[UserRole]] = relationship(
@@ -76,7 +103,15 @@ class RefreshToken(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     """Hashed HttpOnly refresh token store enabling rotation and revocation."""
 
     __tablename__ = "refresh_tokens"
+    __table_args__ = (Index("ix_refresh_tokens_tenant_revoked", "tenant_id", "revoked_at"),)
 
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
     user_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("users.id", ondelete="CASCADE"),

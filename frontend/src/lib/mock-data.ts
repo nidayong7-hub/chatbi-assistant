@@ -15,8 +15,15 @@ import type {
   UserProfile,
 } from "@/types/contracts";
 
+export const DEFAULT_MOCK_TENANT_ID = "00000000-0000-0000-0000-000000000001";
+
 export const DEMO_USER: UserProfile = {
   id: "u-1024-wangming",
+  tenant_id: DEFAULT_MOCK_TENANT_ID,
+  tenant_code: "default",
+  tenant_name: "默认租户",
+  tenant_status: "active",
+  is_super_admin: false,
   email: "wangming@company.internal",
   username: "wangming",
   display_name: "王明",
@@ -33,15 +40,20 @@ export const DEMO_USER: UserProfile = {
 
 export const DEMO_DEV_USER: UserProfile = {
   id: "u-9001-lindev",
+  tenant_id: DEFAULT_MOCK_TENANT_ID,
+  tenant_code: "default",
+  tenant_name: "默认租户",
+  tenant_status: "active",
+  is_super_admin: true,
   email: "lin@company.internal",
   username: "lin_dev",
   display_name: "林工",
   is_active: true,
-  roles: ["developer", "admin"],
+  roles: ["super_admin", "developer", "admin"],
   attributes_json: {
     region_code: "ALL",
     region_name: "全集团",
-    title: "平台研发 / 管理员",
+    title: "平台超管 / 研发",
     entity_ids: ["CN01", "CN02"],
   },
   last_login_at: "2025-12-25T14:20:00+08:00",

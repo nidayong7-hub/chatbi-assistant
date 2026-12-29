@@ -66,10 +66,11 @@ async def list_users(
     is_active: bool | None = Query(default=None),
     page: int = Query(default=1, ge=1, le=10000),
     page_size: int = Query(default=20, ge=1, le=100),
-    _ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
     service: GovernanceService = Depends(get_governance_service),
 ) -> GovernanceUserListResponse:
     return await service.list_users(
+        tenant_id=ctx.effective_tenant_id,
         keyword=keyword,
         role_name=role,
         is_active=is_active,
@@ -109,18 +110,18 @@ async def reset_user_password(
 
 @router.get("/roles", response_model=GovernanceRoleListResponse)
 async def list_roles(
-    _ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
     service: GovernanceService = Depends(get_governance_service),
 ) -> GovernanceRoleListResponse:
-    return await service.list_roles()
+    return await service.list_roles(actor=ctx)
 
 
 @router.get("/options", response_model=GovernanceOptionsResponse)
 async def get_governance_options(
-    _ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
     service: GovernanceService = Depends(get_governance_service),
 ) -> GovernanceOptionsResponse:
-    return await service.get_options()
+    return await service.get_options(tenant_id=ctx.effective_tenant_id)
 
 
 # ---------------------------------------------------------------------------
@@ -131,10 +132,11 @@ async def list_domain_permissions(
     domain_id: uuid.UUID | None = Query(default=None),
     subject_type: str | None = Query(default=None),
     subject_id: uuid.UUID | None = Query(default=None),
-    _ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
     service: GovernanceService = Depends(get_governance_service),
 ) -> DomainPermissionListResponse:
     return await service.list_domain_permissions(
+        tenant_id=ctx.effective_tenant_id,
         domain_id=domain_id,
         subject_type=subject_type,
         subject_id=subject_id,
@@ -144,28 +146,28 @@ async def list_domain_permissions(
 @router.put("/domain-permissions", response_model=DomainPermissionListResponse)
 async def batch_put_domain_permissions(
     payload: DomainPermissionBatchPutRequest,
-    _ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
     service: GovernanceService = Depends(get_governance_service),
 ) -> DomainPermissionListResponse:
-    return await service.batch_upsert_domain_permissions(payload)
+    return await service.batch_upsert_domain_permissions(payload, tenant_id=ctx.effective_tenant_id)
 
 
 @router.post("/domain-permissions", response_model=DomainPermissionItem)
 async def upsert_domain_permission(
     payload: DomainPermissionUpsertRequest,
-    _ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
     service: GovernanceService = Depends(get_governance_service),
 ) -> DomainPermissionItem:
-    return await service.upsert_domain_permission(payload)
+    return await service.upsert_domain_permission(payload, tenant_id=ctx.effective_tenant_id)
 
 
 @router.delete("/domain-permissions/{permission_id}", response_model=DeleteGovernanceResponse)
 async def delete_domain_permission(
     permission_id: uuid.UUID,
-    _ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
     service: GovernanceService = Depends(get_governance_service),
 ) -> DeleteGovernanceResponse:
-    await service.delete_domain_permission(permission_id)
+    await service.delete_domain_permission(permission_id, tenant_id=ctx.effective_tenant_id)
     return DeleteGovernanceResponse(id=permission_id)
 
 
@@ -176,38 +178,40 @@ async def delete_domain_permission(
 async def list_rls_policies(
     dataset_id: uuid.UUID | None = Query(default=None),
     is_active: bool | None = Query(default=None),
-    _ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
     service: GovernanceService = Depends(get_governance_service),
 ) -> RLSPolicyListResponse:
-    return await service.list_rls_policies(dataset_id=dataset_id, is_active=is_active)
+    return await service.list_rls_policies(
+        tenant_id=ctx.effective_tenant_id, dataset_id=dataset_id, is_active=is_active
+    )
 
 
 @router.post("/rls-policies", response_model=RLSPolicyItem, status_code=status.HTTP_201_CREATED)
 async def create_rls_policy(
     payload: RLSPolicyCreate,
-    _ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
     service: GovernanceService = Depends(get_governance_service),
 ) -> RLSPolicyItem:
-    return await service.create_rls_policy(payload)
+    return await service.create_rls_policy(payload, tenant_id=ctx.effective_tenant_id)
 
 
 @router.patch("/rls-policies/{policy_id}", response_model=RLSPolicyItem)
 async def update_rls_policy(
     policy_id: uuid.UUID,
     payload: RLSPolicyUpdate,
-    _ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
     service: GovernanceService = Depends(get_governance_service),
 ) -> RLSPolicyItem:
-    return await service.update_rls_policy(policy_id, payload)
+    return await service.update_rls_policy(policy_id, payload, tenant_id=ctx.effective_tenant_id)
 
 
 @router.delete("/rls-policies/{policy_id}", response_model=DeleteGovernanceResponse)
 async def delete_rls_policy(
     policy_id: uuid.UUID,
-    _ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
     service: GovernanceService = Depends(get_governance_service),
 ) -> DeleteGovernanceResponse:
-    await service.delete_rls_policy(policy_id)
+    await service.delete_rls_policy(policy_id, tenant_id=ctx.effective_tenant_id)
     return DeleteGovernanceResponse(id=policy_id)
 
 
@@ -218,38 +222,40 @@ async def delete_rls_policy(
 async def list_cls_policies(
     dataset_id: uuid.UUID | None = Query(default=None),
     is_active: bool | None = Query(default=None),
-    _ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
     service: GovernanceService = Depends(get_governance_service),
 ) -> CLSPolicyListResponse:
-    return await service.list_cls_policies(dataset_id=dataset_id, is_active=is_active)
+    return await service.list_cls_policies(
+        tenant_id=ctx.effective_tenant_id, dataset_id=dataset_id, is_active=is_active
+    )
 
 
 @router.post("/cls-policies", response_model=CLSPolicyItem, status_code=status.HTTP_201_CREATED)
 async def create_cls_policy(
     payload: CLSPolicyCreate,
-    _ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
     service: GovernanceService = Depends(get_governance_service),
 ) -> CLSPolicyItem:
-    return await service.create_cls_policy(payload)
+    return await service.create_cls_policy(payload, tenant_id=ctx.effective_tenant_id)
 
 
 @router.patch("/cls-policies/{policy_id}", response_model=CLSPolicyItem)
 async def update_cls_policy(
     policy_id: uuid.UUID,
     payload: CLSPolicyUpdate,
-    _ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
     service: GovernanceService = Depends(get_governance_service),
 ) -> CLSPolicyItem:
-    return await service.update_cls_policy(policy_id, payload)
+    return await service.update_cls_policy(policy_id, payload, tenant_id=ctx.effective_tenant_id)
 
 
 @router.delete("/cls-policies/{policy_id}", response_model=DeleteGovernanceResponse)
 async def delete_cls_policy(
     policy_id: uuid.UUID,
-    _ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
     service: GovernanceService = Depends(get_governance_service),
 ) -> DeleteGovernanceResponse:
-    await service.delete_cls_policy(policy_id)
+    await service.delete_cls_policy(policy_id, tenant_id=ctx.effective_tenant_id)
     return DeleteGovernanceResponse(id=policy_id)
 
 
@@ -259,7 +265,7 @@ async def delete_cls_policy(
 @router.post("/preview-effective-access", response_model=EffectiveAccessPreviewResponse)
 async def preview_effective_access(
     payload: EffectiveAccessPreviewRequest,
-    _ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_roles("admin")),
     service: GovernanceService = Depends(get_governance_service),
 ) -> EffectiveAccessPreviewResponse:
-    return await service.preview_effective_access(payload)
+    return await service.preview_effective_access(payload, tenant_id=ctx.effective_tenant_id)

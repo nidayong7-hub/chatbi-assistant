@@ -36,6 +36,7 @@ from app.modules.datasources.schemas import (
     UpdateDatasourceRequest,
 )
 from app.modules.query_guard.contracts import UserSecurityContext
+from app.modules.tenants.service import enforce_tenant_quota
 
 
 def _aad_for(datasource_id: uuid.UUID) -> str:
@@ -85,7 +86,9 @@ def decrypt_credentials(
 
 
 def can_access_datasource(ds: DataSource, user_ctx: UserSecurityContext) -> bool:
-    """Enforce ownership isolation for user-scoped DuckDB sandboxes (fail-closed)."""
+    """Enforce tenant + ownership isolation for user-scoped DuckDB sandboxes (fail-closed)."""
+    if ds.tenant_id != user_ctx.effective_tenant_id:
+        return False
     meta = ds.connection_meta_json or {}
     owner_id = meta.get("owner_id")
     if ds.engine_type.lower() == "duckdb":
@@ -175,7 +178,10 @@ class DatasourceService:
         *,
         active_only: bool = True,
     ) -> list[DatasourceItemResponse]:
-        items = await self._repo.list_all(active_only=active_only)
+        items = await self._repo.list_all(
+            tenant_id=user_ctx.effective_tenant_id,
+            active_only=active_only,
+        )
         return [to_datasource_item(ds) for ds in items if can_access_datasource(ds, user_ctx)]
 
     async def get_datasource_orm(
@@ -185,7 +191,7 @@ class DatasourceService:
         *,
         require_active: bool = False,
     ) -> DataSource:
-        ds = await self._repo.get_by_id(datasource_id)
+        ds = await self._repo.get_by_id(datasource_id, tenant_id=user_ctx.effective_tenant_id)
         if ds is None:
             raise NotFoundError("Datasource not found", code="DATASOURCE_NOT_FOUND")
         if not can_access_datasource(ds, user_ctx):
@@ -370,7 +376,15 @@ class DatasourceService:
                 "DuckDB sandboxes must be created via /api/v1/files/upload",
                 code="DUCKDB_CREATE_FORBIDDEN",
             )
-        existing = await self._repo.get_by_name(payload.name.strip())
+        tenant_id = user_ctx.effective_tenant_id
+        current_ds_count = await self._repo.count_non_sandbox(tenant_id)
+        await enforce_tenant_quota(
+            self._repo.session,
+            tenant_id=tenant_id,
+            quota_key="max_datasources",
+            current_count=current_ds_count,
+        )
+        existing = await self._repo.get_by_name(payload.name.strip(), tenant_id=tenant_id)
         if existing is not None:
             raise ConflictError(
                 f"Datasource name '{payload.name.strip()}' already exists",
@@ -421,6 +435,7 @@ class DatasourceService:
 
         ds = DataSource(
             id=ds_id,
+            tenant_id=tenant_id,
             name=payload.name.strip(),
             engine_type=canonical,
             description=payload.description.strip(),
@@ -461,7 +476,7 @@ class DatasourceService:
         if payload.name is not None:
             new_name = payload.name.strip()
             if new_name != ds.name:
-                dup = await self._repo.get_by_name(new_name)
+                dup = await self._repo.get_by_name(new_name, tenant_id=user_ctx.effective_tenant_id)
                 if dup is not None and dup.id != ds.id:
                     raise ConflictError(
                         f"Datasource name '{new_name}' already exists",

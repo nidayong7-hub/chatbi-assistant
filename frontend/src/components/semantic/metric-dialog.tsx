@@ -10,7 +10,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog-sheet";
 import { api, getSessionEpoch, isAbortError, USE_MOCK } from "@/lib/api";
-import { formatSafeErrorForUser } from "@/lib/authz";
+import { formatSafeErrorForUser, isAdminUser } from "@/lib/authz";
 import type {
   Aggregate,
   MetricDataset,
@@ -550,7 +550,7 @@ export function MetricDialog({
               />
               禁止指标出网
             </label>
-            {!metric && !USE_MOCK && user?.roles.includes("admin") && (
+            {!metric && !USE_MOCK && isAdminUser(user) && (
               <label className="flex items-center gap-2">
                 <input
                   type="checkbox"

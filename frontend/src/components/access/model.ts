@@ -12,14 +12,18 @@ export const opName = (s: string) =>
   operations[s] ??
   (
     {
+      "platform:manage_tenants": "租户管理",
       "governance:manage": "系统管理",
       "datasources:manage": "数据源管理",
       "semantic:manage": "语义管理",
       "semantic:edit_authorized": "授权域编辑",
+      "explorer:browse_raw": "原始表浏览",
+      "chat:unmodeled_query": "冷启动问数",
     } as Record<string, string>
   )[s] ??
   s;
-export const roleName = (r: string) => (r === "admin" ? "系统管理员" : r);
+export const roleName = (r: string) =>
+  r === "super_admin" ? "平台超管" : r === "admin" ? "租户管理员" : r;
 export const levels = { allow: "明文", mask_partial: "脱敏", deny: "隐藏" };
 export type Level = keyof typeof levels;
 export const sources = {

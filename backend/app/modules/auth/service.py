@@ -11,7 +11,7 @@ from typing import Any, Literal
 from sqlalchemy import select
 
 from app.core.config import Settings
-from app.core.errors import BadRequestError, UnauthorizedError
+from app.core.errors import BadRequestError, ForbiddenError, NotFoundError, UnauthorizedError
 from app.core.security import (
     create_access_token,
     decode_access_token,
@@ -24,6 +24,7 @@ from app.core.security import (
 from app.db.models import Domain
 from app.db.models.auth import User
 from app.db.models.governance import CLSPolicy, RLSPolicy
+from app.db.models.tenant import Tenant
 from app.modules.access.engine import build_context, merge_protections, operations, rules_for
 from app.modules.access.models import Config
 from app.modules.auth.repository import AuthRepository
@@ -35,7 +36,7 @@ from app.modules.auth.schemas import (
     TokenResponse,
     UserProfile,
 )
-from app.modules.query_guard.contracts import UserSecurityContext
+from app.modules.query_guard.contracts import CLSRule, UserSecurityContext
 
 logger = logging.getLogger("app.auth")
 
@@ -78,6 +79,16 @@ def compute_role_capabilities(roles: list[str] | tuple[str, ...]) -> list[str]:
     return sorted({op for role in roles for op in operations(Config(), role)})
 
 
+def _bypass_matches(ctx: UserSecurityContext, bypass_roles_raw: list[Any]) -> bool:
+    lower_set = {str(r).lower() for r in bypass_roles_raw if r is not None}
+    if not lower_set:
+        return False
+    lower_roles = [r.lower() for r in ctx.roles]
+    if ctx.is_super_admin and "admin" in lower_set:
+        return True
+    return any(r in lower_set for r in lower_roles)
+
+
 class AuthService:
     """Handles password login, refresh token rotation, logout, and security context building."""
 
@@ -85,16 +96,37 @@ class AuthService:
         self._repo = repo
         self._settings = settings
 
+    async def _require_active_tenant(self, tenant_id: uuid.UUID) -> Tenant:
+        tenant = await self._repo.get_tenant_by_id(tenant_id)
+        if tenant is None or tenant.status != "active":
+            raise ForbiddenError(
+                "Tenant is suspended or inactive",
+                code="TENANT_SUSPENDED",
+            )
+        return tenant
+
     @staticmethod
     def _to_profile(
         user: User,
+        tenant: Tenant,
         roles: list[str],
         *,
+        acting_tenant: Tenant | None = None,
         allowed_domain_ids: list[uuid.UUID] | None = None,
         allowed_domain_codes: list[str] | None = None,
     ) -> UserProfile:
+        role_set = {r.lower() for r in roles}
+        is_delegated = acting_tenant is not None and acting_tenant.id != tenant.id
         return UserProfile(
             id=user.id,
+            tenant_id=tenant.id,
+            tenant_code=tenant.code,
+            tenant_name=tenant.name,
+            tenant_status=tenant.status,
+            acting_tenant_id=acting_tenant.id if is_delegated and acting_tenant else None,
+            acting_tenant_code=acting_tenant.code if is_delegated and acting_tenant else None,
+            acting_tenant_name=acting_tenant.name if is_delegated and acting_tenant else None,
+            is_super_admin="super_admin" in role_set,
             email=user.email,
             username=user.username,
             display_name=user.display_name,
@@ -107,13 +139,38 @@ class AuthService:
             last_login_at=user.last_login_at,
         )
 
-    async def _build_profile(self, user: User, roles: list[str]) -> UserProfile:
-        ctx = await self.security_context(user.id)
+    async def _build_profile(
+        self,
+        user: User,
+        tenant: Tenant,
+        roles: list[str],
+        *,
+        effective_tenant_id: uuid.UUID | None = None,
+    ) -> UserProfile:
+        requested = (
+            effective_tenant_id
+            if effective_tenant_id is not None and effective_tenant_id != tenant.id
+            else None
+        )
+        ctx = await self.security_context(user.id, requested_tenant_id=requested)
+        scope_tenant_id = ctx.effective_tenant_id
+        acting_tenant = tenant
+        if scope_tenant_id != tenant.id:
+            target = await self._repo.get_tenant_by_id(scope_tenant_id)
+            if target is not None:
+                acting_tenant = target
         codes = await self._repo.get_allowed_domain_codes(
-            is_admin=False, allowed_domain_ids=ctx.allowed_domain_ids
+            tenant_id=scope_tenant_id,
+            is_admin=False,
+            allowed_domain_ids=ctx.allowed_domain_ids,
         )
         profile = self._to_profile(
-            user, roles, allowed_domain_ids=ctx.allowed_domain_ids, allowed_domain_codes=codes
+            user,
+            tenant,
+            roles,
+            acting_tenant=acting_tenant,
+            allowed_domain_ids=ctx.allowed_domain_ids,
+            allowed_domain_codes=codes,
         )
         profile.capabilities = ctx.capabilities or []
         profile.access_revision = ctx.revision
@@ -121,12 +178,18 @@ class AuthService:
         profile.properties = ctx.properties
         return profile
 
-    async def _issue_session(self, user: User, roles: list[str]) -> AuthSessionResult:
+    async def _issue_session(
+        self,
+        user: User,
+        tenant: Tenant,
+        roles: list[str],
+    ) -> AuthSessionResult:
         raw_refresh = generate_refresh_token()
         refresh_expires_at = datetime.now(tz=UTC) + timedelta(
             days=self._settings.refresh_token_expire_days
         )
         refresh_record = await self._repo.save_refresh_token(
+            tenant_id=tenant.id,
             user_id=user.id,
             token_hash=hash_refresh_token(raw_refresh),
             expires_at=refresh_expires_at,
@@ -138,8 +201,9 @@ class AuthService:
             algorithm=self._settings.jwt_algorithm,
             expires_minutes=self._settings.access_token_expire_minutes,
             sid=refresh_record.id,
+            tenant_id=tenant.id,
         )
-        profile = await self._build_profile(user, roles)
+        profile = await self._build_profile(user, tenant, roles)
         return AuthSessionResult(
             response=TokenResponse(
                 access_token=access_token,
@@ -159,15 +223,20 @@ class AuthService:
             logger.warning("Inactive user login attempt", extra={"user_id": str(user.id)})
             raise UnauthorizedError("Account is disabled", code="ACCOUNT_DISABLED")
 
+        tenant = await self._require_active_tenant(user.tenant_id)
+
         if password_needs_rehash(user.password_hash):
             user.password_hash = hash_password(password)
 
         await self._repo.update_last_login(user, datetime.now(tz=UTC))
         roles = await self._repo.get_user_roles(user.id)
-        session_result = await self._issue_session(user, roles)
+        session_result = await self._issue_session(user, tenant, roles)
         await self._repo.commit()
 
-        logger.info("User logged in", extra={"user_id": str(user.id), "roles": roles})
+        logger.info(
+            "User logged in",
+            extra={"user_id": str(user.id), "tenant_id": str(tenant.id), "roles": roles},
+        )
         return session_result
 
     async def refresh(self, *, raw_refresh_token: str | None) -> AuthSessionResult:
@@ -201,8 +270,14 @@ class AuthService:
             await self._repo.commit()
             raise UnauthorizedError("User is inactive or missing", code="ACCOUNT_DISABLED")
 
+        tenant = await self._repo.get_tenant_by_id(user.tenant_id)
+        if tenant is None or tenant.status != "active":
+            await self._repo.revoke_refresh_token(stored)
+            await self._repo.commit()
+            raise ForbiddenError("Tenant is suspended or inactive", code="TENANT_SUSPENDED")
+
         roles = await self._repo.get_user_roles(user.id)
-        new_session = await self._issue_session(user, roles)
+        new_session = await self._issue_session(user, tenant, roles)
         await self._repo.revoke_refresh_token(
             stored,
             replaced_by_hash=hash_refresh_token(new_session.refresh_token),
@@ -219,23 +294,49 @@ class AuthService:
             await self._repo.revoke_refresh_token(stored)
             await self._repo.commit()
 
-    async def authenticate_access_token(self, access_token: str) -> UserSecurityContext:
+    async def authenticate_access_token(
+        self,
+        access_token: str,
+        *,
+        requested_tenant_id: uuid.UUID | None = None,
+    ) -> UserSecurityContext:
         claims = decode_access_token(
             access_token,
             secret_key=self._settings.jwt_secret_key,
             algorithm=self._settings.jwt_algorithm,
         )
-        return await self.security_context(claims.user_id, sid=claims.sid)
+        return await self.security_context(
+            claims.user_id,
+            sid=claims.sid,
+            token_tenant_id=claims.tenant_id,
+            requested_tenant_id=requested_tenant_id,
+        )
 
     async def security_context(
         self,
         user_id: uuid.UUID,
         *,
         sid: uuid.UUID | None = None,
+        token_tenant_id: uuid.UUID | None = None,
+        requested_tenant_id: uuid.UUID | None = None,
     ) -> UserSecurityContext:
         user = await self._repo.get_user_by_id(user_id)
         if user is None or not user.is_active:
             raise UnauthorizedError("User is inactive or missing", code="ACCOUNT_DISABLED")
+        if token_tenant_id is not None and token_tenant_id != user.tenant_id:
+            logger.warning(
+                "Rejected JWT with mismatched tid claim",
+                extra={
+                    "user_id": str(user.id),
+                    "token_tid": str(token_tenant_id),
+                    "user_tid": str(user.tenant_id),
+                },
+            )
+            raise UnauthorizedError(
+                "Access token tenant claim does not match account",
+                code="INVALID_TOKEN",
+            )
+        tenant = await self._require_active_tenant(user.tenant_id)
         if sid is not None:
             session_active = await self._repo.is_refresh_token_active(sid, user.id)
             if not session_active:
@@ -245,14 +346,61 @@ class AuthService:
                 )
         roles = await self._repo.get_user_roles(user.id)
         role_ids = await self._repo.get_user_role_ids(user.id)
-        allowed_domains = await self._repo.get_allowed_domain_ids(user.id, role_ids)
-        ctx = await build_context(self._repo.session, user, roles, allowed_domains)
+        role_set = {r.lower() for r in roles}
+        is_super = "super_admin" in role_set
+
+        acting_tenant = tenant
+        if requested_tenant_id is not None and requested_tenant_id != tenant.id:
+            if not is_super:
+                raise ForbiddenError(
+                    "Cross-tenant access is forbidden",
+                    code="CROSS_TENANT_FORBIDDEN",
+                )
+            target_tenant = await self._repo.get_tenant_by_id(requested_tenant_id)
+            if target_tenant is None:
+                raise NotFoundError("Target tenant not found", code="TENANT_NOT_FOUND")
+            if target_tenant.status != "active":
+                raise ForbiddenError(
+                    "Target tenant is suspended or archived",
+                    code="TENANT_SUSPENDED",
+                )
+            acting_tenant = target_tenant
+            logger.info(
+                "Super admin switched acting tenant context",
+                extra={
+                    "actor_user_id": str(user.id),
+                    "home_tenant_id": str(tenant.id),
+                    "home_tenant_code": tenant.code,
+                    "acting_tenant_id": str(acting_tenant.id),
+                    "acting_tenant_code": acting_tenant.code,
+                },
+            )
+
+        if is_super:
+            allowed_domains = await self._repo.get_all_active_domain_ids(tenant_id=acting_tenant.id)
+        else:
+            allowed_domains = await self._repo.get_allowed_domain_ids(
+                user.id,
+                role_ids,
+                tenant_id=acting_tenant.id,
+            )
+        ctx = await build_context(
+            self._repo.session,
+            user,
+            roles,
+            allowed_domains,
+            home_tenant=tenant,
+            acting_tenant=acting_tenant,
+        )
         # Include legacy policy content in the history/cache stamp as well. Old rows
         # can change independently of V2 (for example during an offline import).
         scopes = ctx.scopes or {}
         ids = list(scopes)
         for r in await self._repo.get_applicable_rls_policies(
-            dataset_ids=ids, user_id=user.id, role_ids=role_ids
+            tenant_id=acting_tenant.id,
+            dataset_ids=ids,
+            user_id=user.id,
+            role_ids=role_ids,
         ):
             scope = scopes[r.dataset_id]
             pred = r.predicate_json or {}
@@ -261,11 +409,14 @@ class AuthService:
             if (
                 key
                 and ctx.attributes_json.get(key) in (None, "", [])
-                and not set(pred.get("bypass_roles") or []).intersection(roles)
+                and not _bypass_matches(ctx, list(pred.get("bypass_roles") or []))
             ):
                 scope["missing"] = str(key)
         for c in await self._repo.get_applicable_cls_policies(
-            dataset_ids=ids, user_id=user.id, role_ids=role_ids
+            tenant_id=acting_tenant.id,
+            dataset_ids=ids,
+            user_id=user.id,
+            role_ids=role_ids,
         ):
             scopes[c.dataset_id].setdefault("legacy_cols", {})[str(c.id)] = [
                 c.column_name,
@@ -274,12 +425,23 @@ class AuthService:
             ]
         return ctx
 
-    async def get_profile(self, user_id: uuid.UUID) -> UserProfile:
+    async def get_profile(
+        self,
+        user_id: uuid.UUID,
+        *,
+        effective_tenant_id: uuid.UUID | None = None,
+    ) -> UserProfile:
         user = await self._repo.get_user_by_id(user_id)
         if user is None or not user.is_active:
             raise UnauthorizedError("User is inactive or missing", code="ACCOUNT_DISABLED")
+        tenant = await self._require_active_tenant(user.tenant_id)
         roles = await self._repo.get_user_roles(user.id)
-        return await self._build_profile(user, roles)
+        return await self._build_profile(
+            user,
+            tenant,
+            roles,
+            effective_tenant_id=effective_tenant_id,
+        )
 
     async def change_password(
         self,
@@ -291,6 +453,7 @@ class AuthService:
         user = await self._repo.get_user_by_id(user_id)
         if user is None or not user.is_active:
             raise UnauthorizedError("User is inactive or missing", code="ACCOUNT_DISABLED")
+        tenant = await self._require_active_tenant(user.tenant_id)
 
         if not verify_password(current_password, user.password_hash):
             logger.warning(
@@ -311,7 +474,7 @@ class AuthService:
         user.password_hash = hash_password(new_password)
         revoked_count = await self._repo.revoke_all_user_refresh_tokens(user.id)
         roles = await self._repo.get_user_roles(user.id)
-        new_session = await self._issue_session(user, roles)
+        new_session = await self._issue_session(user, tenant, roles)
         await self._repo.commit()
 
         logger.info(
@@ -320,34 +483,62 @@ class AuthService:
         )
         return new_session
 
-    async def get_my_permissions(self, user_id: uuid.UUID) -> MyPermissionsResponse:
+    async def get_my_permissions(
+        self,
+        user_id: uuid.UUID,
+        *,
+        effective_tenant_id: uuid.UUID | None = None,
+    ) -> MyPermissionsResponse:
         user = await self._repo.get_user_by_id(user_id)
         if user is None or not user.is_active:
             raise UnauthorizedError("User is inactive or missing", code="ACCOUNT_DISABLED")
+        home_tenant = await self._require_active_tenant(user.tenant_id)
+        requested = (
+            effective_tenant_id
+            if effective_tenant_id is not None and effective_tenant_id != home_tenant.id
+            else None
+        )
+        ctx = await self.security_context(user.id, requested_tenant_id=requested)
+        scope_tenant_id = ctx.effective_tenant_id
+        scope_tenant = home_tenant
+        if scope_tenant_id != home_tenant.id:
+            target = await self._repo.get_tenant_by_id(scope_tenant_id)
+            if target is not None:
+                scope_tenant = target
 
-        roles = await self._repo.get_user_roles(user.id)
+        roles = list(ctx.roles)
         role_ids = await self._repo.get_user_role_ids(user.id)
         role_set = {r.lower() for r in roles}
-        is_admin = "admin" in role_set
+        is_super = "super_admin" in role_set
+        is_admin = "admin" in role_set or is_super
         attrs = dict(user.attributes_json or {})
 
-        ctx = await self.security_context(user.id)
         dom_access_pairs = [
-            (d, "read")
+            (d, "admin" if is_super else "read")
             for d in await self._repo.session.scalars(
-                select(Domain).where(Domain.id.in_(ctx.allowed_domain_ids)).order_by(Domain.code)
+                select(Domain)
+                .where(
+                    Domain.tenant_id == scope_tenant.id,
+                    Domain.id.in_(ctx.allowed_domain_ids),
+                )
+                .order_by(Domain.code)
             )
-        ]
+        ] if ctx.allowed_domain_ids else []
         domain_ids = [d.id for d, _ in dom_access_pairs]
-        datasets = await self._repo.get_active_datasets_for_domains(domain_ids)
+        datasets = await self._repo.get_active_datasets_for_domains(
+            domain_ids,
+            tenant_id=scope_tenant.id,
+        )
         dataset_ids = [ds.id for ds in datasets]
 
         rls_policies = await self._repo.get_applicable_rls_policies(
+            tenant_id=scope_tenant.id,
             dataset_ids=dataset_ids,
             user_id=user.id,
             role_ids=role_ids,
         )
         cls_policies = await self._repo.get_applicable_cls_policies(
+            tenant_id=scope_tenant.id,
             dataset_ids=dataset_ids,
             user_id=user.id,
             role_ids=role_ids,
@@ -377,8 +568,8 @@ class AuthService:
 
             for rp in ds_rls:
                 pred = dict(rp.predicate_json or {})
-                bypass_roles = {str(r).lower() for r in (pred.get("bypass_roles") or [])}
-                if bypass_roles and (role_set & bypass_roles):
+                bypass_roles = list(pred.get("bypass_roles") or [])
+                if bypass_roles and _bypass_matches(ctx, bypass_roles):
                     any_bypassed = True
                     continue
 
@@ -418,10 +609,6 @@ class AuthService:
                 else:
                     summaries.append("未配置额外行级限制，按主题域授权范围访问")
 
-            # Merge CLS policies affecting THIS user by highest severity;
-            # never expose policy IDs, SQL templates, mask configs, or other roles/users.
-            from app.modules.query_guard.contracts import CLSRule
-
             legacy_cols = cls_by_ds.get(ds.id, [])
             protections: list[CLSPolicy | CLSRule] = [
                 *merge_protections(
@@ -440,7 +627,6 @@ class AuthService:
                 if prev is None or _CLS_SEVERITY[action] >= _CLS_SEVERITY[prev]:
                     eff_cls[col_key.lower()] = action
 
-            # Preserve canonical column casing from first matching rule
             col_casing: dict[str, str] = {}
             for protection in protections:
                 col_casing.setdefault(
@@ -501,11 +687,15 @@ class AuthService:
 
         return MyPermissionsResponse(
             user_id=user.id,
+            tenant_id=scope_tenant.id,
+            tenant_code=scope_tenant.code,
+            tenant_name=scope_tenant.name,
             username=user.username,
             display_name=user.display_name,
             email=user.email,
             roles=roles,
             is_admin=is_admin,
+            is_super_admin=is_super,
             attributes_json=attrs,
             capabilities=ctx.capabilities or [],
             organizations=ctx.organizations,

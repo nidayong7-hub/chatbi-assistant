@@ -23,6 +23,7 @@ DEV_TRACE_ROLES: frozenset[str] = frozenset(
         "engineer",
         "security_auditor",
         "auditor",
+        "super_admin",
         "superadmin",
         "owner",
     }
@@ -84,6 +85,8 @@ def _scrub_trace_payload(value: Any, *, _depth: int = 0) -> Any:
 
 def can_view_dev_trace(user_ctx: UserSecurityContext) -> bool:
     """Only privileged admin/dev/auditor roles receive SQL diffs, prompts, and raw errors."""
+    if user_ctx.is_super_admin:
+        return True
     return user_ctx.permits("trace:view_dev") and user_ctx.permits("trace:read")
 
 

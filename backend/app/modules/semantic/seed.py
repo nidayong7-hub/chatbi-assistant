@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.db.models.datasources import DataSource
+from app.db.models.tenant import DEFAULT_TENANT_ID
 from app.db.session import dispose_db, get_session_factory, init_db
 from app.modules.semantic.repository import SemanticRepository
 from app.modules.semantic.schemas import YamlImportSummary
@@ -282,21 +283,34 @@ business_rules:
 """
 
 
-async def ensure_demo_datasource(session: AsyncSession) -> DataSource:
+async def ensure_demo_datasource(
+    session: AsyncSession, *, tenant_id: uuid.UUID = DEFAULT_TENANT_ID
+) -> DataSource:
     """Return existing datasource or create a fail-closed inactive placeholder for demo seed."""
     existing = (
-        await session.execute(select(DataSource).where(DataSource.name == "演示销售分析库"))
+        await session.execute(
+            select(DataSource).where(
+                DataSource.tenant_id == tenant_id,
+                DataSource.name == "演示销售分析库",
+            )
+        )
     ).scalar_one_or_none()
     if existing is not None:
         return existing
 
     any_ds = (
-        await session.execute(select(DataSource).order_by(DataSource.created_at.asc()).limit(1))
+        await session.execute(
+            select(DataSource)
+            .where(DataSource.tenant_id == tenant_id)
+            .order_by(DataSource.created_at.asc())
+            .limit(1)
+        )
     ).scalar_one_or_none()
     if any_ds is not None:
         return any_ds
 
     placeholder = DataSource(
+        tenant_id=tenant_id,
         name="演示销售分析库",
         engine_type="postgresql",
         description="语义层演示种子占位数据源（未配置真实连接凭据，禁止直连查询）",
@@ -315,17 +329,19 @@ async def ensure_demo_datasource(session: AsyncSession) -> DataSource:
 async def seed_sales_demo_pack(
     session: AsyncSession,
     *,
+    tenant_id: uuid.UUID = DEFAULT_TENANT_ID,
     owner_id: uuid.UUID | None = None,
     datasource_id: uuid.UUID | None = None,
 ) -> YamlImportSummary:
     """Idempotently seed the built-in '销售分析域' semantic demo pack."""
     if datasource_id is None:
-        ds = await ensure_demo_datasource(session)
+        ds = await ensure_demo_datasource(session, tenant_id=tenant_id)
         datasource_id = ds.id
     repo = SemanticRepository(session)
     return await import_yaml_bundle(
         repo,
         SALES_DEMO_YAML,
+        tenant_id=tenant_id,
         owner_id=owner_id,
         default_datasource_id=datasource_id,
         dry_run=False,

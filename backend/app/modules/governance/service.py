@@ -6,11 +6,12 @@ import logging
 import uuid
 from typing import Any
 
-from app.core.errors import BadRequestError, ConflictError, NotFoundError
+from app.core.errors import BadRequestError, ConflictError, ForbiddenError, NotFoundError
 from app.core.security import hash_password
 from app.db.models.auth import User
 from app.db.models.governance import CLSPolicy, DomainPermission, RLSPolicy
 from app.db.models.semantic import Dataset
+from app.db.models.tenant import DEFAULT_TENANT_ID
 from app.modules.auth.service import compute_role_capabilities
 from app.modules.governance.repository import GovernanceRepository
 from app.modules.governance.schemas import (
@@ -53,6 +54,7 @@ from app.modules.query_guard import (
     UserSecurityContext,
     normalize_dialect,
 )
+from app.modules.tenants.service import enforce_tenant_quota
 
 logger = logging.getLogger("app.governance")
 
@@ -94,6 +96,7 @@ class GovernanceService:
     async def list_users(
         self,
         *,
+        tenant_id: uuid.UUID,
         keyword: str | None = None,
         role_name: str | None = None,
         is_active: bool | None = None,
@@ -101,6 +104,7 @@ class GovernanceService:
         page_size: int = 20,
     ) -> GovernanceUserListResponse:
         users, total = await self._repo.list_users(
+            tenant_id=tenant_id,
             keyword=keyword,
             role_name=role_name,
             is_active=is_active,
@@ -113,6 +117,7 @@ class GovernanceService:
         items = [
             GovernanceUserItem(
                 id=u.id,
+                tenant_id=u.tenant_id,
                 username=u.username,
                 email=u.email,
                 display_name=u.display_name,
@@ -134,6 +139,7 @@ class GovernanceService:
         sessions_map = await self._repo.get_active_session_counts([user.id])
         return GovernanceUserItem(
             id=user.id,
+            tenant_id=user.tenant_id,
             username=user.username,
             email=user.email,
             display_name=user.display_name,
@@ -153,6 +159,15 @@ class GovernanceService:
         *,
         actor: UserSecurityContext,
     ) -> GovernanceUserItem:
+        tenant_id = actor.effective_tenant_id
+        current_count = await self._repo.count_users(tenant_id)
+        await enforce_tenant_quota(
+            self._repo.session,
+            tenant_id=tenant_id,
+            quota_key="max_users",
+            current_count=current_count,
+        )
+
         existing = await self._repo.get_user_by_username_or_email(payload.username, payload.email)
         if existing is not None:
             raise ConflictError(
@@ -167,8 +182,21 @@ class GovernanceService:
                 f"Unknown role(s): {', '.join(missing)}",
                 code="INVALID_ROLE",
             )
+        allow_platform_roles = (
+            actor.is_super_admin
+            and tenant_id == actor.tenant_id
+            and tenant_id == DEFAULT_TENANT_ID
+        )
+        if not allow_platform_roles and any(
+            r.scope == "platform" or r.name == "super_admin" for r in roles
+        ):
+            raise ForbiddenError(
+                "Platform-level roles cannot be assigned in this tenant context",
+                code="PLATFORM_ROLE_FORBIDDEN",
+            )
 
         user = User(
+            tenant_id=tenant_id,
             username=payload.username,
             email=payload.email,
             display_name=payload.display_name,
@@ -184,6 +212,7 @@ class GovernanceService:
             "Governance user created",
             extra={
                 "actor_id": str(actor.user_id),
+                "tenant_id": str(tenant_id),
                 "target_user_id": str(user.id),
                 "roles": [r.name for r in roles],
             },
@@ -197,18 +226,30 @@ class GovernanceService:
         *,
         actor: UserSecurityContext,
     ) -> GovernanceUserItem:
-        user = await self._repo.get_user_by_id(user_id)
+        tenant_id = actor.effective_tenant_id
+        user = await self._repo.get_user_by_id(user_id, tenant_id=tenant_id)
         if user is None:
             raise NotFoundError("User not found", code="USER_NOT_FOUND")
 
         roles_map = await self._repo.get_user_roles_map([user.id])
         current_role_names = sorted(rn for _, rn in roles_map.get(user.id, []))
+        if "super_admin" in current_role_names and not actor.is_super_admin:
+            raise ForbiddenError(
+                "Tenant administrators cannot modify a platform super_admin account",
+                code="PLATFORM_ROLE_FORBIDDEN",
+            )
         was_active_admin = user.is_active and ("admin" in current_role_names)
+        was_active_super_admin = user.is_active and ("super_admin" in current_role_names)
 
         next_is_active = user.is_active if payload.is_active is None else payload.is_active
         next_role_names = current_role_names
         next_role_ids: list[uuid.UUID] | None = None
 
+        allow_platform_roles = (
+            actor.is_super_admin
+            and tenant_id == actor.tenant_id
+            and tenant_id == DEFAULT_TENANT_ID
+        )
         if payload.roles is not None:
             role_objs = await self._repo.get_roles_by_names(payload.roles)
             found_names = {r.name.lower() for r in role_objs}
@@ -218,21 +259,39 @@ class GovernanceService:
                     f"Unknown role(s): {', '.join(missing)}",
                     code="INVALID_ROLE",
                 )
+            if not allow_platform_roles and any(
+                r.scope == "platform" or r.name == "super_admin" for r in role_objs
+            ):
+                raise ForbiddenError(
+                    "Platform-level roles cannot be assigned in this tenant context",
+                    code="PLATFORM_ROLE_FORBIDDEN",
+                )
             next_role_names = sorted(r.name for r in role_objs)
             next_role_ids = [r.id for r in role_objs]
 
         will_be_active_admin = next_is_active and ("admin" in next_role_names)
         if was_active_admin and not will_be_active_admin:
-            active_admin_count = await self._repo.count_active_admins()
+            active_admin_count = await self._repo.count_active_admins(tenant_id)
             if active_admin_count <= 1:
                 raise ConflictError(
                     "Cannot disable or demote the last active admin user",
                     code="LAST_ADMIN_PROTECTION",
                 )
 
+        will_be_active_super_admin = next_is_active and ("super_admin" in next_role_names)
+        if was_active_super_admin and not will_be_active_super_admin:
+            active_super_count = await self._repo.count_active_super_admins()
+            if active_super_count <= 1:
+                raise ConflictError(
+                    "Cannot disable or demote the last active super_admin user",
+                    code="LAST_SUPER_ADMIN_PROTECTION",
+                )
+
         if payload.email is not None and payload.email != user.email:
-            clash = await self._repo.get_user_by_username_or_email(user.username, payload.email)
-            if clash is not None and clash.id != user.id:
+            clash = await self._repo.get_user_by_email_excluding(
+                payload.email, exclude_user_id=user.id
+            )
+            if clash is not None:
                 raise ConflictError("Email is already in use", code="EMAIL_ALREADY_EXISTS")
             user.email = payload.email
 
@@ -264,6 +323,7 @@ class GovernanceService:
             "Governance user updated",
             extra={
                 "actor_id": str(actor.user_id),
+                "tenant_id": str(tenant_id),
                 "target_user_id": str(user.id),
                 "revoked_sessions": revoked,
             },
@@ -277,9 +337,17 @@ class GovernanceService:
         *,
         actor: UserSecurityContext,
     ) -> GovernanceResetPasswordResponse:
-        user = await self._repo.get_user_by_id(user_id)
+        tenant_id = actor.effective_tenant_id
+        user = await self._repo.get_user_by_id(user_id, tenant_id=tenant_id)
         if user is None:
             raise NotFoundError("User not found", code="USER_NOT_FOUND")
+        roles_map = await self._repo.get_user_roles_map([user.id])
+        target_roles = {rn for _, rn in roles_map.get(user.id, [])}
+        if "super_admin" in target_roles and not actor.is_super_admin:
+            raise ForbiddenError(
+                "Tenant administrators cannot reset a platform super_admin password",
+                code="PLATFORM_ROLE_FORBIDDEN",
+            )
         user.password_hash = hash_password(payload.new_password)
         revoked = await self._repo.revoke_all_user_sessions(user.id)
         await self._repo.commit()
@@ -287,20 +355,26 @@ class GovernanceService:
             "Governance user password reset",
             extra={
                 "actor_id": str(actor.user_id),
+                "tenant_id": str(tenant_id),
                 "target_user_id": str(user.id),
                 "revoked_sessions": revoked,
             },
         )
         return GovernanceResetPasswordResponse(user_id=user.id, sessions_revoked=revoked, ok=True)
 
-    async def list_roles(self) -> GovernanceRoleListResponse:
-        rows = await self._repo.list_roles_with_counts()
+    async def list_roles(self, *, actor: UserSecurityContext) -> GovernanceRoleListResponse:
+        include_platform = actor.is_super_admin and actor.effective_tenant_id == actor.tenant_id
+        rows = await self._repo.list_roles_with_counts(
+            tenant_id=actor.effective_tenant_id,
+            include_platform_roles=include_platform,
+        )
         return GovernanceRoleListResponse(
             items=[
                 GovernanceRoleItem(
                     id=role.id,
                     name=role.name,
                     description=role.description,
+                    scope=role.scope,
                     is_system=role.is_system,
                     member_count=cnt,
                     capabilities=compute_role_capabilities([role.name]),
@@ -309,9 +383,9 @@ class GovernanceService:
             ]
         )
 
-    async def get_options(self) -> GovernanceOptionsResponse:
-        domains = await self._repo.list_domains()
-        datasets = await self._repo.list_datasets_with_refs()
+    async def get_options(self, *, tenant_id: uuid.UUID) -> GovernanceOptionsResponse:
+        domains = await self._repo.list_domains(tenant_id=tenant_id)
+        datasets = await self._repo.list_datasets_with_refs(tenant_id=tenant_id)
         return GovernanceOptionsResponse(
             domains=[
                 GovernanceDomainOption(
@@ -353,6 +427,8 @@ class GovernanceService:
         self,
         subject_type: str,
         subject_id: uuid.UUID | None,
+        *,
+        tenant_id: uuid.UUID,
     ) -> None:
         if subject_type == "all":
             if subject_id is not None:
@@ -370,18 +446,18 @@ class GovernanceService:
             if await self._repo.get_role_by_id(subject_id) is None:
                 raise NotFoundError("Target role not found", code="ROLE_NOT_FOUND")
         elif subject_type == "user":
-            if await self._repo.get_user_by_id(subject_id) is None:
+            if await self._repo.get_user_by_id(subject_id, tenant_id=tenant_id) is None:
                 raise NotFoundError("Target user not found", code="USER_NOT_FOUND")
         else:
             raise BadRequestError("Unsupported subject_type", code="INVALID_SUBJECT")
 
     async def _subject_names(
-        self, rows: list[tuple[str, uuid.UUID | None]]
+        self, rows: list[tuple[str, uuid.UUID | None]], *, tenant_id: uuid.UUID
     ) -> dict[tuple[str, uuid.UUID | None], str]:
         role_ids = {sid for st, sid in rows if st == "role" and sid is not None}
         user_ids = {sid for st, sid in rows if st == "user" and sid is not None}
         roles = await self._repo.get_roles_map(role_ids)
-        users = await self._repo.get_users_map(user_ids)
+        users = await self._repo.get_users_map(user_ids, tenant_id=tenant_id)
         out: dict[tuple[str, uuid.UUID | None], str] = {}
         for st, sid in rows:
             if st == "all":
@@ -400,17 +476,21 @@ class GovernanceService:
     async def list_domain_permissions(
         self,
         *,
+        tenant_id: uuid.UUID,
         domain_id: uuid.UUID | None = None,
         subject_type: str | None = None,
         subject_id: uuid.UUID | None = None,
     ) -> DomainPermissionListResponse:
         rows = await self._repo.list_domain_permissions(
+            tenant_id=tenant_id,
             domain_id=domain_id,
             subject_type=subject_type,
             subject_id=subject_id,
         )
-        domains_map = await self._repo.get_domains_map()
-        names_map = await self._subject_names([(r.subject_type, r.subject_id) for r in rows])
+        domains_map = await self._repo.get_domains_map(tenant_id=tenant_id)
+        names_map = await self._subject_names(
+            [(r.subject_type, r.subject_id) for r in rows], tenant_id=tenant_id
+        )
         items: list[DomainPermissionItem] = []
         for r in rows:
             dom = domains_map.get(r.domain_id)
@@ -436,19 +516,23 @@ class GovernanceService:
     async def upsert_domain_permission(
         self,
         payload: DomainPermissionUpsertRequest,
+        *,
+        tenant_id: uuid.UUID,
     ) -> DomainPermissionItem:
-        dom = await self._repo.get_domain_by_id(payload.domain_id)
+        dom = await self._repo.get_domain_by_id(payload.domain_id, tenant_id=tenant_id)
         if dom is None:
             raise NotFoundError("Domain not found", code="DOMAIN_NOT_FOUND")
-        await self._validate_subject(payload.subject_type, payload.subject_id)
+        await self._validate_subject(payload.subject_type, payload.subject_id, tenant_id=tenant_id)
 
         existing = await self._repo.find_domain_permission(
+            tenant_id=tenant_id,
             domain_id=payload.domain_id,
             subject_type=payload.subject_type,
             subject_id=payload.subject_id,
         )
         if existing is None:
             existing = DomainPermission(
+                tenant_id=tenant_id,
                 domain_id=payload.domain_id,
                 subject_type=payload.subject_type,
                 subject_id=payload.subject_id,
@@ -461,7 +545,9 @@ class GovernanceService:
             existing.is_active = payload.is_active
 
         await self._repo.commit()
-        names_map = await self._subject_names([(existing.subject_type, existing.subject_id)])
+        names_map = await self._subject_names(
+            [(existing.subject_type, existing.subject_id)], tenant_id=tenant_id
+        )
         return DomainPermissionItem(
             id=existing.id,
             domain_id=existing.domain_id,
@@ -481,13 +567,16 @@ class GovernanceService:
     async def batch_upsert_domain_permissions(
         self,
         payload: DomainPermissionBatchPutRequest,
+        *,
+        tenant_id: uuid.UUID,
     ) -> DomainPermissionListResponse:
         for item in payload.items:
-            dom = await self._repo.get_domain_by_id(item.domain_id)
+            dom = await self._repo.get_domain_by_id(item.domain_id, tenant_id=tenant_id)
             if dom is None:
                 raise NotFoundError("Domain not found", code="DOMAIN_NOT_FOUND")
-            await self._validate_subject(item.subject_type, item.subject_id)
+            await self._validate_subject(item.subject_type, item.subject_id, tenant_id=tenant_id)
             existing = await self._repo.find_domain_permission(
+                tenant_id=tenant_id,
                 domain_id=item.domain_id,
                 subject_type=item.subject_type,
                 subject_id=item.subject_id,
@@ -495,6 +584,7 @@ class GovernanceService:
             if existing is None:
                 await self._repo.add(
                     DomainPermission(
+                        tenant_id=tenant_id,
                         domain_id=item.domain_id,
                         subject_type=item.subject_type,
                         subject_id=item.subject_id,
@@ -506,10 +596,10 @@ class GovernanceService:
                 existing.permission = item.permission
                 existing.is_active = item.is_active
         await self._repo.commit()
-        return await self.list_domain_permissions()
+        return await self.list_domain_permissions(tenant_id=tenant_id)
 
-    async def delete_domain_permission(self, perm_id: uuid.UUID) -> None:
-        perm = await self._repo.get_domain_permission_by_id(perm_id)
+    async def delete_domain_permission(self, perm_id: uuid.UUID, *, tenant_id: uuid.UUID) -> None:
+        perm = await self._repo.get_domain_permission_by_id(perm_id, tenant_id=tenant_id)
         if perm is None:
             raise NotFoundError("Domain permission not found", code="PERMISSION_NOT_FOUND")
         await self._repo.delete(perm)
@@ -521,12 +611,20 @@ class GovernanceService:
     async def list_rls_policies(
         self,
         *,
+        tenant_id: uuid.UUID,
         dataset_id: uuid.UUID | None = None,
         is_active: bool | None = None,
     ) -> RLSPolicyListResponse:
-        rows = await self._repo.list_rls_policies(dataset_id=dataset_id, is_active=is_active)
-        ds_triples = {ds.id: (ds, dom) for ds, dom, _ in await self._repo.list_datasets_with_refs()}
-        names_map = await self._subject_names([(r.subject_type, r.subject_id) for r in rows])
+        rows = await self._repo.list_rls_policies(
+            tenant_id=tenant_id, dataset_id=dataset_id, is_active=is_active
+        )
+        ds_triples = {
+            ds.id: (ds, dom)
+            for ds, dom, _ in await self._repo.list_datasets_with_refs(tenant_id=tenant_id)
+        }
+        names_map = await self._subject_names(
+            [(r.subject_type, r.subject_id) for r in rows], tenant_id=tenant_id
+        )
         items: list[RLSPolicyItem] = []
         for r in rows:
             pair = ds_triples.get(r.dataset_id)
@@ -555,13 +653,16 @@ class GovernanceService:
             )
         return RLSPolicyListResponse(items=items)
 
-    async def create_rls_policy(self, payload: RLSPolicyCreate) -> RLSPolicyItem:
-        ds = await self._repo.get_dataset_by_id(payload.dataset_id)
+    async def create_rls_policy(
+        self, payload: RLSPolicyCreate, *, tenant_id: uuid.UUID
+    ) -> RLSPolicyItem:
+        ds = await self._repo.get_dataset_by_id(payload.dataset_id, tenant_id=tenant_id)
         if ds is None:
             raise NotFoundError("Dataset not found", code="DATASET_NOT_FOUND")
-        await self._validate_subject(payload.subject_type, payload.subject_id)
+        await self._validate_subject(payload.subject_type, payload.subject_id, tenant_id=tenant_id)
 
         policy = RLSPolicy(
+            tenant_id=tenant_id,
             dataset_id=payload.dataset_id,
             name=payload.name.strip(),
             description=payload.description.strip(),
@@ -573,8 +674,10 @@ class GovernanceService:
         )
         await self._repo.add(policy)
         await self._repo.commit()
-        dom = await self._repo.get_domain_by_id(ds.domain_id)
-        names_map = await self._subject_names([(policy.subject_type, policy.subject_id)])
+        dom = await self._repo.get_domain_by_id(ds.domain_id, tenant_id=tenant_id)
+        names_map = await self._subject_names(
+            [(policy.subject_type, policy.subject_id)], tenant_id=tenant_id
+        )
         return RLSPolicyItem(
             id=policy.id,
             dataset_id=policy.dataset_id,
@@ -595,9 +698,9 @@ class GovernanceService:
         )
 
     async def update_rls_policy(
-        self, policy_id: uuid.UUID, payload: RLSPolicyUpdate
+        self, policy_id: uuid.UUID, payload: RLSPolicyUpdate, *, tenant_id: uuid.UUID
     ) -> RLSPolicyItem:
-        policy = await self._repo.get_rls_policy_by_id(policy_id)
+        policy = await self._repo.get_rls_policy_by_id(policy_id, tenant_id=tenant_id)
         if policy is None:
             raise NotFoundError("RLS policy not found", code="POLICY_NOT_FOUND")
 
@@ -607,7 +710,7 @@ class GovernanceService:
             if next_type == "all"
             else (payload.subject_id if payload.subject_id is not None else policy.subject_id)
         )
-        await self._validate_subject(next_type, next_sid)
+        await self._validate_subject(next_type, next_sid, tenant_id=tenant_id)
 
         if payload.name is not None:
             policy.name = payload.name.strip()
@@ -623,9 +726,11 @@ class GovernanceService:
             policy.is_active = payload.is_active
 
         await self._repo.commit()
-        ds = await self._repo.get_dataset_by_id(policy.dataset_id)
-        dom = await self._repo.get_domain_by_id(ds.domain_id) if ds else None
-        names_map = await self._subject_names([(policy.subject_type, policy.subject_id)])
+        ds = await self._repo.get_dataset_by_id(policy.dataset_id, tenant_id=tenant_id)
+        dom = await self._repo.get_domain_by_id(ds.domain_id, tenant_id=tenant_id) if ds else None
+        names_map = await self._subject_names(
+            [(policy.subject_type, policy.subject_id)], tenant_id=tenant_id
+        )
         return RLSPolicyItem(
             id=policy.id,
             dataset_id=policy.dataset_id,
@@ -645,8 +750,8 @@ class GovernanceService:
             updated_at=policy.updated_at,
         )
 
-    async def delete_rls_policy(self, policy_id: uuid.UUID) -> None:
-        policy = await self._repo.get_rls_policy_by_id(policy_id)
+    async def delete_rls_policy(self, policy_id: uuid.UUID, *, tenant_id: uuid.UUID) -> None:
+        policy = await self._repo.get_rls_policy_by_id(policy_id, tenant_id=tenant_id)
         if policy is None:
             raise NotFoundError("RLS policy not found", code="POLICY_NOT_FOUND")
         await self._repo.delete(policy)
@@ -658,12 +763,20 @@ class GovernanceService:
     async def list_cls_policies(
         self,
         *,
+        tenant_id: uuid.UUID,
         dataset_id: uuid.UUID | None = None,
         is_active: bool | None = None,
     ) -> CLSPolicyListResponse:
-        rows = await self._repo.list_cls_policies(dataset_id=dataset_id, is_active=is_active)
-        ds_triples = {ds.id: (ds, dom) for ds, dom, _ in await self._repo.list_datasets_with_refs()}
-        names_map = await self._subject_names([(r.subject_type, r.subject_id) for r in rows])
+        rows = await self._repo.list_cls_policies(
+            tenant_id=tenant_id, dataset_id=dataset_id, is_active=is_active
+        )
+        ds_triples = {
+            ds.id: (ds, dom)
+            for ds, dom, _ in await self._repo.list_datasets_with_refs(tenant_id=tenant_id)
+        }
+        names_map = await self._subject_names(
+            [(r.subject_type, r.subject_id) for r in rows], tenant_id=tenant_id
+        )
         items: list[CLSPolicyItem] = []
         for r in rows:
             pair = ds_triples.get(r.dataset_id)
@@ -696,13 +809,16 @@ class GovernanceService:
             )
         return CLSPolicyListResponse(items=items)
 
-    async def create_cls_policy(self, payload: CLSPolicyCreate) -> CLSPolicyItem:
-        ds = await self._repo.get_dataset_by_id(payload.dataset_id)
+    async def create_cls_policy(
+        self, payload: CLSPolicyCreate, *, tenant_id: uuid.UUID
+    ) -> CLSPolicyItem:
+        ds = await self._repo.get_dataset_by_id(payload.dataset_id, tenant_id=tenant_id)
         if ds is None:
             raise NotFoundError("Dataset not found", code="DATASET_NOT_FOUND")
-        await self._validate_subject(payload.subject_type, payload.subject_id)
+        await self._validate_subject(payload.subject_type, payload.subject_id, tenant_id=tenant_id)
 
         policy = CLSPolicy(
+            tenant_id=tenant_id,
             dataset_id=payload.dataset_id,
             column_name=payload.column_name,
             subject_type=payload.subject_type,
@@ -715,8 +831,10 @@ class GovernanceService:
         )
         await self._repo.add(policy)
         await self._repo.commit()
-        dom = await self._repo.get_domain_by_id(ds.domain_id)
-        names_map = await self._subject_names([(policy.subject_type, policy.subject_id)])
+        dom = await self._repo.get_domain_by_id(ds.domain_id, tenant_id=tenant_id)
+        names_map = await self._subject_names(
+            [(policy.subject_type, policy.subject_id)], tenant_id=tenant_id
+        )
         return CLSPolicyItem(
             id=policy.id,
             dataset_id=policy.dataset_id,
@@ -736,9 +854,9 @@ class GovernanceService:
         )
 
     async def update_cls_policy(
-        self, policy_id: uuid.UUID, payload: CLSPolicyUpdate
+        self, policy_id: uuid.UUID, payload: CLSPolicyUpdate, *, tenant_id: uuid.UUID
     ) -> CLSPolicyItem:
-        policy = await self._repo.get_cls_policy_by_id(policy_id)
+        policy = await self._repo.get_cls_policy_by_id(policy_id, tenant_id=tenant_id)
         if policy is None:
             raise NotFoundError("CLS policy not found", code="POLICY_NOT_FOUND")
 
@@ -748,7 +866,7 @@ class GovernanceService:
             if next_type == "all"
             else (payload.subject_id if payload.subject_id is not None else policy.subject_id)
         )
-        await self._validate_subject(next_type, next_sid)
+        await self._validate_subject(next_type, next_sid, tenant_id=tenant_id)
 
         if payload.column_name is not None:
             policy.column_name = payload.column_name
@@ -764,9 +882,11 @@ class GovernanceService:
             policy.is_active = payload.is_active
 
         await self._repo.commit()
-        ds = await self._repo.get_dataset_by_id(policy.dataset_id)
-        dom = await self._repo.get_domain_by_id(ds.domain_id) if ds else None
-        names_map = await self._subject_names([(policy.subject_type, policy.subject_id)])
+        ds = await self._repo.get_dataset_by_id(policy.dataset_id, tenant_id=tenant_id)
+        dom = await self._repo.get_domain_by_id(ds.domain_id, tenant_id=tenant_id) if ds else None
+        names_map = await self._subject_names(
+            [(policy.subject_type, policy.subject_id)], tenant_id=tenant_id
+        )
         return CLSPolicyItem(
             id=policy.id,
             dataset_id=policy.dataset_id,
@@ -785,8 +905,8 @@ class GovernanceService:
             updated_at=policy.updated_at,
         )
 
-    async def delete_cls_policy(self, policy_id: uuid.UUID) -> None:
-        policy = await self._repo.get_cls_policy_by_id(policy_id)
+    async def delete_cls_policy(self, policy_id: uuid.UUID, *, tenant_id: uuid.UUID) -> None:
+        policy = await self._repo.get_cls_policy_by_id(policy_id, tenant_id=tenant_id)
         if policy is None:
             raise NotFoundError("CLS policy not found", code="POLICY_NOT_FOUND")
         await self._repo.delete(policy)
@@ -798,8 +918,10 @@ class GovernanceService:
     async def preview_effective_access(
         self,
         payload: EffectiveAccessPreviewRequest,
+        *,
+        tenant_id: uuid.UUID,
     ) -> EffectiveAccessPreviewResponse:
-        user = await self._repo.get_user_by_id(payload.user_id)
+        user = await self._repo.get_user_by_id(payload.user_id, tenant_id=tenant_id)
         if user is None:
             raise NotFoundError("Target user not found", code="USER_NOT_FOUND")
 
@@ -808,10 +930,12 @@ class GovernanceService:
         role_ids = [rid for rid, _ in role_pairs]
         role_id_set = set(role_ids)
         role_names = [rn for _, rn in role_pairs]
-        is_admin = "admin" in role_names
+        is_admin = "admin" in role_names or "super_admin" in role_names
 
-        domains = await self._repo.list_domains()
-        perm_map = await self._repo.get_user_effective_domains(user_id=user.id, role_ids=role_ids)
+        domains = await self._repo.list_domains(tenant_id=tenant_id)
+        perm_map = await self._repo.get_user_effective_domains(
+            tenant_id=tenant_id, user_id=user.id, role_ids=role_ids
+        )
         accessible_domains: list[EffectiveDomainAccessItem] = []
         allowed_domain_ids: list[uuid.UUID] = []
         for dom in domains:
@@ -833,6 +957,7 @@ class GovernanceService:
 
         user_ctx = UserSecurityContext(
             user_id=user.id,
+            tenant_id=user.tenant_id,
             username=user.username,
             email=user.email,
             roles=role_names,
@@ -842,11 +967,11 @@ class GovernanceService:
 
         dataset: Dataset | None = None
         if payload.dataset_id is not None:
-            dataset = await self._repo.get_dataset_by_id(payload.dataset_id)
+            dataset = await self._repo.get_dataset_by_id(payload.dataset_id, tenant_id=tenant_id)
             if dataset is None:
                 raise NotFoundError("Dataset not found", code="DATASET_NOT_FOUND")
         elif payload.domain_id is not None or payload.table_ref:
-            all_ds = await self._repo.list_datasets_with_refs()
+            all_ds = await self._repo.list_datasets_with_refs(tenant_id=tenant_id)
             norm_ref = (payload.table_ref or "").strip().strip('"`').lower()
             for ds, _, _ in all_ds:
                 if payload.domain_id is not None and ds.domain_id != payload.domain_id:
@@ -876,7 +1001,9 @@ class GovernanceService:
             )
 
         target_domain_accessible = is_admin or (dataset.domain_id in allowed_domain_ids)
-        datasource = await self._repo.get_datasource_by_id(dataset.datasource_id)
+        datasource = await self._repo.get_datasource_by_id(
+            dataset.datasource_id, tenant_id=tenant_id
+        )
         dialect = normalize_dialect(datasource.engine_type if datasource else "postgres")
         table_ref = (
             f"{dataset.source_schema}.{dataset.source_table}"
@@ -898,7 +1025,9 @@ class GovernanceService:
             return subject_type == "role" and subject_id is not None and subject_id in role_id_set
 
         # Gather RLS policies
-        all_rls = await self._repo.list_rls_policies(dataset_id=dataset.id, is_active=True)
+        all_rls = await self._repo.list_rls_policies(
+            tenant_id=tenant_id, dataset_id=dataset.id, is_active=True
+        )
         matched_rls_items: list[EffectiveRLSMatchItem] = []
         rls_rules: list[RLSPredicateRule] = []
         for r in all_rls:
@@ -944,7 +1073,9 @@ class GovernanceService:
             rls_rules.append(RLSPredicateRule(policy_name=r.name, predicate_json=pred))
 
         # Gather CLS policies & build per-column summary
-        all_cls = await self._repo.list_cls_policies(dataset_id=dataset.id, is_active=True)
+        all_cls = await self._repo.list_cls_policies(
+            tenant_id=tenant_id, dataset_id=dataset.id, is_active=True
+        )
         known_cols: list[str] = [
             str(c["name"]).strip()
             for c in (dataset.columns_json or [])

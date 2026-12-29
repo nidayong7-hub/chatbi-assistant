@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models.auth import RefreshToken, Role, User, UserRole
 from app.db.models.governance import CLSPolicy, DomainPermission, RLSPolicy
 from app.db.models.semantic import Dataset, Domain
+from app.db.models.tenant import Tenant
 
 
 class AuthRepository:
@@ -18,6 +19,11 @@ class AuthRepository:
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    async def get_tenant_by_id(self, tenant_id: uuid.UUID) -> Tenant | None:
+        stmt = select(Tenant).where(Tenant.id == tenant_id)
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
 
     async def get_user_by_id(self, user_id: uuid.UUID) -> User | None:
         stmt = select(User).where(User.id == user_id)
@@ -53,6 +59,8 @@ class AuthRepository:
         self,
         user_id: uuid.UUID,
         role_ids: list[uuid.UUID],
+        *,
+        tenant_id: uuid.UUID,
     ) -> list[uuid.UUID]:
         conditions = [
             (DomainPermission.subject_type == "user") & (DomainPermission.subject_id == user_id)
@@ -65,7 +73,13 @@ class AuthRepository:
             )
         stmt = (
             select(DomainPermission.domain_id)
-            .where(DomainPermission.is_active.is_(True))
+            .join(Domain, Domain.id == DomainPermission.domain_id)
+            .where(
+                DomainPermission.tenant_id == tenant_id,
+                Domain.tenant_id == tenant_id,
+                Domain.is_active.is_(True),
+                DomainPermission.is_active.is_(True),
+            )
             .where(or_(*conditions))
             .distinct()
         )
@@ -75,24 +89,37 @@ class AuthRepository:
     async def get_allowed_domain_codes(
         self,
         *,
+        tenant_id: uuid.UUID,
         is_admin: bool,
         allowed_domain_ids: list[uuid.UUID],
     ) -> list[str]:
         if is_admin:
-            stmt = select(Domain.code).where(Domain.is_active.is_(True)).order_by(Domain.code)
+            stmt = (
+                select(Domain.code)
+                .where(Domain.tenant_id == tenant_id, Domain.is_active.is_(True))
+                .order_by(Domain.code)
+            )
         elif not allowed_domain_ids:
             return []
         else:
             stmt = (
                 select(Domain.code)
-                .where(Domain.is_active.is_(True), Domain.id.in_(allowed_domain_ids))
+                .where(
+                    Domain.tenant_id == tenant_id,
+                    Domain.is_active.is_(True),
+                    Domain.id.in_(allowed_domain_ids),
+                )
                 .order_by(Domain.code)
             )
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
-    async def get_all_active_domain_ids(self) -> list[uuid.UUID]:
-        stmt = select(Domain.id).where(Domain.is_active.is_(True)).order_by(Domain.code)
+    async def get_all_active_domain_ids(self, *, tenant_id: uuid.UUID) -> list[uuid.UUID]:
+        stmt = (
+            select(Domain.id)
+            .where(Domain.tenant_id == tenant_id, Domain.is_active.is_(True))
+            .order_by(Domain.code)
+        )
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
@@ -121,11 +148,13 @@ class AuthRepository:
     async def save_refresh_token(
         self,
         *,
+        tenant_id: uuid.UUID,
         user_id: uuid.UUID,
         token_hash: str,
         expires_at: datetime,
     ) -> RefreshToken:
         record = RefreshToken(
+            tenant_id=tenant_id,
             user_id=user_id,
             token_hash=token_hash,
             expires_at=expires_at,
@@ -163,12 +192,17 @@ class AuthRepository:
     async def get_active_domains_with_access(
         self,
         *,
+        tenant_id: uuid.UUID,
         is_admin: bool,
         user_id: uuid.UUID,
         role_ids: list[uuid.UUID],
     ) -> list[tuple[Domain, str]]:
         """Return (Domain, access_level) strictly scoped to what the user may access."""
-        dom_stmt = select(Domain).where(Domain.is_active.is_(True)).order_by(Domain.code.asc())
+        dom_stmt = (
+            select(Domain)
+            .where(Domain.tenant_id == tenant_id, Domain.is_active.is_(True))
+            .order_by(Domain.code.asc())
+        )
         domains = list((await self._session.execute(dom_stmt)).scalars().all())
         if is_admin:
             return [(d, "admin") for d in domains]
@@ -183,6 +217,7 @@ class AuthRepository:
                 & (DomainPermission.subject_id.not_in(select(Role.id).where(Role.name == "admin")))
             )
         perm_stmt = select(DomainPermission.domain_id, DomainPermission.permission).where(
+            DomainPermission.tenant_id == tenant_id,
             DomainPermission.is_active.is_(True),
             or_(*clauses),
         )
@@ -198,12 +233,18 @@ class AuthRepository:
             if d.id in perm_map
         ]
 
-    async def get_active_datasets_for_domains(self, domain_ids: list[uuid.UUID]) -> list[Dataset]:
+    async def get_active_datasets_for_domains(
+        self, domain_ids: list[uuid.UUID], *, tenant_id: uuid.UUID
+    ) -> list[Dataset]:
         if not domain_ids:
             return []
         stmt = (
             select(Dataset)
-            .where(Dataset.is_active.is_(True), Dataset.domain_id.in_(domain_ids))
+            .where(
+                Dataset.tenant_id == tenant_id,
+                Dataset.is_active.is_(True),
+                Dataset.domain_id.in_(domain_ids),
+            )
             .order_by(Dataset.code.asc())
         )
         return list((await self._session.execute(stmt)).scalars().all())
@@ -211,6 +252,7 @@ class AuthRepository:
     async def get_applicable_rls_policies(
         self,
         *,
+        tenant_id: uuid.UUID,
         dataset_ids: list[uuid.UUID],
         user_id: uuid.UUID,
         role_ids: list[uuid.UUID],
@@ -228,6 +270,7 @@ class AuthRepository:
         stmt = (
             select(RLSPolicy)
             .where(
+                RLSPolicy.tenant_id == tenant_id,
                 RLSPolicy.is_active.is_(True),
                 RLSPolicy.dataset_id.in_(dataset_ids),
                 or_(*clauses),
@@ -239,6 +282,7 @@ class AuthRepository:
     async def get_applicable_cls_policies(
         self,
         *,
+        tenant_id: uuid.UUID,
         dataset_ids: list[uuid.UUID],
         user_id: uuid.UUID,
         role_ids: list[uuid.UUID],
@@ -256,6 +300,7 @@ class AuthRepository:
         stmt = (
             select(CLSPolicy)
             .where(
+                CLSPolicy.tenant_id == tenant_id,
                 CLSPolicy.is_active.is_(True),
                 CLSPolicy.dataset_id.in_(dataset_ids),
                 or_(*clauses),

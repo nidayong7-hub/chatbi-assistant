@@ -517,8 +517,9 @@ async def _load_profile_vector_scores(
     eligible_ids_by_type: dict[str, set[uuid.UUID]],
     for_external: bool,
     per_type_k: int,
+    tenant_id: uuid.UUID | None = None,
 ) -> dict[tuple[str, uuid.UUID], float]:
-    """Query strictly isolated SemanticEmbedding rows by (model, version, dim) & allowed IDs."""
+    """Query strictly isolated SemanticEmbedding rows by (tenant, model, version, dim) & IDs."""
     scores: dict[tuple[str, uuid.UUID], float] = {}
     if not q_vec or len(q_vec) != dimension:
         return scores
@@ -526,6 +527,7 @@ async def _load_profile_vector_scores(
     for etype, allowed_ids in eligible_ids_by_type.items():
         if not allowed_ids:
             continue
+        tenant_cond = (SemanticEmbedding.tenant_id == tenant_id,) if tenant_id is not None else ()
         if is_pg and has_pgvector:
             # Materialized CTE guarantees dimension filter runs before pgvector <=> operator
             scoped = (
@@ -535,6 +537,7 @@ async def _load_profile_vector_scores(
                     SemanticEmbedding.embedding,
                 )
                 .where(
+                    *tenant_cond,
                     SemanticEmbedding.model_name == model_name,
                     SemanticEmbedding.model_version == model_version,
                     SemanticEmbedding.dimension == dimension,
@@ -569,6 +572,7 @@ async def _load_profile_vector_scores(
                 SemanticEmbedding.entity_id,
                 SemanticEmbedding.embedding,
             ).where(
+                *tenant_cond,
                 SemanticEmbedding.model_name == model_name,
                 SemanticEmbedding.model_version == model_version,
                 SemanticEmbedding.dimension == dimension,
@@ -607,8 +611,10 @@ async def _count_ready_embeddings(
     dimension: int,
     eligible_ids_by_type: dict[str, set[uuid.UUID]],
     for_external: bool,
+    tenant_id: uuid.UUID | None = None,
 ) -> int:
     total = 0
+    tenant_cond = (SemanticEmbedding.tenant_id == tenant_id,) if tenant_id is not None else ()
     for etype, allowed_ids in eligible_ids_by_type.items():
         if not allowed_ids:
             continue
@@ -616,6 +622,7 @@ async def _count_ready_embeddings(
             select(func.count())
             .select_from(SemanticEmbedding)
             .where(
+                *tenant_cond,
                 SemanticEmbedding.model_name == model_name,
                 SemanticEmbedding.model_version == model_version,
                 SemanticEmbedding.dimension == dimension,
@@ -642,6 +649,7 @@ async def hybrid_search(
     req: SemanticSearchRequest,
     *,
     allowed_domain_ids: set[uuid.UUID] | None,
+    tenant_id: uuid.UUID | None = None,
     datasource_id: uuid.UUID | None = None,
     allowed_datasource_ids: set[uuid.UUID] | None = None,
     allowed_dataset_ids: set[uuid.UUID] | None = None,
@@ -722,8 +730,13 @@ async def hybrid_search(
 
     # 2. Pre-filter ALL authorized semantic assets strictly BEFORE scoring / vector calls
     t_prep = time.perf_counter()
-    domains = {d.id: d for d in (await session.execute(select(Domain))).scalars().all()}
-    datasets = {d.id: d for d in (await session.execute(select(Dataset))).scalars().all()}
+    dom_stmt = select(Domain)
+    ds_stmt = select(Dataset)
+    if tenant_id is not None:
+        dom_stmt = dom_stmt.where(Domain.tenant_id == tenant_id)
+        ds_stmt = ds_stmt.where(Dataset.tenant_id == tenant_id)
+    domains = {d.id: d for d in (await session.execute(dom_stmt)).scalars().all()}
+    datasets = {d.id: d for d in (await session.execute(ds_stmt)).scalars().all()}
 
     def _allowed_domain(did: uuid.UUID) -> bool:
         dom = domains.get(did)
@@ -813,11 +826,10 @@ async def hybrid_search(
             eligible_ids_by_type.setdefault("dataset", set()).add(ds.id)
 
     if "metric" in entity_types:
-        metrics = (
-            (await session.execute(select(Metric).where(Metric.is_active.is_(True))))
-            .scalars()
-            .all()
-        )
+        m_stmt = select(Metric).where(Metric.is_active.is_(True))
+        if tenant_id is not None:
+            m_stmt = m_stmt.where(Metric.tenant_id == tenant_id)
+        metrics = (await session.execute(m_stmt)).scalars().all()
         for m in metrics:
             if m.compute_mode == "python" and m.status != "certified":
                 _bump_stat(local_filter_stats, "uncertified_python_metric")
@@ -856,11 +868,10 @@ async def hybrid_search(
             eligible_ids_by_type.setdefault("metric", set()).add(m.id)
 
     if "dimension" in entity_types:
-        dims = (
-            (await session.execute(select(Dimension).where(Dimension.is_active.is_(True))))
-            .scalars()
-            .all()
-        )
+        d_stmt = select(Dimension).where(Dimension.is_active.is_(True))
+        if tenant_id is not None:
+            d_stmt = d_stmt.where(Dimension.tenant_id == tenant_id)
+        dims = (await session.execute(d_stmt)).scalars().all()
         for dim in dims:
             dim_ds = datasets.get(dim.dataset_id)
             if dim_ds is None or not _allowed_dataset(dim_ds):
@@ -908,11 +919,10 @@ async def hybrid_search(
             eligible_ids_by_type.setdefault("dimension", set()).add(dim.id)
 
     if "business_rule" in entity_types:
-        rules = (
-            (await session.execute(select(BusinessRule).where(BusinessRule.is_active.is_(True))))
-            .scalars()
-            .all()
-        )
+        r_stmt = select(BusinessRule).where(BusinessRule.is_active.is_(True))
+        if tenant_id is not None:
+            r_stmt = r_stmt.where(BusinessRule.tenant_id == tenant_id)
+        rules = (await session.execute(r_stmt)).scalars().all()
         for rule in rules:
             if not _allowed_domain(rule.domain_id):
                 continue
@@ -957,6 +967,8 @@ async def hybrid_search(
 
     if "golden_sql" in entity_types:
         g_stmt = select(GoldenSQL)
+        if tenant_id is not None:
+            g_stmt = g_stmt.where(GoldenSQL.tenant_id == tenant_id)
         if not req.include_unverified:
             g_stmt = g_stmt.where(GoldenSQL.is_verified.is_(True))
         golden_rows = (await session.execute(g_stmt)).scalars().all()
@@ -1004,15 +1016,10 @@ async def hybrid_search(
             eligible_ids_by_type.setdefault("golden_sql", set()).add(g.id)
 
     if "table_catalog" in entity_types:
-        cat_rows = (
-            (
-                await session.execute(
-                    select(TableCatalogEntry).where(TableCatalogEntry.is_active.is_(True))
-                )
-            )
-            .scalars()
-            .all()
-        )
+        cat_stmt = select(TableCatalogEntry).where(TableCatalogEntry.is_active.is_(True))
+        if tenant_id is not None:
+            cat_stmt = cat_stmt.where(TableCatalogEntry.tenant_id == tenant_id)
+        cat_rows = (await session.execute(cat_stmt)).scalars().all()
         for ce in cat_rows:
             if datasource_id is not None and ce.datasource_id != datasource_id:
                 _bump_stat(local_filter_stats, "datasource_mismatch")
@@ -1241,6 +1248,7 @@ async def hybrid_search(
                 dimension=prof.dimension,
                 eligible_ids_by_type=eligible_ids_by_type,
                 for_external=prof.is_external_endpoint,
+                tenant_id=tenant_id,
             )
             vec_coverage = round(ready_count / total_eligible, 4) if total_eligible > 0 else 0.0
             if ready_count == 0:
@@ -1274,6 +1282,7 @@ async def hybrid_search(
                         eligible_ids_by_type=eligible_ids_by_type,
                         for_external=prof.is_external_endpoint,
                         per_type_k=channel_k,
+                        tenant_id=tenant_id,
                     )
                     vec_active = True
                     vec_status = "used"

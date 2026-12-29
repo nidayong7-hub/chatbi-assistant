@@ -44,7 +44,7 @@ export function DomainPermsTab({
     role: GovernanceRoleItem,
     level: "none" | DomainPermissionLevel
   ) => {
-    if (role.name === "admin") return;
+    if (role.name === "admin" || role.name === "super_admin") return;
     if (USE_MOCK) {
       toast("演示模式已模拟更新主题域授权");
       return;
@@ -148,7 +148,7 @@ export function DomainPermsTab({
                       </div>
                     </td>
                     {roles.map((r) => {
-                      if (r.name === "admin") {
+                      if (r.name === "admin" || r.name === "super_admin") {
                         return (
                           <td key={r.id} className="px-3 py-2.5 text-center">
                             <TrustBadge variant="indigo">内置全权</TrustBadge>

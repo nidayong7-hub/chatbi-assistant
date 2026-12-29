@@ -165,7 +165,12 @@ class ExplorerService:
         self, ds: DataSource, tables: list[TableMeta]
     ) -> dict[str, list[Dataset]]:
         mark_ambiguous_names(tables, ((t.schema_name, t.table_name) for t in tables))
-        rows = await self._session.scalars(select(Dataset).where(Dataset.datasource_id == ds.id))
+        rows = await self._session.scalars(
+            select(Dataset).where(
+                Dataset.datasource_id == ds.id,
+                Dataset.tenant_id == ds.tenant_id,
+            )
+        )
         by_name: dict[str, list[Dataset]] = {}
         for dataset in rows:
             by_name.setdefault(dataset.source_table.casefold(), []).append(dataset)
@@ -629,6 +634,7 @@ class ExplorerService:
         except QueryGuardError as exc:
             gr_ms = max(0, int((time.perf_counter() - t_gr) * 1000))
             trace = QueryTrace(
+                tenant_id=user_ctx.effective_tenant_id,
                 access_stamp=user_ctx.stamp,
                 request_id=get_request_id(),
                 user_id=user_ctx.user_id,
@@ -685,6 +691,7 @@ class ExplorerService:
             )
             safe_err = f"Query failed ({type(exc).__name__})"
             trace = QueryTrace(
+                tenant_id=user_ctx.effective_tenant_id,
                 access_stamp=user_ctx.stamp,
                 request_id=get_request_id(),
                 user_id=user_ctx.user_id,
@@ -757,6 +764,7 @@ class ExplorerService:
             *guarded.warnings,
         ]
         trace = QueryTrace(
+            tenant_id=user_ctx.effective_tenant_id,
             access_stamp=user_ctx.stamp,
             request_id=get_request_id(),
             user_id=user_ctx.user_id,

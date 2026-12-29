@@ -5,10 +5,12 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   Activity,
-  LayoutDashboard,
+  ArrowLeftRight,
   BookOpen,
+  Building2,
   Database,
   FileSpreadsheet,
+  LayoutDashboard,
   Loader2,
   Lock,
   LogIn,
@@ -28,7 +30,7 @@ import {
   MetricQuickPopover,
 } from "@/components/shared/metric-quick-popover";
 import { USE_MOCK } from "@/lib/api";
-import { isAdminUser, isViewerOnlyUser } from "@/lib/authz";
+import { isAdminUser, isSuperAdminUser, isViewerOnlyUser } from "@/lib/authz";
 import { cn } from "@/lib/utils";
 
 interface NavItem {
@@ -46,6 +48,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     user,
     authStatus,
     canViewDevTrace,
+    activeTenant,
+    managedTenants,
+    switchActiveTenant,
     logout,
     datasources,
     metrics,
@@ -54,6 +59,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     goldenSqls,
     evalFeedbacks,
     openTraceDrawer,
+    toast,
   } = useApp();
 
   // Redirect unauthenticated users in LIVE mode to /login
@@ -85,7 +91,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const routeOps:Record<string,string>={
     "/":"chat:ask","/dashboards":"dashboard:read","/explorer":"explorer:read_registered",
     "/semantic":"semantic:read","/datasources":"datasources:manage","/uploads":"files:upload",
-    "/users":"governance:manage","/governance":"governance:manage","/evaluation":"trace:view_dev"
+    "/users":"governance:manage","/governance":"governance:manage","/evaluation":"trace:view_dev",
+    "/tenants":"platform:manage_tenants"
   };
   const visible=(path:string)=>USE_MOCK||!!user?.capabilities?.includes(routeOps[path]);
   const semanticTotal =
@@ -106,6 +113,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     },
   ];
 
+  const isSuperAdmin = isSuperAdminUser(user);
   const isAdmin = isAdminUser(user);
   const isViewerOnly = isViewerOnlyUser(user);
 
@@ -132,6 +140,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           { href: "/users", label: "用户与权限", icon: Users },
           { href: "/governance", label: "变更审计", icon: Lock },
         ]
+      : []),
+    ...(isSuperAdmin
+      ? [{ href: "/tenants", label: "租户管理", icon: Building2, badge: "SAAS" }]
       : []),
     ...(!isViewerOnly
       ? [
@@ -238,6 +249,65 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
 
         <div className="flex items-center gap-2">
+          {/* Tenant Context Pill / Super-Admin Switcher */}
+          {activeTenant &&
+            (isSuperAdmin && managedTenants.length > 0 ? (
+              <div
+                className={cn(
+                  "hidden items-center gap-1.5 rounded-full border px-2.5 py-[3px] text-[12px] font-medium md:inline-flex",
+                  activeTenant.isDelegated
+                    ? "border-amber-300 bg-amber-50 text-amber-800"
+                    : "border-cb-border bg-cb-surface-2 text-cb-text-2"
+                )}
+              >
+                <Building2 className="h-3.5 w-3.5 shrink-0" />
+                <select
+                  aria-label="切换管理租户"
+                  value={activeTenant.id}
+                  onChange={(e) => {
+                    const next = managedTenants.find(
+                      (t) => t.id === e.target.value
+                    );
+                    if (next) {
+                      if (
+                        typeof window !== "undefined" &&
+                        window.location.search
+                      ) {
+                        router.replace(pathname);
+                      }
+                      switchActiveTenant({
+                        id: next.id,
+                        code: next.code,
+                        name: next.name,
+                      });
+                      toast(`已切换当前操作租户：${next.name} (${next.code})`);
+                    }
+                  }}
+                  className="max-w-[160px] cursor-pointer truncate bg-transparent text-[12px] font-semibold outline-none"
+                >
+                  {managedTenants.map((t) => (
+                    <option
+                      key={t.id}
+                      value={t.id}
+                      disabled={t.status !== "active" && !t.is_default}
+                    >
+                      {t.name} ({t.code})
+                      {t.status !== "active" ? ` · ${t.status}` : ""}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <span
+                title={`当前所属租户：${activeTenant.name} (${activeTenant.code})`}
+                className="hidden items-center gap-1.5 whitespace-nowrap rounded-full border border-cb-border bg-cb-surface-2 px-2.5 py-[3px] text-[12px] font-medium text-cb-text-2 md:inline-flex"
+              >
+                <Building2 className="h-3.5 w-3.5 shrink-0 text-cb-text-3" />
+                <span className="max-w-[140px] truncate">
+                  {activeTenant.name}
+                </span>
+              </span>
+            ))}
           {visible("/semantic") && <Button
             asChild
             variant="outline"
@@ -274,6 +344,32 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <UserMenu />
         </div>
       </header>
+
+      {isSuperAdmin && activeTenant?.isDelegated && (
+        <div className="z-10 flex shrink-0 items-center justify-between gap-3 border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-[12px] text-amber-900">
+          <div className="flex items-center gap-2">
+            <ArrowLeftRight className="h-3.5 w-3.5 shrink-0 text-amber-700" />
+            <span>
+              正在以平台超管身份代管租户：
+              <strong className="mx-1">{activeTenant.name}</strong>
+              <span className="font-mono text-[11px] text-amber-700">
+                ({activeTenant.code})
+              </span>
+              · 当前所有查询与治理操作均严格隔离在该租户内
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              switchActiveTenant(null);
+              toast("已返回默认平台租户");
+            }}
+            className="shrink-0 rounded border border-amber-300 bg-white px-2 py-0.5 text-[11.5px] font-semibold text-amber-900 transition hover:bg-amber-100"
+          >
+            返回默认租户
+          </button>
+        </div>
+      )}
 
       {/* Main body: Left Nav Rail (176px -> 64px) + Workspace */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -312,7 +408,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </nav>
 
-        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <main
+          key={
+            pathname === "/tenants"
+              ? "platform-tenants"
+              : activeTenant?.id ?? user?.tenant_id ?? "home"
+          }
+          className="flex min-w-0 flex-1 flex-col overflow-hidden"
+        >
           {visible(pathname)?<React.Fragment key={user?.access_revision}>{children}</React.Fragment>:
             <div className="m-auto text-center"><h2 className="mb-4 text-xl font-semibold">{isAdmin?"系统管理":"当前账号没有此菜单权限"}</h2>
             <div className="flex flex-wrap gap-2">{[...primaryNav,...governanceNav].map(renderLink)}</div>

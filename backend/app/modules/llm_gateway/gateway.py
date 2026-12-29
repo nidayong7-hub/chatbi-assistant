@@ -15,9 +15,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import EgressMode, Settings
 from app.core.errors import ServiceUnavailableError
-from app.core.logging import get_request_id
+from app.core.logging import get_request_id, get_tenant_id
 from app.db.models.audit import LLMEgressAudit, QueryTrace, QueryTraceStep
 from app.db.models.semantic import Dataset, Domain
+from app.db.models.tenant import DEFAULT_TENANT_ID
 from app.db.session import get_session_factory
 from app.modules.llm_gateway.contracts import (
     DlpLevel,
@@ -144,6 +145,7 @@ class LLMGateway:
         self,
         session: AsyncSession,
         *,
+        tenant_id: uuid.UUID | None = None,
         domain_id: uuid.UUID | None,
         dataset_id: uuid.UUID | None,
         referenced_tables: list[str] | None,
@@ -154,8 +156,13 @@ class LLMGateway:
         db_domain_level: DlpLevel | None = None
         db_dataset_level: DlpLevel | None = None
 
-        domains = list((await session.execute(select(Domain))).scalars().all())
-        datasets = list((await session.execute(select(Dataset))).scalars().all())
+        dom_stmt = select(Domain)
+        ds_stmt = select(Dataset)
+        if tenant_id is not None:
+            dom_stmt = dom_stmt.where(Domain.tenant_id == tenant_id)
+            ds_stmt = ds_stmt.where(Dataset.tenant_id == tenant_id)
+        domains = list((await session.execute(dom_stmt)).scalars().all())
+        datasets = list((await session.execute(ds_stmt)).scalars().all())
         domains_by_id = {d.id: d for d in domains}
         domains_by_code = {d.code.lower(): d for d in domains}
         datasets_by_id = {ds.id: ds for ds in datasets}
@@ -256,6 +263,7 @@ class LLMGateway:
     async def _enrich_policy_from_db(
         self,
         *,
+        tenant_id: uuid.UUID | None = None,
         domain_id: uuid.UUID | None,
         dataset_id: uuid.UUID | None,
         referenced_tables: list[str] | None,
@@ -264,6 +272,7 @@ class LLMGateway:
         if self._session is not None:
             return await self._load_db_policy(
                 self._session,
+                tenant_id=tenant_id,
                 domain_id=domain_id,
                 dataset_id=dataset_id,
                 referenced_tables=referenced_tables,
@@ -274,6 +283,7 @@ class LLMGateway:
             async with factory() as owned_session:
                 return await self._load_db_policy(
                     owned_session,
+                    tenant_id=tenant_id,
                     domain_id=domain_id,
                     dataset_id=dataset_id,
                     referenced_tables=referenced_tables,
@@ -285,6 +295,7 @@ class LLMGateway:
         self,
         session: AsyncSession,
         *,
+        tenant_id: uuid.UUID,
         query_trace_id: uuid.UUID | None,
         request_id: str,
         user_id: uuid.UUID | None,
@@ -313,6 +324,7 @@ class LLMGateway:
         )
         guard_status = "blocked" if step_status == "blocked" else "pass"
         trace = QueryTrace(
+            tenant_id=tenant_id,
             request_id=request_id,
             user_id=user_id,
             dataset_id=dataset_id,
@@ -337,6 +349,7 @@ class LLMGateway:
         user_id: uuid.UUID | None,
         query_trace_id: uuid.UUID | None,
         dataset_id: uuid.UUID | None,
+        tenant_id: uuid.UUID | None = None,
         provider_name: str,
         model_name: str,
         dlp_level: DlpLevel,
@@ -364,8 +377,21 @@ class LLMGateway:
         commit: bool,
     ) -> tuple[uuid.UUID, uuid.UUID | None, uuid.UUID | None]:
         auto_created = query_trace_id is None
+        resolved_tenant_id = tenant_id
+        if query_trace_id is not None:
+            existing_trace = await session.get(QueryTrace, query_trace_id)
+            if existing_trace is not None:
+                if tenant_id is not None and existing_trace.tenant_id != tenant_id:
+                    raise ValueError(
+                        "Audit tenant_id does not match referenced QueryTrace.tenant_id"
+                    )
+                resolved_tenant_id = existing_trace.tenant_id
+        if resolved_tenant_id is None:
+            resolved_tenant_id = _try_parse_uuid(get_tenant_id()) or DEFAULT_TENANT_ID
+
         resolved_trace_id = await self._ensure_trace_id(
             session,
+            tenant_id=resolved_tenant_id,
             query_trace_id=query_trace_id,
             request_id=request_id,
             user_id=user_id,
@@ -379,6 +405,7 @@ class LLMGateway:
         )
 
         audit = LLMEgressAudit(
+            tenant_id=resolved_tenant_id,
             request_id=request_id,
             user_id=user_id,
             query_trace_id=resolved_trace_id,
@@ -493,6 +520,7 @@ class LLMGateway:
         timeout_seconds: float | None = None,
         max_retries: int = 2,
         user_id: uuid.UUID | None = None,
+        tenant_id: uuid.UUID | None = None,
         query_trace_id: uuid.UUID | None = None,
         stage: str = "llm_completion",
         step_name: str = "LLM 推理调用（已过 DLP 网关）",
@@ -500,6 +528,7 @@ class LLMGateway:
     ) -> tuple[TModel | None, GatewayResult]:
         """Single-final-step execution pipeline covering policy load, DLP, routing, validation."""
         req_id = request_id or get_request_id()
+        effective_tenant_id = tenant_id or _try_parse_uuid(get_tenant_id())
         model_name = model or self._settings.llm_model_sql or "default-model"
         t0 = time.perf_counter()
         base_effective_level = resolve_effective_dlp_level(
@@ -512,6 +541,7 @@ class LLMGateway:
         # 1. Auto-load persisted no_egress and DLP levels from semantic DB (fail-closed + audited)
         try:
             merged_meta, db_domain_level, db_dataset_level = await self._enrich_policy_from_db(
+                tenant_id=effective_tenant_id,
                 domain_id=domain_id,
                 dataset_id=dataset_id,
                 referenced_tables=referenced_tables,
@@ -547,6 +577,7 @@ class LLMGateway:
                 rollback_first=True,
                 request_id=req_id,
                 user_id=user_id,
+                tenant_id=effective_tenant_id,
                 query_trace_id=query_trace_id,
                 dataset_id=dataset_id,
                 provider_name=self._provider.name,
@@ -595,6 +626,7 @@ class LLMGateway:
             await self._persist_audit(
                 request_id=req_id,
                 user_id=user_id,
+                tenant_id=effective_tenant_id,
                 query_trace_id=query_trace_id,
                 dataset_id=dataset_id,
                 provider_name=self._provider.name,
@@ -655,6 +687,7 @@ class LLMGateway:
                 rollback_first=True,
                 request_id=req_id,
                 user_id=user_id,
+                tenant_id=effective_tenant_id,
                 query_trace_id=query_trace_id,
                 dataset_id=dataset_id,
                 provider_name=self._provider.name,
@@ -700,6 +733,7 @@ class LLMGateway:
             await self._persist_audit(
                 request_id=req_id,
                 user_id=user_id,
+                tenant_id=effective_tenant_id,
                 query_trace_id=query_trace_id,
                 dataset_id=dataset_id,
                 provider_name=self._provider.name,
@@ -746,6 +780,7 @@ class LLMGateway:
                 await self._persist_audit(
                     request_id=req_id,
                     user_id=user_id,
+                    tenant_id=effective_tenant_id,
                     query_trace_id=query_trace_id,
                     dataset_id=dataset_id,
                     provider_name=response.provider,
@@ -788,6 +823,7 @@ class LLMGateway:
                 await self._persist_audit(
                     request_id=req_id,
                     user_id=user_id,
+                    tenant_id=effective_tenant_id,
                     query_trace_id=query_trace_id,
                     dataset_id=dataset_id,
                     provider_name=response.provider,
@@ -825,6 +861,7 @@ class LLMGateway:
         audit_id, step_id, resolved_trace_id = await self._persist_audit(
             request_id=req_id,
             user_id=user_id,
+            tenant_id=effective_tenant_id,
             query_trace_id=query_trace_id,
             dataset_id=dataset_id,
             provider_name=response.provider,
@@ -890,6 +927,7 @@ class LLMGateway:
         timeout_seconds: float | None = None,
         max_retries: int = 2,
         user_id: uuid.UUID | None = None,
+        tenant_id: uuid.UUID | None = None,
         query_trace_id: uuid.UUID | None = None,
         stage: str = "llm_completion",
         step_name: str = "LLM 推理调用（已过 DLP 网关）",
@@ -913,6 +951,7 @@ class LLMGateway:
             timeout_seconds=timeout_seconds,
             max_retries=max_retries,
             user_id=user_id,
+            tenant_id=tenant_id,
             query_trace_id=query_trace_id,
             stage=stage,
             step_name=step_name,

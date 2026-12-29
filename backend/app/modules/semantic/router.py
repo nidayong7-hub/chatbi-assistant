@@ -571,6 +571,7 @@ async def trigger_sales_demo_seed(
 ) -> YamlImportSummary:
     return await seed_sales_demo_pack(
         session,
+        tenant_id=ctx.effective_tenant_id,
         owner_id=ctx.user_id,
         datasource_id=payload.datasource_id if payload else None,
     )
@@ -586,7 +587,9 @@ async def get_embeddings_status(
     session: AsyncSession = Depends(get_db_session),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
-    return await get_embedding_index_status(session, settings, domain_id=domain_id)
+    return await get_embedding_index_status(
+        session, settings, tenant_id=ctx.effective_tenant_id, domain_id=domain_id
+    )
 
 
 @router.post("/embeddings/sync")
@@ -605,6 +608,7 @@ async def sync_embeddings_index(
     indexer = SemanticEmbeddingIndexer(session=session, provider=provider)
     report = await indexer.sync(
         mode=payload.mode,
+        tenant_id=ctx.effective_tenant_id,
         domain_id=payload.domain_id,
         dry_run=payload.dry_run,
         deactivate_other_profiles=payload.deactivate_other_profiles,
@@ -622,6 +626,7 @@ async def invalidate_embeddings_entry(
         session,
         entity_type=payload.entity_type,
         entity_id=payload.entity_id,
+        tenant_id=ctx.effective_tenant_id,
         delete_rows=payload.delete_rows,
     )
     await session.commit()
@@ -642,6 +647,7 @@ async def get_table_catalog(
 ) -> list[TableCatalogEntryResponse]:
     rows = await list_table_catalog_entries(
         session,
+        tenant_id=ctx.effective_tenant_id,
         datasource_id=datasource_id,
         domain_id=domain_id,
         is_modeled=is_modeled,
@@ -660,6 +666,7 @@ async def trigger_table_catalog_sync(
     report = await sync_table_catalog(
         session,
         connector_resolver=connector_resolver,
+        tenant_id=ctx.effective_tenant_id,
         datasource_id=payload.datasource_id,
         dry_run=payload.dry_run,
         deactivate_missing=payload.deactivate_missing,
@@ -673,4 +680,6 @@ async def import_catalog_descriptions(
     ctx: UserSecurityContext = Depends(require_roles("admin")),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
-    return await import_table_catalog_descriptions(session, payload)
+    return await import_table_catalog_descriptions(
+        session, payload, tenant_id=ctx.effective_tenant_id
+    )

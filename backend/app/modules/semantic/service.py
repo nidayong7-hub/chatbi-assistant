@@ -135,14 +135,18 @@ class SemanticService:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
-    async def _require_domain(self, domain_id: uuid.UUID) -> Domain:
-        domain = await self._repo.get_domain_by_id(domain_id)
+    async def _require_domain(
+        self, domain_id: uuid.UUID, *, tenant_id: uuid.UUID | None = None
+    ) -> Domain:
+        domain = await self._repo.get_domain_by_id(domain_id, tenant_id=tenant_id)
         if domain is None:
             raise NotFoundError("Semantic domain not found", code="DOMAIN_NOT_FOUND")
         return domain
 
-    async def _require_dataset(self, dataset_id: uuid.UUID) -> Dataset:
-        dataset = await self._repo.get_dataset_by_id(dataset_id)
+    async def _require_dataset(
+        self, dataset_id: uuid.UUID, *, tenant_id: uuid.UUID | None = None
+    ) -> Dataset:
+        dataset = await self._repo.get_dataset_by_id(dataset_id, tenant_id=tenant_id)
         if dataset is None:
             raise NotFoundError("Dataset not found", code="DATASET_NOT_FOUND")
         return dataset
@@ -154,24 +158,27 @@ class SemanticService:
         self, ctx: UserSecurityContext, *, active_only: bool = False
     ) -> list[Domain]:
         return await self._repo.list_domains(
+            tenant_id=ctx.effective_tenant_id,
             allowed_domain_ids=allowed_domain_filter(ctx),
             active_only=active_only,
         )
 
     async def get_domain(self, domain_id: uuid.UUID, ctx: UserSecurityContext) -> Domain:
-        domain = await self._require_domain(domain_id)
+        domain = await self._require_domain(domain_id, tenant_id=ctx.effective_tenant_id)
         assert_domain_read(ctx, domain.id)
         return domain
 
     async def create_domain(self, payload: DomainCreate, ctx: UserSecurityContext) -> Domain:
         assert_admin(ctx, "create semantic domains")
-        existing = await self._repo.get_domain_by_code(payload.code)
+        tenant_id = ctx.effective_tenant_id
+        existing = await self._repo.get_domain_by_code(payload.code, tenant_id=tenant_id)
         if existing is not None:
             raise ConflictError(
                 f"Domain code '{payload.code}' already exists",
                 code="DOMAIN_EXISTS",
             )
         domain = Domain(
+            tenant_id=tenant_id,
             code=payload.code,
             name=payload.name,
             description=payload.description,
@@ -188,14 +195,16 @@ class SemanticService:
     async def update_domain(
         self, domain_id: uuid.UUID, payload: DomainUpdate, ctx: UserSecurityContext
     ) -> Domain:
-        domain = await self._require_domain(domain_id)
+        domain = await self._require_domain(domain_id, tenant_id=ctx.effective_tenant_id)
         assert_admin(ctx, "update semantic domains")
         for field in ("name", "description", "egress_dlp_level", "no_egress", "is_active"):
             val = getattr(payload, field)
             if val is not None:
                 setattr(domain, field, val)
         if payload.is_active is False or payload.no_egress is True:
-            await invalidate_domain_embeddings(self._repo.session, domain_id=domain.id)
+            await invalidate_domain_embeddings(
+                self._repo.session, domain_id=domain.id, tenant_id=ctx.effective_tenant_id
+            )
         await self._repo.commit()
         await self._repo.refresh(domain)
         return domain
@@ -203,10 +212,11 @@ class SemanticService:
     async def delete_domain(
         self, domain_id: uuid.UUID, ctx: UserSecurityContext, *, force: bool = False
     ) -> None:
-        domain = await self._require_domain(domain_id)
+        tenant_id = ctx.effective_tenant_id
+        domain = await self._require_domain(domain_id, tenant_id=tenant_id)
         assert_admin(ctx, "delete semantic domains")
-        datasets = await self._repo.list_datasets(domain_id=domain.id)
-        rules = await self._repo.list_rules(domain_id=domain.id)
+        datasets = await self._repo.list_datasets(tenant_id=tenant_id, domain_id=domain.id)
+        rules = await self._repo.list_rules(tenant_id=tenant_id, domain_id=domain.id)
         if (datasets or rules) and not force:
             raise ConflictError(
                 f"Domain '{domain.code}' still contains {len(datasets)} dataset(s) and "
@@ -214,24 +224,36 @@ class SemanticService:
                 code="DOMAIN_NOT_EMPTY",
             )
         # Drop references before deleting datasets (RESTRICT), including on SQLite.
-        board_ids = select(Dashboard.id).where(Dashboard.domain_id == domain.id)
-        await self._repo.session.execute(
-            delete(DashboardCard).where(DashboardCard.dashboard_id.in_(board_ids))
+        board_ids = select(Dashboard.id).where(
+            Dashboard.tenant_id == tenant_id, Dashboard.domain_id == domain.id
         )
-        await self._repo.session.execute(delete(Dashboard).where(Dashboard.domain_id == domain.id))
+        await self._repo.session.execute(
+            delete(DashboardCard).where(
+                DashboardCard.tenant_id == tenant_id,
+                DashboardCard.dashboard_id.in_(board_ids),
+            )
+        )
+        await self._repo.session.execute(
+            delete(Dashboard).where(
+                Dashboard.tenant_id == tenant_id, Dashboard.domain_id == domain.id
+            )
+        )
         await invalidate_domain_embeddings(
-            self._repo.session, domain_id=domain.id, delete_rows=True
+            self._repo.session,
+            domain_id=domain.id,
+            tenant_id=tenant_id,
+            delete_rows=True,
         )
         if force:
             # Explicit ORM cascade so SQLite (without PRAGMA foreign_keys) behaves like PG.
             for rule in rules:
                 await self._repo.delete(rule)
             for ds in datasets:
-                for m in await self._repo.list_metrics(dataset_id=ds.id):
+                for m in await self._repo.list_metrics(tenant_id=tenant_id, dataset_id=ds.id):
                     await self._repo.delete(m)
-                for dim in await self._repo.list_dimensions(dataset_id=ds.id):
+                for dim in await self._repo.list_dimensions(tenant_id=tenant_id, dataset_id=ds.id):
                     await self._repo.delete(dim)
-                for gs in await self._repo.list_golden_sqls(dataset_id=ds.id):
+                for gs in await self._repo.list_golden_sqls(tenant_id=tenant_id, dataset_id=ds.id):
                     await self._repo.delete(gs)
                 await self._repo.delete(ds)
             await self._repo.flush()
@@ -252,6 +274,7 @@ class SemanticService:
         if domain_id is not None:
             assert_domain_read(ctx, domain_id)
         items = await self._repo.list_datasets(
+            tenant_id=ctx.effective_tenant_id,
             allowed_domain_ids=allowed_domain_filter(ctx),
             domain_id=domain_id,
             datasource_id=datasource_id,
@@ -260,14 +283,18 @@ class SemanticService:
         return [v for v in items if v.id is None or v.id in (ctx.scopes or {})]
 
     async def get_dataset(self, dataset_id: uuid.UUID, ctx: UserSecurityContext) -> Dataset:
-        ds = await self._require_dataset(dataset_id)
+        ds = await self._require_dataset(dataset_id, tenant_id=ctx.effective_tenant_id)
         check_dataset(ctx, ds)
         return ds
 
     async def create_dataset(self, payload: DatasetCreate, ctx: UserSecurityContext) -> Dataset:
-        await self._require_domain(payload.domain_id)
+        tenant_id = ctx.effective_tenant_id
+        await self._require_domain(payload.domain_id, tenant_id=tenant_id)
         await assert_domain_manage(self._repo.session, ctx, payload.domain_id)
-        if await self._repo.get_datasource_by_id(payload.datasource_id) is None:
+        if (
+            await self._repo.get_datasource_by_id(payload.datasource_id, tenant_id=tenant_id)
+            is None
+        ):
             raise NotFoundError("Datasource not found", code="DATASOURCE_NOT_FOUND")
         if await self._repo.get_dataset_by_domain_code(payload.domain_id, payload.code) is not None:
             raise ConflictError(
@@ -275,6 +302,7 @@ class SemanticService:
                 code="DATASET_EXISTS",
             )
         ds = Dataset(
+            tenant_id=tenant_id,
             domain_id=payload.domain_id,
             datasource_id=payload.datasource_id,
             code=payload.code,
@@ -303,7 +331,8 @@ class SemanticService:
     async def update_dataset(
         self, dataset_id: uuid.UUID, payload: DatasetUpdate, ctx: UserSecurityContext
     ) -> Dataset:
-        ds = await self._require_dataset(dataset_id)
+        tenant_id = ctx.effective_tenant_id
+        ds = await self._require_dataset(dataset_id, tenant_id=tenant_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
         if payload.no_egress is False and ds.no_egress is True:
             assert_admin(ctx, "disable no_egress protection on a dataset")
@@ -311,11 +340,14 @@ class SemanticService:
             getattr(payload, field) is not None and getattr(payload, field) != getattr(ds, field)
             for field in ("datasource_id", "source_table", "source_schema")
         ):
-            for bound in await self._repo.list_dimensions(dataset_id=ds.id):
+            for bound in await self._repo.list_dimensions(tenant_id=tenant_id, dataset_id=ds.id):
                 if bound.value_mode == "open_entity":
                     await reset_index(self._repo.session, bound)
         if payload.datasource_id is not None:
-            if await self._repo.get_datasource_by_id(payload.datasource_id) is None:
+            if (
+                await self._repo.get_datasource_by_id(payload.datasource_id, tenant_id=tenant_id)
+                is None
+            ):
                 raise NotFoundError("Datasource not found", code="DATASOURCE_NOT_FOUND")
             ds.datasource_id = payload.datasource_id
         effective_schema = (
@@ -348,21 +380,37 @@ class SemanticService:
             if val is not None:
                 setattr(ds, field, val)
         if payload.is_active is False or payload.no_egress is True:
-            await invalidate_dataset_embeddings(self._repo.session, dataset_id=ds.id)
+            await invalidate_dataset_embeddings(
+                self._repo.session, dataset_id=ds.id, tenant_id=tenant_id
+            )
         else:
-            await mark_entity_stale(self._repo.session, entity_type="dataset", entity_id=ds.id)
+            await mark_entity_stale(
+                self._repo.session,
+                entity_type="dataset",
+                entity_id=ds.id,
+                tenant_id=tenant_id,
+            )
         await self._repo.commit()
         await self._repo.refresh(ds)
         return ds
 
     async def delete_dataset(self, dataset_id: uuid.UUID, ctx: UserSecurityContext) -> None:
-        ds = await self._require_dataset(dataset_id)
+        tenant_id = ctx.effective_tenant_id
+        ds = await self._require_dataset(dataset_id, tenant_id=tenant_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
         if await self._repo.session.scalar(
-            select(DashboardCard.id).where(DashboardCard.dataset_id == ds.id)
+            select(DashboardCard.id).where(
+                DashboardCard.tenant_id == tenant_id,
+                DashboardCard.dataset_id == ds.id,
+            )
         ):
             raise ConflictError("请先移除引用该资源的看板卡片", code="DASHBOARD_IN_USE")
-        await invalidate_dataset_embeddings(self._repo.session, dataset_id=ds.id, delete_rows=True)
+        await invalidate_dataset_embeddings(
+            self._repo.session,
+            dataset_id=ds.id,
+            tenant_id=tenant_id,
+            delete_rows=True,
+        )
         await self._repo.delete(ds)
         await self._repo.commit()
 
@@ -377,12 +425,14 @@ class SemanticService:
         dataset_id: uuid.UUID | None = None,
         status: str | None = None,
     ) -> list[Metric]:
+        tenant_id = ctx.effective_tenant_id
         if domain_id is not None:
             assert_domain_read(ctx, domain_id)
         if dataset_id is not None:
-            ds = await self._require_dataset(dataset_id)
+            ds = await self._require_dataset(dataset_id, tenant_id=tenant_id)
             check_dataset(ctx, ds)
         items = await self._repo.list_metrics(
+            tenant_id=tenant_id,
             allowed_domain_ids=allowed_domain_filter(ctx),
             domain_id=domain_id,
             dataset_id=dataset_id,
@@ -391,15 +441,17 @@ class SemanticService:
         return [scrub_examples(v, ctx) for v in items if v.dataset_id in (ctx.scopes or {})]
 
     async def get_metric(self, metric_id: uuid.UUID, ctx: UserSecurityContext) -> Metric:
-        m = await self._repo.get_metric_by_id(metric_id)
+        tenant_id = ctx.effective_tenant_id
+        m = await self._repo.get_metric_by_id(metric_id, tenant_id=tenant_id)
         if m is None:
             raise NotFoundError("Metric not found", code="METRIC_NOT_FOUND")
-        ds = await self._require_dataset(m.dataset_id)
+        ds = await self._require_dataset(m.dataset_id, tenant_id=tenant_id)
         check_dataset(ctx, ds)
         return scrub_examples(m, ctx)
 
     async def create_metric(self, payload: MetricCreate, ctx: UserSecurityContext) -> Metric:
-        ds = await self._require_dataset(payload.dataset_id)
+        tenant_id = ctx.effective_tenant_id
+        ds = await self._require_dataset(payload.dataset_id, tenant_id=tenant_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
         if payload.status == "certified":
             assert_admin(ctx, "publish certified metrics")
@@ -413,6 +465,7 @@ class SemanticService:
             if payload.status == "certified":
                 await require_trial(self._repo.session, ds, payload.code, payload.python_config)
         m = Metric(
+            tenant_id=tenant_id,
             compute_mode=payload.compute_mode,
             python_config=payload.python_config.model_dump() if payload.python_config else None,
             dataset_id=ds.id,
@@ -437,10 +490,11 @@ class SemanticService:
     async def update_metric(
         self, metric_id: uuid.UUID, payload: MetricUpdate, ctx: UserSecurityContext
     ) -> Metric:
-        m = await self._repo.get_metric_by_id(metric_id, lock=True)
+        tenant_id = ctx.effective_tenant_id
+        m = await self._repo.get_metric_by_id(metric_id, tenant_id=tenant_id, lock=True)
         if m is None:
             raise NotFoundError("Metric not found", code="METRIC_NOT_FOUND")
-        ds = await self._require_dataset(m.dataset_id)
+        ds = await self._require_dataset(m.dataset_id, tenant_id=tenant_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
         if payload.no_egress is False and m.no_egress is True:
             assert_admin(ctx, "disable no_egress protection on a metric")
@@ -484,10 +538,18 @@ class SemanticService:
                 setattr(m, field, val)
         if payload.is_active is False or payload.no_egress is True:
             await invalidate_entity_embeddings(
-                self._repo.session, entity_type="metric", entity_id=m.id
+                self._repo.session,
+                entity_type="metric",
+                entity_id=m.id,
+                tenant_id=tenant_id,
             )
         else:
-            await mark_entity_stale(self._repo.session, entity_type="metric", entity_id=m.id)
+            await mark_entity_stale(
+                self._repo.session,
+                entity_type="metric",
+                entity_id=m.id,
+                tenant_id=tenant_id,
+            )
         await self._repo.commit()
         await self._repo.refresh(m)
         return m
@@ -496,11 +558,12 @@ class SemanticService:
         self, metric_id: uuid.UUID, payload: MetricStatusUpdate, ctx: UserSecurityContext
     ) -> Metric:
         assert_admin(ctx, "change metric certification status")
-        m = await self._repo.get_metric_by_id(metric_id, lock=True)
+        tenant_id = ctx.effective_tenant_id
+        m = await self._repo.get_metric_by_id(metric_id, tenant_id=tenant_id, lock=True)
         if m is None:
             raise NotFoundError("Metric not found", code="METRIC_NOT_FOUND")
         if payload.status == "certified" and m.compute_mode == "python":
-            ds = await self._require_dataset(m.dataset_id)
+            ds = await self._require_dataset(m.dataset_id, tenant_id=tenant_id)
             await require_trial(
                 self._repo.session, ds, m.code, PythonConfig.model_validate(m.python_config)
             )
@@ -515,27 +578,43 @@ class SemanticService:
         m.metadata_json = meta
         if m.compute_mode == "python" and payload.status != "certified":
             await invalidate_entity_embeddings(
-                self._repo.session, entity_type="metric", entity_id=m.id
+                self._repo.session,
+                entity_type="metric",
+                entity_id=m.id,
+                tenant_id=tenant_id,
             )
         else:
-            await mark_entity_stale(self._repo.session, entity_type="metric", entity_id=m.id)
+            await mark_entity_stale(
+                self._repo.session,
+                entity_type="metric",
+                entity_id=m.id,
+                tenant_id=tenant_id,
+            )
         await self._repo.commit()
         await self._repo.refresh(m)
         return m
 
     async def delete_metric(self, metric_id: uuid.UUID, ctx: UserSecurityContext) -> None:
-        m = await self._repo.get_metric_by_id(metric_id, lock=True)
+        tenant_id = ctx.effective_tenant_id
+        m = await self._repo.get_metric_by_id(metric_id, tenant_id=tenant_id, lock=True)
         if m is None:
             raise NotFoundError("Metric not found", code="METRIC_NOT_FOUND")
-        ds = await self._require_dataset(m.dataset_id)
+        ds = await self._require_dataset(m.dataset_id, tenant_id=tenant_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
         if await self._repo.session.scalar(
-            select(DashboardCard.id).where(DashboardCard.metric_id == m.id)
+            select(DashboardCard.id).where(
+                DashboardCard.tenant_id == tenant_id,
+                DashboardCard.metric_id == m.id,
+            )
         ):
             raise ConflictError("请先移除引用该资源的看板卡片", code="DASHBOARD_IN_USE")
         await revoke_trial(self._repo.session, ds, m.code)
         await invalidate_entity_embeddings(
-            self._repo.session, entity_type="metric", entity_id=m.id, delete_rows=True
+            self._repo.session,
+            entity_type="metric",
+            entity_id=m.id,
+            tenant_id=tenant_id,
+            delete_rows=True,
         )
         await self._repo.delete(m)
         await self._repo.commit()
@@ -550,12 +629,14 @@ class SemanticService:
         domain_id: uuid.UUID | None = None,
         dataset_id: uuid.UUID | None = None,
     ) -> list[Dimension]:
+        tenant_id = ctx.effective_tenant_id
         if domain_id is not None:
             assert_domain_read(ctx, domain_id)
         if dataset_id is not None:
-            ds = await self._require_dataset(dataset_id)
+            ds = await self._require_dataset(dataset_id, tenant_id=tenant_id)
             check_dataset(ctx, ds)
         items = await self._repo.list_dimensions(
+            tenant_id=tenant_id,
             allowed_domain_ids=allowed_domain_filter(ctx),
             domain_id=domain_id,
             dataset_id=dataset_id,
@@ -563,17 +644,19 @@ class SemanticService:
         return [scrub_examples(v, ctx) for v in items if v.dataset_id in (ctx.scopes or {})]
 
     async def get_dimension(self, dimension_id: uuid.UUID, ctx: UserSecurityContext) -> Dimension:
-        dim = await self._repo.get_dimension_by_id(dimension_id)
+        tenant_id = ctx.effective_tenant_id
+        dim = await self._repo.get_dimension_by_id(dimension_id, tenant_id=tenant_id)
         if dim is None:
             raise NotFoundError("Dimension not found", code="DIMENSION_NOT_FOUND")
-        ds = await self._require_dataset(dim.dataset_id)
+        ds = await self._require_dataset(dim.dataset_id, tenant_id=tenant_id)
         check_dataset(ctx, ds)
         return scrub_examples(dim, ctx)
 
     async def create_dimension(
         self, payload: DimensionCreate, ctx: UserSecurityContext
     ) -> Dimension:
-        ds = await self._require_dataset(payload.dataset_id)
+        tenant_id = ctx.effective_tenant_id
+        ds = await self._require_dataset(payload.dataset_id, tenant_id=tenant_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
         if await self._repo.get_dimension_by_dataset_code(ds.id, payload.code) is not None:
             raise ConflictError(
@@ -586,6 +669,7 @@ class SemanticService:
         validate_options(config)
         dim = Dimension(
             **config,
+            tenant_id=tenant_id,
             dataset_id=ds.id,
             code=payload.code,
             name=payload.name,
@@ -612,10 +696,11 @@ class SemanticService:
     async def update_dimension(
         self, dimension_id: uuid.UUID, payload: DimensionUpdate, ctx: UserSecurityContext
     ) -> Dimension:
-        dim = await self._repo.get_dimension_by_id(dimension_id)
+        tenant_id = ctx.effective_tenant_id
+        dim = await self._repo.get_dimension_by_id(dimension_id, tenant_id=tenant_id)
         if dim is None:
             raise NotFoundError("Dimension not found", code="DIMENSION_NOT_FOUND")
-        ds = await self._require_dataset(dim.dataset_id)
+        ds = await self._require_dataset(dim.dataset_id, tenant_id=tenant_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
         if payload.no_egress is False and dim.no_egress is True:
             assert_admin(ctx, "disable no_egress protection on a dimension")
@@ -651,30 +736,42 @@ class SemanticService:
         validate_options(DimensionOptions.model_validate(dim, from_attributes=True).model_dump())
         if dim.is_active is False or dim.no_egress is True or dim.is_sensitive is True:
             await invalidate_entity_embeddings(
-                self._repo.session, entity_type="dimension", entity_id=dim.id
+                self._repo.session,
+                entity_type="dimension",
+                entity_id=dim.id,
+                tenant_id=tenant_id,
             )
         else:
-            await mark_entity_stale(self._repo.session, entity_type="dimension", entity_id=dim.id)
+            await mark_entity_stale(
+                self._repo.session,
+                entity_type="dimension",
+                entity_id=dim.id,
+                tenant_id=tenant_id,
+            )
         await self._repo.commit()
         await self._repo.refresh(dim)
         return dim
 
     async def dimension_response(self, dim: Dimension) -> DimensionResponse:
-        ds = await self._require_dataset(dim.dataset_id)
+        ds = await self._require_dataset(dim.dataset_id, tenant_id=dim.tenant_id)
         response = DimensionResponse.model_validate(dim)
         response.value_conflicts = conflicts(
-            await self._repo.list_dimensions(domain_id=ds.domain_id)
+            await self._repo.list_dimensions(tenant_id=dim.tenant_id, domain_id=ds.domain_id)
         )
         return response
 
     async def delete_dimension(self, dimension_id: uuid.UUID, ctx: UserSecurityContext) -> None:
-        dim = await self._repo.get_dimension_by_id(dimension_id)
+        tenant_id = ctx.effective_tenant_id
+        dim = await self._repo.get_dimension_by_id(dimension_id, tenant_id=tenant_id)
         if dim is None:
             raise NotFoundError("Dimension not found", code="DIMENSION_NOT_FOUND")
-        ds = await self._require_dataset(dim.dataset_id)
+        ds = await self._require_dataset(dim.dataset_id, tenant_id=tenant_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
         cards = await self._repo.session.scalars(
-            select(DashboardCard).where(DashboardCard.dataset_id == ds.id)
+            select(DashboardCard).where(
+                DashboardCard.tenant_id == tenant_id,
+                DashboardCard.dataset_id == ds.id,
+            )
         )
         if any(
             str(dim.id) in card.options_json.get("dimension_ids", [])
@@ -683,7 +780,11 @@ class SemanticService:
         ):
             raise ConflictError("请先移除引用该维度的看板卡片", code="DASHBOARD_IN_USE")
         await invalidate_entity_embeddings(
-            self._repo.session, entity_type="dimension", entity_id=dim.id, delete_rows=True
+            self._repo.session,
+            entity_type="dimension",
+            entity_id=dim.id,
+            tenant_id=tenant_id,
+            delete_rows=True,
         )
         await self._repo.delete(dim)
         await self._repo.commit()
@@ -700,12 +801,14 @@ class SemanticService:
         rule_type: str | None = None,
         is_active: bool | None = None,
     ) -> list[BusinessRule]:
+        tenant_id = ctx.effective_tenant_id
         if domain_id is not None:
             assert_domain_read(ctx, domain_id)
         if dataset_id is not None:
-            ds = await self._require_dataset(dataset_id)
+            ds = await self._require_dataset(dataset_id, tenant_id=tenant_id)
             check_dataset(ctx, ds)
         items = await self._repo.list_rules(
+            tenant_id=tenant_id,
             allowed_domain_ids=allowed_domain_filter(ctx),
             domain_id=domain_id,
             dataset_id=dataset_id,
@@ -715,21 +818,23 @@ class SemanticService:
         return [v for v in items if v.dataset_id is None or v.dataset_id in (ctx.scopes or {})]
 
     async def get_rule(self, rule_id: uuid.UUID, ctx: UserSecurityContext) -> BusinessRule:
-        rule = await self._repo.get_rule_by_id(rule_id)
+        tenant_id = ctx.effective_tenant_id
+        rule = await self._repo.get_rule_by_id(rule_id, tenant_id=tenant_id)
         if rule is None:
             raise NotFoundError("Business rule not found", code="RULE_NOT_FOUND")
         assert_domain_read(ctx, rule.domain_id)
         if rule.dataset_id:
-            check_dataset(ctx, await self._require_dataset(rule.dataset_id))
+            check_dataset(ctx, await self._require_dataset(rule.dataset_id, tenant_id=tenant_id))
         return rule
 
     async def create_rule(
         self, payload: BusinessRuleCreate, ctx: UserSecurityContext
     ) -> BusinessRule:
-        await self._require_domain(payload.domain_id)
+        tenant_id = ctx.effective_tenant_id
+        await self._require_domain(payload.domain_id, tenant_id=tenant_id)
         await assert_domain_manage(self._repo.session, ctx, payload.domain_id)
         if payload.dataset_id is not None:
-            ds = await self._require_dataset(payload.dataset_id)
+            ds = await self._require_dataset(payload.dataset_id, tenant_id=tenant_id)
             if ds.domain_id != payload.domain_id:
                 raise ConflictError(
                     "Dataset does not belong to the specified domain",
@@ -743,6 +848,7 @@ class SemanticService:
                     code="RULE_EXISTS",
                 )
         rule = BusinessRule(
+            tenant_id=tenant_id,
             domain_id=payload.domain_id,
             dataset_id=payload.dataset_id,
             code=payload.code,
@@ -763,12 +869,13 @@ class SemanticService:
     async def update_rule(
         self, rule_id: uuid.UUID, payload: BusinessRuleUpdate, ctx: UserSecurityContext
     ) -> BusinessRule:
-        rule = await self._repo.get_rule_by_id(rule_id)
+        tenant_id = ctx.effective_tenant_id
+        rule = await self._repo.get_rule_by_id(rule_id, tenant_id=tenant_id)
         if rule is None:
             raise NotFoundError("Business rule not found", code="RULE_NOT_FOUND")
         await assert_domain_manage(self._repo.session, ctx, rule.domain_id)
         if payload.dataset_id is not None:
-            ds = await self._require_dataset(payload.dataset_id)
+            ds = await self._require_dataset(payload.dataset_id, tenant_id=tenant_id)
             if ds.domain_id != rule.domain_id:
                 raise ConflictError(
                     "Dataset does not belong to the rule's domain",
@@ -791,23 +898,34 @@ class SemanticService:
                 setattr(rule, field, val)
         if payload.is_active is False:
             await invalidate_entity_embeddings(
-                self._repo.session, entity_type="business_rule", entity_id=rule.id
+                self._repo.session,
+                entity_type="business_rule",
+                entity_id=rule.id,
+                tenant_id=tenant_id,
             )
         else:
             await mark_entity_stale(
-                self._repo.session, entity_type="business_rule", entity_id=rule.id
+                self._repo.session,
+                entity_type="business_rule",
+                entity_id=rule.id,
+                tenant_id=tenant_id,
             )
         await self._repo.commit()
         await self._repo.refresh(rule)
         return rule
 
     async def delete_rule(self, rule_id: uuid.UUID, ctx: UserSecurityContext) -> None:
-        rule = await self._repo.get_rule_by_id(rule_id)
+        tenant_id = ctx.effective_tenant_id
+        rule = await self._repo.get_rule_by_id(rule_id, tenant_id=tenant_id)
         if rule is None:
             raise NotFoundError("Business rule not found", code="RULE_NOT_FOUND")
         await assert_domain_manage(self._repo.session, ctx, rule.domain_id)
         await invalidate_entity_embeddings(
-            self._repo.session, entity_type="business_rule", entity_id=rule.id, delete_rows=True
+            self._repo.session,
+            entity_type="business_rule",
+            entity_id=rule.id,
+            tenant_id=tenant_id,
+            delete_rows=True,
         )
         await self._repo.delete(rule)
         await self._repo.commit()
@@ -824,12 +942,14 @@ class SemanticService:
         status: str | None = None,
         is_verified: bool | None = None,
     ) -> list[GoldenSQL]:
+        tenant_id = ctx.effective_tenant_id
         if domain_id is not None:
             assert_domain_read(ctx, domain_id)
         if dataset_id is not None:
-            ds = await self._require_dataset(dataset_id)
+            ds = await self._require_dataset(dataset_id, tenant_id=tenant_id)
             check_dataset(ctx, ds)
         items = await self._repo.list_golden_sqls(
+            tenant_id=tenant_id,
             allowed_domain_ids=allowed_domain_filter(ctx),
             domain_id=domain_id,
             dataset_id=dataset_id,
@@ -839,17 +959,19 @@ class SemanticService:
         return [v for v in items if v.dataset_id is None or v.dataset_id in (ctx.scopes or {})]
 
     async def get_golden_sql(self, golden_sql_id: uuid.UUID, ctx: UserSecurityContext) -> GoldenSQL:
-        gs = await self._repo.get_golden_sql_by_id(golden_sql_id)
+        tenant_id = ctx.effective_tenant_id
+        gs = await self._repo.get_golden_sql_by_id(golden_sql_id, tenant_id=tenant_id)
         if gs is None:
             raise NotFoundError("Golden SQL not found", code="GOLDEN_SQL_NOT_FOUND")
-        ds = await self._require_dataset(gs.dataset_id)
+        ds = await self._require_dataset(gs.dataset_id, tenant_id=tenant_id)
         check_dataset(ctx, ds)
         return gs
 
     async def create_golden_sql(
         self, payload: GoldenSQLCreate, ctx: UserSecurityContext
     ) -> GoldenSQL:
-        ds = await self._require_dataset(payload.dataset_id)
+        tenant_id = ctx.effective_tenant_id
+        ds = await self._require_dataset(payload.dataset_id, tenant_id=tenant_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
         if payload.is_verified or payload.status == "verified":
             assert_admin(ctx, "create pre-verified Golden SQL entries")
@@ -861,6 +983,7 @@ class SemanticService:
                     code="GOLDEN_SQL_EXISTS",
                 )
         gs = GoldenSQL(
+            tenant_id=tenant_id,
             dataset_id=ds.id,
             code=payload.code,
             question=payload.question,
@@ -883,10 +1006,11 @@ class SemanticService:
     async def update_golden_sql(
         self, golden_sql_id: uuid.UUID, payload: GoldenSQLUpdate, ctx: UserSecurityContext
     ) -> GoldenSQL:
-        gs = await self._repo.get_golden_sql_by_id(golden_sql_id)
+        tenant_id = ctx.effective_tenant_id
+        gs = await self._repo.get_golden_sql_by_id(golden_sql_id, tenant_id=tenant_id)
         if gs is None:
             raise NotFoundError("Golden SQL not found", code="GOLDEN_SQL_NOT_FOUND")
-        ds = await self._require_dataset(gs.dataset_id)
+        ds = await self._require_dataset(gs.dataset_id, tenant_id=tenant_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
         for field in (
             "code",
@@ -902,7 +1026,12 @@ class SemanticService:
             val = getattr(payload, field)
             if val is not None:
                 setattr(gs, field, val)
-        await mark_entity_stale(self._repo.session, entity_type="golden_sql", entity_id=gs.id)
+        await mark_entity_stale(
+            self._repo.session,
+            entity_type="golden_sql",
+            entity_id=gs.id,
+            tenant_id=tenant_id,
+        )
         await self._repo.commit()
         await self._repo.refresh(gs)
         return gs
@@ -914,29 +1043,43 @@ class SemanticService:
         ctx: UserSecurityContext,
     ) -> GoldenSQL:
         assert_admin(ctx, "verify or revoke Golden SQL entries")
-        gs = await self._repo.get_golden_sql_by_id(golden_sql_id)
+        tenant_id = ctx.effective_tenant_id
+        gs = await self._repo.get_golden_sql_by_id(golden_sql_id, tenant_id=tenant_id)
         if gs is None:
             raise NotFoundError("Golden SQL not found", code="GOLDEN_SQL_NOT_FOUND")
         gs.is_verified = payload.is_verified
         gs.status = payload.status or ("verified" if payload.is_verified else "pending_review")
         if not gs.is_verified or gs.status in {"draft", "pending_review", "deprecated", "rejected"}:
             await invalidate_entity_embeddings(
-                self._repo.session, entity_type="golden_sql", entity_id=gs.id
+                self._repo.session,
+                entity_type="golden_sql",
+                entity_id=gs.id,
+                tenant_id=tenant_id,
             )
         else:
-            await mark_entity_stale(self._repo.session, entity_type="golden_sql", entity_id=gs.id)
+            await mark_entity_stale(
+                self._repo.session,
+                entity_type="golden_sql",
+                entity_id=gs.id,
+                tenant_id=tenant_id,
+            )
         await self._repo.commit()
         await self._repo.refresh(gs)
         return gs
 
     async def delete_golden_sql(self, golden_sql_id: uuid.UUID, ctx: UserSecurityContext) -> None:
-        gs = await self._repo.get_golden_sql_by_id(golden_sql_id)
+        tenant_id = ctx.effective_tenant_id
+        gs = await self._repo.get_golden_sql_by_id(golden_sql_id, tenant_id=tenant_id)
         if gs is None:
             raise NotFoundError("Golden SQL not found", code="GOLDEN_SQL_NOT_FOUND")
-        ds = await self._require_dataset(gs.dataset_id)
+        ds = await self._require_dataset(gs.dataset_id, tenant_id=tenant_id)
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
         await invalidate_entity_embeddings(
-            self._repo.session, entity_type="golden_sql", entity_id=gs.id, delete_rows=True
+            self._repo.session,
+            entity_type="golden_sql",
+            entity_id=gs.id,
+            tenant_id=tenant_id,
+            delete_rows=True,
         )
         await self._repo.delete(gs)
         await self._repo.commit()
@@ -951,6 +1094,7 @@ class SemanticService:
         return await import_yaml_bundle(
             self._repo,
             payload.yaml_content,
+            tenant_id=ctx.effective_tenant_id,
             owner_id=ctx.user_id,
             default_datasource_id=payload.default_datasource_id,
             dry_run=payload.dry_run,
@@ -959,14 +1103,15 @@ class SemanticService:
     async def export_yaml(
         self, domain_code: str, ctx: UserSecurityContext
     ) -> tuple[str, dict[str, int]]:
-        domain = await self._repo.get_domain_by_code(domain_code)
+        domain = await self._repo.get_domain_by_code(domain_code, tenant_id=ctx.effective_tenant_id)
         if domain is None:
             raise NotFoundError(
                 f"Semantic domain '{domain_code}' not found", code="DOMAIN_NOT_FOUND"
             )
         assert_domain_read(ctx, domain.id)
         ctx.require("results:export")
-        for dataset in await self._repo.list_datasets(domain_id=domain.id):
+        tenant_id = ctx.effective_tenant_id
+        for dataset in await self._repo.list_datasets(tenant_id=tenant_id, domain_id=domain.id):
             check_dataset(ctx, dataset)
             from app.modules.nl2sql.policy_loader import resolve_dataset_bundle
 
@@ -982,12 +1127,21 @@ class SemanticService:
     async def search(
         self, payload: SemanticSearchRequest, ctx: UserSecurityContext
     ) -> SemanticSearchResponse:
+        tenant_id = ctx.effective_tenant_id
         if payload.domain_id is not None:
             assert_domain_read(ctx, payload.domain_id)
         if payload.dataset_id is not None:
-            ds = await self._require_dataset(payload.dataset_id)
+            ds = await self._require_dataset(payload.dataset_id, tenant_id=tenant_id)
             check_dataset(ctx, ds)
-        all_ds = list((await self._repo.session.execute(select(DataSource))).scalars().all())
+        all_ds = list(
+            (
+                await self._repo.session.execute(
+                    select(DataSource).where(DataSource.tenant_id == tenant_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
         allowed_ds_ids = {
             ds.id
             for ds in all_ds
@@ -997,6 +1151,7 @@ class SemanticService:
         return await hybrid_search(
             self._repo.session,
             payload,
+            tenant_id=tenant_id,
             allowed_domain_ids=allowed_domain_filter(ctx),
             allowed_datasource_ids=allowed_ds_ids,
             allowed_dataset_ids=set(ctx.scopes or {}),
@@ -1009,7 +1164,8 @@ class SemanticService:
     async def get_workspace(
         self, domain_code: str, ctx: UserSecurityContext
     ) -> SemanticWorkspaceResponse:
-        domain = await self._repo.get_domain_by_code(domain_code)
+        tenant_id = ctx.effective_tenant_id
+        domain = await self._repo.get_domain_by_code(domain_code, tenant_id=tenant_id)
         if domain is None:
             raise NotFoundError(
                 f"Semantic domain '{domain_code}' not found", code="DOMAIN_NOT_FOUND"

@@ -112,13 +112,17 @@ def _apply_contains_policy(
 
 
 async def indexed_terms(
-    session: AsyncSession, text: str, ids: list[uuid.UUID] | None = None
+    session: AsyncSession,
+    text: str,
+    ids: list[uuid.UUID] | None = None,
+    *,
+    tenant_id: uuid.UUID,
 ) -> list[tuple[uuid.UUID, str, str]]:
-    """Reverse lookup. Do not transfer whole PG catalogs into the planner."""
+    """Reverse lookup scoped strictly to a single tenant."""
     query = normalize(text)
     stmt = select(
         Entry.dimension_id, Entry.canonical_value, Entry.normalized_value, Entry.aliases_json
-    )
+    ).where(Entry.tenant_id == tenant_id)
     if ids is not None:
         if not ids:
             return []
@@ -147,7 +151,7 @@ async def candidates(
         return [], []
     base = select(
         Entry.canonical_value, Entry.normalized_value, Entry.hit_weight, Entry.aliases_json
-    ).where(Entry.dimension_id == dim.id)
+    ).where(Entry.tenant_id == dim.tenant_id, Entry.dimension_id == dim.id)
     pg = session.get_bind().dialect.name == "postgresql"
     if pg:
         score = func.similarity(Entry.normalized_value, key)
@@ -416,7 +420,9 @@ async def resolve_entities(
             for raw, value in enum_terms(d).items():
                 if (word := normalize(raw)) and word in q:
                     matches.setdefault(word, {})[d] = value
-    for did, word, value in await indexed_terms(session, q, [d.id for d in opened]):
+    for did, word, value in await indexed_terms(
+        session, q, [d.id for d in opened], tenant_id=bundle.datasource.tenant_id
+    ):
         matches.setdefault(word, {})[dims[did]] = value
     # Look for a substring shared by multiple SKUs, even if no complete SKU was mentioned.
     for dim in opened:
@@ -557,7 +563,12 @@ async def mask_messages(
         except ValueError:
             decoded.append(m["content"])
     text = "\n".join(flatten(decoded))
-    private.update(t for _, t, _ in await indexed_terms(session, text))
+    private.update(
+        t
+        for _, t, _ in await indexed_terms(
+            session, text, tenant_id=bundle.datasource.tenant_id
+        )
+    )
     normalized = normalize(text)
     terms = sorted((t for t in private if t and t in normalized), key=len, reverse=True)
     if not terms:

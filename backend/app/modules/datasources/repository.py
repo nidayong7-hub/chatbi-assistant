@@ -17,21 +17,46 @@ class DatasourceRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def list_all(self, *, active_only: bool = True) -> list[DataSource]:
-        stmt = select(DataSource).order_by(DataSource.created_at.desc())
+    @property
+    def session(self) -> AsyncSession:
+        return self._session
+
+    async def list_all(self, *, tenant_id: uuid.UUID, active_only: bool = True) -> list[DataSource]:
+        stmt = (
+            select(DataSource)
+            .where(DataSource.tenant_id == tenant_id)
+            .order_by(DataSource.created_at.desc())
+        )
         if active_only:
             stmt = stmt.where(DataSource.is_active.is_(True))
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
-    async def get_by_id(self, datasource_id: uuid.UUID) -> DataSource | None:
+    async def count_non_sandbox(self, tenant_id: uuid.UUID) -> int:
+        stmt = select(func.count(DataSource.id)).where(
+            DataSource.tenant_id == tenant_id,
+            DataSource.engine_type != "duckdb",
+        )
+        return int((await self._session.execute(stmt)).scalar_one() or 0)
+
+    async def get_by_id(
+        self, datasource_id: uuid.UUID, *, tenant_id: uuid.UUID
+    ) -> DataSource | None:
         result = await self._session.execute(
-            select(DataSource).where(DataSource.id == datasource_id)
+            select(DataSource).where(
+                DataSource.id == datasource_id,
+                DataSource.tenant_id == tenant_id,
+            )
         )
         return result.scalar_one_or_none()
 
-    async def get_by_name(self, name: str) -> DataSource | None:
-        result = await self._session.execute(select(DataSource).where(DataSource.name == name))
+    async def get_by_name(self, name: str, *, tenant_id: uuid.UUID) -> DataSource | None:
+        result = await self._session.execute(
+            select(DataSource).where(
+                DataSource.name == name,
+                DataSource.tenant_id == tenant_id,
+            )
+        )
         return result.scalar_one_or_none()
 
     async def list_active_schemaless_datasets(self, datasource_id: uuid.UUID) -> list[Dataset]:

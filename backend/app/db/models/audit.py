@@ -5,14 +5,27 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import BigInteger, Boolean, Float, ForeignKey, Integer, String, Text, Uuid
+from sqlalchemy import BigInteger, Boolean, Float, ForeignKey, Index, Integer, String, Text, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base, JSONType, TimestampMixin, UUIDPrimaryKeyMixin
+from app.db.models.tenant import DEFAULT_TENANT_ID
 
 
 class QueryTrace(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "query_traces"
+    __table_args__ = (
+        Index("ix_query_traces_tenant_created", "tenant_id", "created_at"),
+        Index("ix_query_traces_tenant_user", "tenant_id", "user_id"),
+    )
+
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
     access_stamp: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     request_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
@@ -110,7 +123,15 @@ class LLMEgressAudit(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     """Immutable audit log for every outbound call through the LLM Egress Gateway."""
 
     __tablename__ = "llm_egress_audits"
+    __table_args__ = (Index("ix_llm_egress_audits_tenant_created", "tenant_id", "created_at"),)
 
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
     request_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     user_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),

@@ -20,7 +20,7 @@ from app.modules.datasources.resolver import get_connector_resolver
 
 def test_head_and_csv():
     scripts = ScriptDirectory.from_config(Config("alembic.ini"))
-    assert scripts.get_heads() == ["0011_access_v2"]
+    assert scripts.get_heads() == ["0012_multi_tenant"]
     assert len(scripts.get_heads()[0]) <= 32
     assert cell(-12) == -12
     for s in ["  =A1", " +1", "\tstart", " \rnow", "@x", "-2"]:

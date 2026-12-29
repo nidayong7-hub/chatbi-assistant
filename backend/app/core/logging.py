@@ -13,6 +13,7 @@ from typing import Any
 REDACTED = "[REDACTED]"
 
 _request_id_ctx: ContextVar[str] = ContextVar("request_id", default="-")
+_tenant_id_ctx: ContextVar[str] = ContextVar("tenant_id", default="-")
 
 _SENSITIVE_KEY_PARTS = (
     "password",
@@ -102,6 +103,16 @@ def get_request_id() -> str:
     return _request_id_ctx.get()
 
 
+def set_tenant_id(tenant_id: str) -> None:
+    """Bind current effective tenant ID to the active async context."""
+    _tenant_id_ctx.set(tenant_id)
+
+
+def get_tenant_id() -> str:
+    """Return current effective tenant ID or '-' outside an authenticated context."""
+    return _tenant_id_ctx.get()
+
+
 def redact_text(value: str) -> str:
     """Scrub secret values, bearer tokens, and DSN passwords from text."""
     result = value
@@ -144,6 +155,7 @@ class SensitiveDataFilter(logging.Filter):
         record.msg = redact_text(rendered)
         record.args = ()
         record.request_id = get_request_id()
+        record.tenant_id = get_tenant_id()
         return True
 
 
@@ -156,12 +168,17 @@ class JsonLogFormatter(logging.Formatter):
             "level": record.levelname,
             "logger": record.name,
             "request_id": getattr(record, "request_id", get_request_id()),
+            "tenant_id": getattr(record, "tenant_id", get_tenant_id()),
             "message": redact_text(record.getMessage()),
         }
 
         extras: dict[str, Any] = {}
         for key, val in record.__dict__.items():
-            if key in _STANDARD_RECORD_ATTRS or key == "request_id" or key.startswith("_"):
+            if (
+                key in _STANDARD_RECORD_ATTRS
+                or key in {"request_id", "tenant_id"}
+                or key.startswith("_")
+            ):
                 continue
             extras[key] = REDACTED if _is_sensitive_key(key) else redact_value(val)
         if extras:

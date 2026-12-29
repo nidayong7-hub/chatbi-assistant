@@ -7,10 +7,12 @@ import {
   api,
   getSessionEpoch,
   setAccessToken,
+  setActiveTenantId,
   USE_MOCK,
 } from "@/lib/api";
 import {
   canAccessDevTrace,
+  isSuperAdminUser,
   sanitizeTraceForBusinessView,
   sanitizeTraceMapForUser,
 } from "@/lib/authz";
@@ -27,6 +29,7 @@ import {
   INITIAL_RULES,
 } from "@/lib/mock-semantic-data";
 import type {
+  ActiveTenantContext,
   AgentTrace,
   BusinessRule,
   DatasourceItem,
@@ -35,6 +38,7 @@ import type {
   LoginRequest,
   SemanticDimension,
   SemanticMetric,
+  TenantItem,
   UserProfile,
 } from "@/types/contracts";
 
@@ -57,6 +61,12 @@ interface AppContextValue {
   authStatus: AuthStatus;
   setAuthStatus: React.Dispatch<React.SetStateAction<AuthStatus>>;
   canViewDevTrace: boolean;
+  activeTenant: ActiveTenantContext | null;
+  managedTenants: TenantItem[];
+  refreshManagedTenants: () => Promise<void>;
+  switchActiveTenant: (
+    target: { id: string; code: string; name: string } | null
+  ) => void;
   resetUserScopedState: () => void;
   switchUser: (
     nextUser: UserProfile | null,
@@ -129,6 +139,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [authStatus, setAuthStatus] = React.useState<AuthStatus>(
     USE_MOCK ? "authenticated" : "loading"
   );
+  const [delegatedTenant, setDelegatedTenant] =
+    React.useState<ActiveTenantContext | null>(null);
+  const [managedTenants, setManagedTenants] = React.useState<TenantItem[]>([]);
 
   const [datasources, setDatasources] = React.useState<DatasourceItem[]>(() =>
     USE_MOCK ? INITIAL_DATASOURCES : []
@@ -191,6 +204,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         advanceSessionEpoch();
       }
       // Always wipe previous user's scoped state and cache BEFORE switching
+      setActiveTenantId(null);
+      setDelegatedTenant(null);
+      setManagedTenants([]);
       resetUserScopedState();
       prevUserIdRef.current = nextUser?.id ?? null;
 
@@ -409,12 +425,69 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [user]
   );
 
+  const activeTenant: ActiveTenantContext | null = React.useMemo(() => {
+    if (delegatedTenant) return delegatedTenant;
+    if (!user?.tenant_id) return null;
+    return {
+      id: user.tenant_id,
+      code: user.tenant_code ?? "default",
+      name: user.tenant_name ?? "默认租户",
+      isDelegated: false,
+    };
+  }, [delegatedTenant, user?.tenant_code, user?.tenant_id, user?.tenant_name]);
+
+  const refreshManagedTenants = React.useCallback(async () => {
+    if (!isSuperAdminUser(user)) {
+      setManagedTenants([]);
+      return;
+    }
+    try {
+      const resp = await api.getPlatformTenants({ page_size: 100 });
+      setManagedTenants(resp.items);
+    } catch {
+      // Keep existing tenant list on transient failure
+    }
+  }, [user]);
+
+  React.useEffect(() => {
+    if (authStatus !== "authenticated" || !isSuperAdminUser(user)) {
+      setManagedTenants([]);
+      return;
+    }
+    void refreshManagedTenants();
+  }, [authStatus, refreshManagedTenants, user]);
+
+  const switchActiveTenant = React.useCallback(
+    (target: { id: string; code: string; name: string } | null) => {
+      if (!isSuperAdminUser(user)) return;
+      advanceSessionEpoch();
+      resetUserScopedState();
+      if (!target || target.id === user?.tenant_id) {
+        setActiveTenantId(null);
+        setDelegatedTenant(null);
+        return;
+      }
+      setActiveTenantId(target.id);
+      setDelegatedTenant({
+        id: target.id,
+        code: target.code,
+        name: target.name,
+        isDelegated: true,
+      });
+    },
+    [resetUserScopedState, user]
+  );
+
   const value: AppContextValue = {
     user,
     setUser,
     authStatus,
     setAuthStatus,
     canViewDevTrace,
+    activeTenant,
+    managedTenants,
+    refreshManagedTenants,
+    switchActiveTenant,
     resetUserScopedState,
     switchUser,
     login,

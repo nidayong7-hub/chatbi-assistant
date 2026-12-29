@@ -26,7 +26,7 @@ from app.modules.llm_gateway.gateway import LLMGateway
 from app.modules.nl2sql.compiler import shift_period
 from app.modules.query_guard import UserSecurityContext
 
-from .cache import digest, handoffs, locks, options, snapshot
+from .cache import digest, handoffs, lock_for, options, snapshot
 from .layout import Board, Json, invalid, load
 from .query import Runner, count_metric, key_for, read
 from .schemas import Card, Choices, Drill, Insights, Revision, Run, Save, Snapshot
@@ -126,9 +126,10 @@ async def choices(view: View, payload: Choices, resolver: Source) -> Json:
     values = sorted(visible_values)
     items = []
     end = payload.cursor + 50
+    tid = view.ctx.effective_tenant_id
     for value in values[payload.cursor : end]:
         ref = uuid4().hex
-        options.put(digest(view.token, payload.key, ref), value)
+        options.put(digest(view.token, payload.key, ref, tenant_id=tid), value, tenant_id=tid)
         items.append(dict(ref=ref, label=value))
     return dict(items=items, next_cursor=end if len(values) > end else None)
 
@@ -189,6 +190,7 @@ async def audit(
     view: Board, c: Card, action: str, start: float, rows: int, error: str | None = None
 ) -> UUID:
     trace = QueryTrace(
+        tenant_id=view.ctx.effective_tenant_id,
         access_stamp=view.ctx.stamp,
         id=uuid4(),
         request_id=get_request_id(),
@@ -224,14 +226,19 @@ async def query(view: View, card_key: str, payload: Run, resolver: Source) -> Js
     start = time.monotonic()
     runner = Runner(view, view.bundles[c.dataset_id], resolver)
     key = key_for(view, c, payload)
+    tid = view.ctx.effective_tenant_id
     try:
         view.check(c)
-        async with locks[hash(key) % len(locks)]:
-            data = None if payload.force or payload.force_refresh else await snapshot(key)
+        async with lock_for(tid, key):
+            data = (
+                None
+                if payload.force or payload.force_refresh
+                else await snapshot(key, tenant_id=tid)
+            )
             hit = data is not None
             if data is None:
                 data = await runner.card(c, payload.filters)
-                await snapshot(key, data)
+                await snapshot(key, data, tenant_id=tid)
     except AppError as exc:
         await audit(view, c, "查询", start, 0, exc.code)
         raise
@@ -303,10 +310,12 @@ async def drill(view: View, card_key: str, payload: Drill, request: Request) -> 
         + "变化，按适用维度拆解主要来源。"
     )
     ref = uuid4().hex
+    tid = view.ctx.effective_tenant_id
     handoffs.put(
-        digest(request.headers.get("authorization", ""), view.ctx.user_id, ref),
-        (view.domain.id, c.dataset_id, view.token, prefill),
+        digest(request.headers.get("authorization", ""), view.ctx.user_id, ref, tenant_id=tid),
+        (tid, view.domain.id, c.dataset_id, view.token, prefill),
         120,
+        tenant_id=tid,
     )
     return dict(handoff_ref=ref, expires_at=utc_now() + timedelta(seconds=120))
 
@@ -316,15 +325,17 @@ async def insights(
     view: View, payload: Insights, gateway: LLMGateway | None = Depends(get_llm_gateway)
 ) -> Json:
     reason = view.reason()
+    tid = view.ctx.effective_tenant_id
     if reason:
         view.db.add(
             LLMEgressAudit(
+                tenant_id=tid,
                 request_id=get_request_id(),
                 user_id=view.ctx.user_id,
                 provider="dashboard",
                 model_name="blocked",
                 allowed=False,
-                payload_sha256=digest(view.token),
+                payload_sha256=digest(view.token, tenant_id=tid),
                 block_reason=reason,
             )
         )
@@ -360,6 +371,7 @@ async def insights(
             ],
             domain_id=view.domain.id,
             user_id=view.ctx.user_id,
+            tenant_id=tid,
             metadata={"is_aggregated_summary": True},
             dlp_level="L1",
             max_retries=0,

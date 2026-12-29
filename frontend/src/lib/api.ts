@@ -1697,7 +1697,7 @@ export const api = {
           }
           sawValidDone = true;
         }
-        return projectEvent({ event: currentEvent, ...parsed } as ChatSSEEvent);
+        return projectEvent({ ...parsed, event: currentEvent } as ChatSSEEvent);
       };
 
       while (true) {
@@ -1712,10 +1712,7 @@ export const api = {
           for (const chunk of buffer.split("\n\n")) {
             const evt = parseFrame(chunk);
             if (evt) yield evt;
-            if (terminalError) {
-              await reader.cancel().catch(() => undefined);
-              return;
-            }
+            if (terminalError || sawValidDone) return;
           }
           break;
         }
@@ -1735,8 +1732,8 @@ export const api = {
         for (const chunk of parts) {
           const evt = parseFrame(chunk);
           if (evt) yield evt;
-          if (terminalError) {
-            await reader.cancel().catch(() => undefined);
+          if (terminalError || sawValidDone) {
+            void reader.cancel().catch(() => undefined);
             return;
           }
         }

@@ -21,6 +21,7 @@ try {
         esModuleInterop: true,
         skipLibCheck: true,
         strict: true,
+        typeRoots: [path.join(rootDir, "node_modules/@types")],
         baseUrl: rootDir,
         paths: {
           "@/*": ["src/*"],
@@ -29,7 +30,8 @@ try {
         outDir,
       },
       files: [
-        path.join(rootDir, "src", "lib", "authz.ts"),
+        path.join(rootDir, "src", "lib", "api.ts"),
+        path.join(rootDir, "src", "lib", "url-ask.ts"),
         path.join(rootDir, "src", "lib", "navigation.ts"),
       ],
     })
@@ -40,9 +42,13 @@ try {
     stdio: "inherit",
   });
 
+  // Preserve the @/lib alias in the temporary CommonJS build.
+  fs.mkdirSync(path.join(outDir, "node_modules/@"), { recursive: true });
+  fs.symlinkSync(path.join(outDir, "lib"), path.join(outDir, "node_modules/@/lib"), "junction");
+
   execFileSync(
     process.execPath,
-    ["--test", path.join(rootDir, "tests", "navigation.test.mjs")],
+    ["--test", path.join(rootDir, "tests", "navigation.test.mjs"), path.join(rootDir, "tests", "chat.test.mjs")],
     {
       cwd: rootDir,
       stdio: "inherit",

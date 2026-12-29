@@ -199,7 +199,7 @@ class Runner:
             for col in ast.find_all(exp.Column):
                 if col.find_ancestor(exp.Order) and col.name == m.code:
                     continue
-                if not safe_column(b, col.name):
+                if not isinstance(col.this, exp.Identifier) or not safe_column(b, col.this):
                     raise ForbiddenError("列不可用")
         guard = SqlGlotQueryGuardrail()
         ctx = self.board.ctx

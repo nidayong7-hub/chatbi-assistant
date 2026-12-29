@@ -308,3 +308,183 @@ async def test_manage_and_projection(setup_board, client, db_session, seeded_use
     res = await client.get(path + f"/metrics/{m.id}", headers=v)
     assert res.status_code == 200
     assert "private_orders" not in res.text and "SELECT" not in res.text
+
+
+@pytest.fixture
+async def v2_board(setup_board, db_session, seeded_users):
+    from app.db.models import AccessState
+    from app.modules.access.engine import binding
+    from app.modules.access.models import Attribute, Condition, Config, Membership, Policy
+    from sqlalchemy import delete
+
+    _, _, _, _, metric = setup_board
+    ds = await db_session.get(Dataset, metric.dataset_id)
+    # Ensure only the V2 attribute predicate can exclude the west row.
+    await db_session.execute(delete(RLSPolicy).where(RLSPolicy.dataset_id == ds.id))
+    uid = str(seeded_users["viewer"]["id"])
+    hidden = ["commission_fee", "net_settlement_amount", "major_name", "case_address"]
+    ds.columns_json = [*ds.columns_json, *({"name": name} for name in hidden)]
+    for name in hidden:
+        db_session.add(
+            Dimension(
+                dataset_id=ds.id, code=name, name=name, column_expr=name, enum_values_json=["x"]
+            )
+        )
+    cfg = Config(
+        members={uid: Membership(values={"area": "east"})},
+        attributes={"area": Attribute(name="area")},
+        policies=[
+            Policy(
+                dataset=ds.id,
+                binding=binding(ds),
+                role="viewer",
+                allow=[[Condition(column="region", source="attribute", key="area")]],
+                columns={
+                    "region": "allow",
+                    "day": "allow",
+                    "amount": "allow",
+                    **dict.fromkeys(hidden, "deny"),
+                },
+            )
+        ],
+    )
+    state = AccessState(revision=1, config=cfg.model_dump(mode="json"))
+    db_session.add(state)
+    await db_session.commit()
+    return ds, state, hidden
+
+
+async def test_v2_dashboard_queries_and_snapshot(setup_board, v2_board, client, db_session):
+    from uuid import uuid4
+
+    path, viewer, admin, conn, metric = setup_board
+    _, state, hidden = v2_board
+    response = await client.get(path, headers=viewer)
+    board = response.json()
+    assert board["datasets"][0]["timed"] is True
+    assert all(name not in response.text for name in hidden)
+    assert len(board["filters"]) == 1
+    key = board["filters"][0]["key"]
+    options = await client.post(
+        path + "/filter-options",
+        headers=viewer,
+        json=dict(layout_token=board["layout_token"], key=key),
+    )
+    items = options.json()["items"]
+    assert [i["label"] for i in items] == ["east"]
+    body = run(board)
+    profile = (await client.post(path + "/profile", headers=viewer, json=body)).json()
+    assert profile["rls"] and profile["covered"] == 1
+    assert (profile["earliest"], profile["latest"]) == ("2025-11-01", "2026-11-01")
+    assert {c["chart_type"] for c in board["cards"]} == {"kpi", "line", "pie", "bar", "table"}
+    for card in board["cards"]:
+        url = path + "/cards/" + card["card_key"]
+        res = await client.post(url + "/query", headers=viewer, json=body)
+        assert res.status_code == 200, res.text
+        assert "west" not in res.text
+        if card["chart_type"] == "kpi":
+            assert res.json()["rows"] == [[10]]
+            kpi = url
+            ref = dict(body, result_ref=res.json()["result_ref"])
+    csv = await client.post(kpi + "/export", headers=viewer, json=ref)
+    assert csv.status_code == 200 and csv.content.decode("utf-8-sig").splitlines() == ["金额", "10"]
+    filtered = run(board)
+    filtered["filters"]["enums"] = [dict(key=key, refs=[items[0]["ref"]])]
+    result = await client.post(kpi + "/query", headers=viewer, json=filtered)
+    assert result.json()["rows"] == [[10]]
+    # A legacy principal still sees both regions on the same dataset.
+    legacy = (await client.get(path, headers=admin)).json()
+    assert (await client.post(kpi + "/query", headers=admin, json=run(legacy))).json()["rows"] == [
+        [30]
+    ]
+    before = len(conn.sql)
+    other = {**viewer, "X-Tenant-Id": str(uuid4())}
+    assert (await client.post(kpi + "/export", headers=other, json=ref)).status_code == 403
+    for name in hidden:
+        metric.expression_sql = f'SUM("{name}")'
+        await db_session.commit()
+        current = (await client.get(path, headers=viewer)).json()
+        denied = await client.post(kpi + "/query", headers=viewer, json=run(current))
+        assert denied.status_code == 403
+        assert (await client.post(kpi + "/export", headers=viewer, json=ref)).status_code == 409
+    state.config = {**state.config, "members": dict.fromkeys(state.config["members"], {})}
+    state.revision += 1
+    await db_session.commit()
+    assert (await client.get(path, headers=viewer)).status_code == 403
+    assert (await client.post(kpi + "/export", headers=viewer, json=ref)).status_code == 403
+    assert len(conn.sql) == before
+
+
+async def test_v2_invalid_or_denied_time_column(setup_board, v2_board, client, db_session):
+    path, viewer, _, conn, _ = setup_board
+    ds, _, hidden = v2_board
+    for name in [*hidden, 'day" OR 1=1 --', "day; DROP TABLE orders", "t.day", '"day"', "unknown"]:
+        ds.default_time_column = name
+        await db_session.commit()
+        board = (await client.get(path, headers=viewer)).json()
+        assert not board["datasets"][0]["timed"]
+        url = path + "/cards/" + board["cards"][0]["card_key"] + "/query"
+        res = await client.post(url, headers=viewer, json=run(board))
+        assert res.status_code == 403 and "SQL_GUARD_BLOCKED" in res.text
+    assert not conn.sql
+
+
+def test_dashboard_column_identity():
+    from uuid import uuid4
+
+    from app.modules.dashboards.layout import safe_column
+    from app.modules.nl2sql.policy_loader import ResolvedDatasetBundle
+    from app.modules.query_guard import CLSRule
+    from sqlglot import exp
+
+    ds = Dataset(
+        source_table="orders",
+        columns_json=[
+            {"name": n} for n in ("day", '"Mixed"', '"""nested"""', 'a"b', "x -- comment", "a.b")
+        ],
+    )
+    bundle = ResolvedDatasetBundle(Domain(), ds, DataSource(id=uuid4()), "postgres")
+    assert safe_column(bundle, "DAY")
+    assert safe_column(bundle, exp.to_identifier("Mixed", quoted=True))
+    for name in ("Mixed", "mixed", "nested", "a", "b", "x", "day\n", "a.b"):
+        assert not safe_column(bundle, name)
+    bundle.cls_rules = [CLSRule(column_name='"DAY"', action="deny")]
+    assert not safe_column(bundle, "day")
+    bundle.dialect = "mysql"
+    bundle.mapped = True
+    ds.columns_json = [{"name": "Day"}, {"name": "`other`"}]
+    bundle.cls_rules = []
+    assert safe_column(bundle, "DAY")
+    assert not safe_column(bundle, "other")
+    bundle.cls_rules = [CLSRule(column_name="Day", action="mask_partial")]
+    assert not safe_column(bundle, "day")
+
+
+async def test_v2_dimension_case_variants_keep_restrictions(
+    setup_board, v2_board, client, db_session
+):
+    path, viewer, _, _, _ = setup_board
+    ds, _, _ = v2_board
+    db_session.add_all(
+        [
+            Dimension(
+                dataset_id=ds.id,
+                code="private_area",
+                name="区域",
+                column_expr="REGION",
+                is_sensitive=True,
+            ),
+            Dimension(
+                dataset_id=ds.id,
+                code="monthly",
+                name="日期",
+                column_expr="DAY",
+                is_time_dimension=True,
+                allowed_granularities_json=["month"],
+            ),
+        ]
+    )
+    await db_session.commit()
+    board = (await client.get(path, headers=viewer)).json()
+    assert board["filters"] == []
+    assert board["grains"] == ["month"]

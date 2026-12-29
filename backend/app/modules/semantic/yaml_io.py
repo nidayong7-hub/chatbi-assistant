@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 import yaml
 from pydantic import ValidationError
@@ -195,6 +196,7 @@ async def import_yaml_bundle(
     owner_id: uuid.UUID | None = None,
     default_datasource_id: uuid.UUID | None = None,
     dry_run: bool = False,
+    actor_ctx: Any = None,
 ) -> YamlImportSummary:
     """Validate and idempotently upsert a semantic YAML bundle."""
     bundle = parse_yaml_bundle(yaml_content)
@@ -275,6 +277,20 @@ async def import_yaml_bundle(
                 )
                 repo.add(dataset)
                 await repo.flush()
+                init_cols = [
+                    str(c["name"])
+                    for c in (dataset.columns_json or [])
+                    if isinstance(c, dict) and c.get("name")
+                ]
+                if init_cols:
+                    from app.modules.access.engine import register_dataset_classified_columns
+
+                    await register_dataset_classified_columns(
+                        repo.session,
+                        tenant_id=tenant_id,
+                        dataset_id=dataset.id,
+                        column_names=init_cols,
+                    )
                 dataset_ids_by_code[ds_item.code] = dataset.id
         else:
             if (
@@ -293,11 +309,34 @@ async def import_yaml_bundle(
                 dataset.datasource_id,
                 dataset.source_schema,
                 dataset.source_table,
-            ) != (datasource_id, ds_item.source_schema, ds_item.source_table)
-            if dataset_rebound and not dry_run:
-                for bound in await repo.list_dimensions(tenant_id=tenant_id, dataset_id=dataset.id):
-                    if bound.value_mode == "open_entity":
-                        await reset_index(repo.session, bound)
+                dataset.base_sql,
+            ) != (
+                datasource_id,
+                ds_item.source_schema,
+                ds_item.source_table,
+                ds_item.base_sql,
+            )
+            if dataset_rebound:
+                if actor_ctx is not None:
+                    from app.modules.semantic.authz import assert_admin
+
+                    assert_admin(actor_ctx, "change a dataset's physical binding via YAML")
+                if not dry_run:
+                    for bound in await repo.list_dimensions(
+                        tenant_id=tenant_id, dataset_id=dataset.id
+                    ):
+                        if bound.value_mode == "open_entity":
+                            await reset_index(repo.session, bound)
+                    from app.modules.access.engine import invalidate_dataset_policies
+
+                    actor_name = getattr(actor_ctx, "username", None) or "yaml_import"
+                    await invalidate_dataset_policies(
+                        repo.session,
+                        tenant_id=tenant_id,
+                        dataset_id=dataset.id,
+                        actor=str(actor_name),
+                        reason="YAML物理绑定变更·重置授权",
+                    )
             changed |= _set_if_changed(dataset, "datasource_id", datasource_id)
             changed |= _set_if_changed(dataset, "name", ds_item.name)
             changed |= _set_if_changed(dataset, "description", ds_item.description)

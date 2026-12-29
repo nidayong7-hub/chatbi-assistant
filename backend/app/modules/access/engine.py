@@ -146,12 +146,33 @@ def _normalize_attr_values(raw: Any) -> list[str]:
     return []
 
 
-def classified_columns_for(ds: Dataset, cfg: Config) -> set[str] | None:
-    """Return casefolded set of explicitly classified columns for ds, or None if uninitialized.
+def extract_column_names(expr: str) -> set[str] | None:
+    """Extract casefolded physical column names referenced by expr via sqlglot AST.
 
-    Once a dataset has an explicit inventory in ``cfg.dataset_classified`` OR has any policy
-    recorded against it, any column NOT in that set is treated as unclassified -> ``deny``
-    across ALL tiers including ``admin``.
+    Returns ``None`` on parse failure so callers can fail closed (treat as restricted).
+    """
+    cleaned = (expr or "").strip()
+    if not cleaned:
+        return None
+    try:
+        import sqlglot
+        from sqlglot import exp
+
+        node = sqlglot.parse_one(cleaned)
+        cols = {c.name.strip().strip('"`').casefold() for c in node.find_all(exp.Column) if c.name}
+        if not cols:
+            # Literal or bare constant expression without column ref -> treat conservatively
+            return None
+        return cols
+    except Exception:
+        return None
+
+
+def classified_columns_for(ds: Dataset, cfg: Config) -> set[str]:
+    """Return casefolded set of explicitly classified columns for ds (fail-closed).
+
+    If ``cfg.dataset_classified`` lacks an entry or stores an empty list AND no policy exists,
+    returns ``set()`` so ALL columns default to ``deny`` across ALL tiers including ``admin``.
     """
     key = str(ds.id)
     if key in cfg.dataset_classified:
@@ -159,7 +180,7 @@ def classified_columns_for(ds: Dataset, cfg: Config) -> set[str] | None:
     policies = [p for p in cfg.policies if p.dataset == ds.id]
     if policies:
         return {c.casefold() for p in policies for c in p.columns}
-    return None
+    return set()
 
 
 def decision(
@@ -197,11 +218,7 @@ def decision(
     for r in admin_default_roles:
         unrestricted = True
         admin_cols = {
-            col: (
-                "allow"
-                if (classified_set is None or col.casefold() in classified_set)
-                else "deny"
-            )
+            col: ("allow" if col.casefold() in classified_set else "deny")
             for col in ds_fields
         }
         grants.append(
@@ -285,15 +302,15 @@ def decision(
     effective_columns: dict[str, str] = {}
     unclassified_columns: list[str] = []
     for col in ds_fields:
-        is_unclassified = (
-            classified_set is not None and col.casefold() not in classified_set
-        ) or any(not g["default_allow"] and col not in g["columns"] for g in grants)
+        is_unclassified = col.casefold() not in classified_set or any(
+            not g["default_allow"] and col not in g["columns"] for g in grants
+        )
         if is_unclassified:
             unclassified_columns.append(col)
     for col in all_cols:
         levels: list[str] = []
         for g in grants:
-            if classified_set is not None and col.casefold() not in classified_set:
+            if col.casefold() not in classified_set:
                 levels.append("deny")
             elif g["default_allow"]:
                 levels.append(g["columns"].get(col, "deny"))
@@ -371,18 +388,17 @@ async def restricted_columns_by_dataset(
     restricted: dict[UUID, set[str]] = {}
     for ds in await db.scalars(ds_stmt):
         cfg = states.get(ds.tenant_id)
+        ds_cols = fields(ds)
         if cfg is None:
+            if ds_cols:
+                restricted[ds.id] = {col.casefold() for col in ds_cols}
             continue
         policies = [p for p in cfg.policies if p.dataset == ds.id]
         classified_set = classified_columns_for(ds, cfg)
-        if not policies and classified_set is None:
-            continue
-        ds_cols = fields(ds)
         bad: set[str] = set()
-        if classified_set is not None:
-            for col in ds_cols:
-                if col.casefold() not in classified_set:
-                    bad.add(col.casefold())
+        for col in ds_cols:
+            if col.casefold() not in classified_set:
+                bad.add(col.casefold())
         for p in policies:
             for col in ds_cols:
                 if p.columns.get(col, "deny") != "allow":
@@ -440,20 +456,32 @@ async def invalidate_dataset_policies(
             )
         )
         if role_ids:
-            user_ids = (
-                select(UserRole.user_id)
-                .join(User, User.id == UserRole.user_id)
-                .where(User.tenant_id == tenant_id, UserRole.role_id.in_(role_ids))
-            )
-            await db.execute(
-                update(RefreshToken)
-                .where(
-                    RefreshToken.tenant_id == tenant_id,
-                    RefreshToken.user_id.in_(user_ids),
-                    RefreshToken.revoked_at.is_(None),
+            uid_rows = sorted(
+                set(
+                    await db.scalars(
+                        select(UserRole.user_id)
+                        .join(User, User.id == UserRole.user_id)
+                        .where(User.tenant_id == tenant_id, UserRole.role_id.in_(role_ids))
+                    )
                 )
-                .values(revoked_at=utc_now())
             )
+            if uid_rows:
+                # Lock affected users in ascending ID order to serialize with /auth/refresh.
+                await db.execute(
+                    select(User.id)
+                    .where(User.id.in_(uid_rows))
+                    .order_by(User.id.asc())
+                    .with_for_update()
+                )
+                await db.execute(
+                    update(RefreshToken)
+                    .where(
+                        RefreshToken.tenant_id == tenant_id,
+                        RefreshToken.user_id.in_(uid_rows),
+                        RefreshToken.revoked_at.is_(None),
+                    )
+                    .values(revoked_at=utc_now())
+                )
     await db.flush()
 
 

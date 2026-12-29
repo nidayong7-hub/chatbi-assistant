@@ -705,6 +705,15 @@ class ChatService:
         row_count: int = 0,
         error_code: str | None = None,
     ) -> None:
+        outcome = (
+            "success"
+            if not error_code
+            else (
+                "denied"
+                if error_code in ("OPERATION_FORBIDDEN", "STALE_RESULT", "FORBIDDEN")
+                else "error"
+            )
+        )
         trace = QueryTrace(
             tenant_id=user_ctx.effective_tenant_id,
             request_id=uuid.uuid4().hex,
@@ -713,8 +722,12 @@ class ChatService:
             question="问数历史导出",
             caliber_badge="导出",
             track="export",
-            guard_status="blocked" if error_code else "passed",
-            execution_status="blocked" if error_code else "completed",
+            guard_status=(
+                "blocked"
+                if outcome == "denied"
+                else ("error" if outcome == "error" else "passed")
+            ),
+            execution_status=outcome,
             row_count=row_count,
             duration_ms=0,
             error_code=error_code,
@@ -728,11 +741,12 @@ class ChatService:
                 span_kind="CHAIN",
                 name="问数历史导出",
                 stage="export",
-                status="blocked" if error_code else "ok",
+                status="ok" if outcome == "success" else outcome,
                 attributes_json={
                     "message_id": str(message_id),
                     "format": output_format,
                     "row_count": row_count,
+                    "outcome": outcome,
                 },
             )
         )
@@ -765,6 +779,14 @@ class ChatService:
                 message_id,
                 output_format=output_format,
                 error_code=exc.code,
+            )
+            raise
+        except Exception as exc:
+            await self._audit_export(
+                user_ctx,
+                message_id,
+                output_format=output_format,
+                error_code=type(exc).__name__,
             )
             raise
 

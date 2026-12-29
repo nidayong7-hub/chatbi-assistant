@@ -161,6 +161,12 @@ def _dataset_matches_ref(ds: Dataset, ref: str) -> bool:
     norm = ref.strip().strip('"`').lower()
     if not norm:
         return False
+    # Support opaque dataset UUID references (sent by viewers redacted in explorer tree).
+    try:
+        if uuid.UUID(norm) == ds.id:
+            return True
+    except ValueError:
+        pass
     table_only = ds.source_table.strip().lower()
     full_name = (
         f"{ds.source_schema.strip().lower()}.{table_only}"

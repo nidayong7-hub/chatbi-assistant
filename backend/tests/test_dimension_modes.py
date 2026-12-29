@@ -103,10 +103,24 @@ async def test_refresh_rbac_limits_failure_and_yaml(env, client, db_session, see
     )
     assert exported.status_code == 200 or exported.status_code == 403
     from app.db.models import AccessState
+    from app.modules.access.engine import fields as dataset_fields
+    from app.modules.access.engine import register_dataset_classified_columns
 
     st = await db_session.get(AccessState, DEFAULT_TENANT_ID)
     st.config = {}
     st.revision += 1
+    await db_session.flush()
+    # Under H4 fail-closed, an empty AccessState denies all unclassified columns.
+    # Register every column on the domain's datasets so whole-domain YAML export is permitted.
+    for d_row in await db_session.scalars(
+        select(Dataset).where(Dataset.domain_id == ds_obj.domain_id)
+    ):
+        await register_dataset_classified_columns(
+            db_session,
+            tenant_id=DEFAULT_TENANT_ID,
+            dataset_id=d_row.id,
+            column_names=dataset_fields(d_row),
+        )
     await db_session.commit()
     exported = await client.get(
         "/api/v1/semantic/yaml/export?domain_code=sales&format=yaml", headers=h

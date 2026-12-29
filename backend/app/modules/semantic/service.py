@@ -14,6 +14,7 @@ from app.core.errors import BadRequestError, ConflictError, ForbiddenError, NotF
 from app.db.models.dashboards import Dashboard, DashboardCard
 from app.db.models.datasources import DataSource
 from app.db.models.semantic import BusinessRule, Dataset, Dimension, Domain, GoldenSQL, Metric
+from app.modules.access.engine import extract_column_names
 from app.modules.datasources.service import can_access_datasource
 from app.modules.python_metrics.config import PythonConfig
 from app.modules.python_metrics.governance import (
@@ -113,13 +114,23 @@ T = TypeVar("T", Dimension, Metric)
 
 
 def _dimension_cls_level(dim: Dimension, scope: dict[str, Any]) -> str:
-    """Resolve effective CLS level for a dimension's column expression (fail-closed)."""
-    col_key = dim.column_expr.strip().strip('"`').casefold()
+    """Resolve strictest CLS level for all columns referenced by dim.column_expr (fail-closed)."""
+    referenced = extract_column_names(dim.column_expr)
+    if referenced is None:
+        return "deny"
     unclassified = {str(c).casefold() for c in (scope.get("unclassified_columns") or ())}
-    if col_key in unclassified:
+    if referenced.intersection(unclassified):
         return "deny"
     cols = {str(k).casefold(): str(v) for k, v in (scope.get("columns") or {}).items()}
-    return cols.get(col_key, "allow")
+    if not cols:
+        return "allow" if not unclassified else "deny"
+    severity = {"allow": 0, "mask_partial": 1, "deny": 2}
+    worst = "allow"
+    for col_key in referenced:
+        lv = cols.get(col_key, "deny")
+        if severity.get(lv, 2) > severity[worst]:
+            worst = lv
+    return worst
 
 
 def scrub_examples(row: T, ctx: UserSecurityContext) -> T:  # noqa: UP047 - Python 3.11
@@ -808,12 +819,24 @@ class SemanticService:
         await self._repo.refresh(dim)
         return dim
 
-    async def dimension_response(self, dim: Dimension) -> DimensionResponse:
+    async def dimension_response(
+        self, dim: Dimension, ctx: UserSecurityContext | None = None
+    ) -> DimensionResponse:
         ds = await self._require_dataset(dim.dataset_id, tenant_id=dim.tenant_id)
-        response = DimensionResponse.model_validate(dim)
-        response.value_conflicts = conflicts(
-            await self._repo.list_dimensions(tenant_id=dim.tenant_id, domain_id=ds.domain_id)
+        safe_dim = scrub_examples(dim, ctx) if ctx is not None else dim
+        response = DimensionResponse.model_validate(safe_dim)
+        domain_dims = await self._repo.list_dimensions(
+            tenant_id=dim.tenant_id, domain_id=ds.domain_id
         )
+        if ctx is not None:
+            scopes = ctx.scopes or {}
+            domain_dims = [
+                d
+                for d in domain_dims
+                if _dimension_cls_level(d, scopes.get(d.dataset_id, {})) == "allow"
+                and scopes.get(d.dataset_id, {}).get("row_mode") == "all_rows"
+            ]
+        response.value_conflicts = conflicts(domain_dims)
         return response
 
     async def delete_dimension(self, dimension_id: uuid.UUID, ctx: UserSecurityContext) -> None:
@@ -1154,6 +1177,7 @@ class SemanticService:
             owner_id=ctx.user_id,
             default_datasource_id=payload.default_datasource_id,
             dry_run=payload.dry_run,
+            actor_ctx=ctx,
         )
 
     async def export_yaml(
@@ -1433,11 +1457,17 @@ class SemanticService:
                 )
             )
 
+        visible_conflict_dims = [
+            d
+            for d in dims
+            if _dimension_cls_level(d, (ctx.scopes or {}).get(d.dataset_id, {})) == "allow"
+            and (ctx.scopes or {}).get(d.dataset_id, {}).get("row_mode") == "all_rows"
+        ]
         return SemanticWorkspaceResponse(
             domain=DomainResponse.model_validate(domain),
             metrics=ui_metrics,
             dimensions=ui_dims,
-            value_conflicts=conflicts(dims),
+            value_conflicts=conflicts(visible_conflict_dims),
             rules=ui_rules,
             goldenSqls=ui_goldens,
         )

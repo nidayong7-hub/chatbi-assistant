@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -172,5 +173,30 @@ describe("Simplified capability-based sidebar visibility and route guards", () =
     assert.equal(nav.canAccessRoute(viewer, "/traces/tr_123"), false);
     assert.equal(nav.canAccessRoute(viewer, "/dashboards/"), true);
     assert.equal(nav.canAccessRoute(viewer, "/does-not-exist"), true);
+  });
+});
+
+describe("Tenant delegation rollback, refresh preservation & menu count sync (H8/M1)", () => {
+  it("rolls back X-Tenant-Id & state on failed /auth/me and preserves delegation on access refresh", () => {
+    const providerSrc = fs.readFileSync(
+      path.resolve(process.cwd(), "src/components/providers/app-provider.tsx"),
+      "utf8"
+    );
+    const tenantsSrc = fs.readFileSync(
+      path.resolve(process.cwd(), "src/app/tenants/page.tsx"),
+      "utf8"
+    );
+    const shellSrc = fs.readFileSync(
+      path.resolve(process.cwd(), "src/components/layout/app-shell.tsx"),
+      "utf8"
+    );
+    assert.match(providerSrc, /setActiveTenantId\(prevTenantId\)/);
+    assert.match(providerSrc, /setDelegatedTenant\(prevDelegated\)/);
+    assert.match(providerSrc, /setUser\(prevUser\)/);
+    assert.match(providerSrc, /throw err;/);
+    assert.match(providerSrc, /switchUser\(profile,\s*\{\s*preserveDelegation:\s*true\s*\}\)/);
+    assert.match(tenantsSrc, /try\s*\{\s*await switchActiveTenant\(/);
+    assert.match(shellSrc, /try\s*\{\s*await switchActiveTenant\(null\)/);
+    assert.equal((tenantsSrc.match(/refreshCurrentUser\(\)/g) ?? []).length >= 3, true);
   });
 });

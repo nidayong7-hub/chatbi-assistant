@@ -336,7 +336,7 @@ async def create_dimension(
     ctx: UserSecurityContext = Depends(require_operation("semantic:manage")),
     service: SemanticService = Depends(get_semantic_service),
 ) -> DimensionResponse:
-    return await service.dimension_response(await service.create_dimension(payload, ctx))
+    return await service.dimension_response(await service.create_dimension(payload, ctx), ctx)
 
 
 @router.post("/dimensions/{dimension_id}/sync-values")
@@ -366,7 +366,7 @@ async def update_dimension(
     service: SemanticService = Depends(get_semantic_service),
 ) -> DimensionResponse:
     return await service.dimension_response(
-        await service.update_dimension(dimension_id, payload, ctx)
+        await service.update_dimension(dimension_id, payload, ctx), ctx
     )
 
 

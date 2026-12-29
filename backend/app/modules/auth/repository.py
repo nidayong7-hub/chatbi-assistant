@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.auth import RefreshToken, Role, User, UserRole
 from app.db.models.semantic import Dataset, Domain
-from app.db.models.tenant import Tenant
+from app.db.models.tenant import DEFAULT_TENANT_ID, Tenant
 
 
 class AuthRepository:
@@ -45,21 +45,40 @@ class AuthRepository:
         return result.scalar_one_or_none()
 
     async def get_user_roles(self, user_id: uuid.UUID, *, tenant_id: uuid.UUID) -> list[str]:
-        """Resolve platform role + tenant-scoped roles strictly belonging to user.tenant_id."""
+        """Resolve platform super_admin + tenant-scoped roles strictly belonging to tenant_id."""
+        platform_clause = (
+            (Role.scope == "platform")
+            & (Role.name == "super_admin")
+            & or_(Role.tenant_id.is_(None), Role.tenant_id == DEFAULT_TENANT_ID)
+        )
+        tenant_clause = (
+            (Role.scope == "tenant")
+            & (Role.tenant_id == tenant_id)
+            & (Role.name != "super_admin")
+        )
         stmt = (
             select(Role.name)
             .join(UserRole, UserRole.role_id == Role.id)
-            .where(
-                UserRole.user_id == user_id,
-                or_(
-                    (Role.scope == "platform") & (Role.name == "super_admin"),
-                    (Role.scope == "tenant") & (Role.tenant_id == tenant_id),
-                ),
-            )
+            .where(UserRole.user_id == user_id, or_(platform_clause, tenant_clause))
             .order_by(Role.name)
         )
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
+
+    async def has_platform_super_admin_role(self, user_id: uuid.UUID) -> bool:
+        """Strictly verify platform-scoped super_admin assignment (never by name alone)."""
+        stmt = (
+            select(Role.id)
+            .join(UserRole, UserRole.role_id == Role.id)
+            .where(
+                UserRole.user_id == user_id,
+                Role.scope == "platform",
+                Role.name == "super_admin",
+                or_(Role.tenant_id.is_(None), Role.tenant_id == DEFAULT_TENANT_ID),
+            )
+            .limit(1)
+        )
+        return (await self._session.execute(stmt)).scalar_one_or_none() is not None
 
     async def lock_user(self, user_id: uuid.UUID) -> User | None:
         """Acquire row-level lock on user to serialize concurrent refresh/password/revoke ops."""

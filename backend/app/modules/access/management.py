@@ -116,11 +116,17 @@ async def _revoke_all_user_sessions(db: AsyncSession, user_id: UUID) -> None:
 async def _load_tenant_roles(
     db: AsyncSession, *, tenant_id: UUID, allow_platform: bool
 ) -> dict[str, Role]:
-    stmt = select(Role).where(Role.tenant_id == tenant_id, Role.scope == "tenant")
+    stmt = select(Role).where(
+        Role.tenant_id == tenant_id, Role.scope == "tenant", Role.name != "super_admin"
+    )
     tenant_roles = {r.name: r for r in await db.scalars(stmt)}
     if allow_platform:
         sa = await db.scalar(
-            select(Role).where(Role.name == "super_admin", Role.scope == "platform")
+            select(Role).where(
+                Role.name == "super_admin",
+                Role.scope == "platform",
+                (Role.tenant_id.is_(None)) | (Role.tenant_id == DEFAULT_TENANT_ID),
+            )
         )
         if sa is not None:
             tenant_roles[sa.name] = sa
@@ -309,7 +315,12 @@ async def save_user(
             select(func.count(func.distinct(User.id)))
             .join(UserRole, UserRole.user_id == User.id)
             .join(Role, Role.id == UserRole.role_id)
-            .where(User.is_active.is_(True), Role.name == "super_admin")
+            .where(
+                User.is_active.is_(True),
+                Role.scope == "platform",
+                Role.name == "super_admin",
+                (Role.tenant_id.is_(None)) | (Role.tenant_id == DEFAULT_TENANT_ID),
+            )
         )
         if (super_admin_count or 0) <= 0:
             raise ConflictError(
@@ -436,23 +447,35 @@ async def apply(db: AsyncSession, ctx: UserSecurityContext, edit: Edit) -> int:
     if affected:
         role_ids = [roles[r].id for r in affected if r in roles]
         if role_ids:
-            ids = (
-                select(UserRole.user_id)
-                .join(User, User.id == UserRole.user_id)
-                .where(
-                    User.tenant_id == tenant_id,
-                    UserRole.role_id.in_(role_ids),
+            uid_rows = sorted(
+                set(
+                    await db.scalars(
+                        select(UserRole.user_id)
+                        .join(User, User.id == UserRole.user_id)
+                        .where(
+                            User.tenant_id == tenant_id,
+                            UserRole.role_id.in_(role_ids),
+                        )
+                    )
                 )
             )
-            await db.execute(
-                update(RefreshToken)
-                .where(
-                    RefreshToken.tenant_id == tenant_id,
-                    RefreshToken.user_id.in_(ids),
-                    RefreshToken.revoked_at.is_(None),
+            if uid_rows:
+                # Lock affected users in ascending ID order to serialize with /auth/refresh.
+                await db.execute(
+                    select(User.id)
+                    .where(User.id.in_(uid_rows))
+                    .order_by(User.id.asc())
+                    .with_for_update()
                 )
-                .values(revoked_at=utc_now())
-            )
+                await db.execute(
+                    update(RefreshToken)
+                    .where(
+                        RefreshToken.tenant_id == tenant_id,
+                        RefreshToken.user_id.in_(uid_rows),
+                        RefreshToken.revoked_at.is_(None),
+                    )
+                    .values(revoked_at=utc_now())
+                )
     state.config = cfg.model_dump(mode="json")
     state.revision += 1
     revision = state.revision

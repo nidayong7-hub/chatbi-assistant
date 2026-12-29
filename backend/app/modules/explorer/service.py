@@ -521,6 +521,11 @@ class ExplorerService:
             is_inactive,
         ) = await self._find_dataset_and_policies(table, by_name, user_ctx)
         self._assert_table_authorized(ds, dataset, is_inactive, user_ctx)
+        is_privileged = (
+            user_ctx.permits("trace:view_dev")
+            or user_ctx.permits("explorer:browse_raw")
+            or user_ctx.permits("semantic:manage")
+        )
 
         effective_limit = min(req.page_size or req.limit, HARD_PREVIEW_LIMIT)
         page = max(1, req.page)
@@ -533,6 +538,11 @@ class ExplorerService:
         dialect = normalize_dialect(connector.dialect)
         qualified_plain = (
             f"{table.schema_name}.{table.table_name}" if table.schema_name else table.table_name
+        )
+        trace_target = (
+            qualified_plain
+            if is_privileged
+            else (dataset.name if dataset is not None else "数据表")
         )
         if table.schema_name:
             qs = _quote_ident(table.schema_name, dialect)
@@ -673,7 +683,7 @@ class ExplorerService:
                 user_id=user_ctx.user_id,
                 dataset_id=dataset.id if dataset else None,
                 datasource_id=ds.id,
-                question=f"[数据浏览预览] {qualified_plain} (LIMIT {effective_limit})",
+                question=f"[数据浏览预览] {trace_target} (LIMIT {effective_limit})",
                 track="explorer_preview",
                 generated_sql=raw_sql,
                 guarded_sql=None,
@@ -731,7 +741,7 @@ class ExplorerService:
                 dataset_id=dataset.id if dataset else None,
                 datasource_id=ds.id,
                 question=(
-                    f"[数据浏览预览] {qualified_plain} (PAGE {page}, LIMIT {effective_limit})"
+                    f"[数据浏览预览] {trace_target} (PAGE {page}, LIMIT {effective_limit})"
                 ),
                 track="explorer_preview",
                 generated_sql=raw_sql,
@@ -803,7 +813,7 @@ class ExplorerService:
             user_id=user_ctx.user_id,
             dataset_id=dataset.id if dataset else None,
             datasource_id=ds.id,
-            question=f"[数据浏览预览] {qualified_plain} (LIMIT {effective_limit})",
+            question=f"[数据浏览预览] {trace_target} (LIMIT {effective_limit})",
             track="explorer_preview",
             generated_sql=raw_sql,
             guarded_sql=guarded.guarded_sql,
@@ -855,8 +865,11 @@ class ExplorerService:
         await self._audit_repo.create_trace(trace, [gr_step, db_step])
         await self._audit_repo.commit()
 
+        opaque_table_id = (
+            str(dataset.id) if (dataset is not None and not is_privileged) else table.table_name
+        )
         return ExplorerPreviewResponse(
-            tableId=table.table_name,
+            tableId=opaque_table_id,
             datasourceId=str(ds.id),
             columns=qres.columns,
             limit=effective_limit,

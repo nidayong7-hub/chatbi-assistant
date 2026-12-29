@@ -738,6 +738,22 @@ async def hybrid_search(
     domains = {d.id: d for d in (await session.execute(dom_stmt)).scalars().all()}
     datasets = {d.id: d for d in (await session.execute(ds_stmt)).scalars().all()}
 
+    from app.db.models.datasources import DataSource
+    from app.modules.access.engine import extract_column_names, restricted_columns_by_dataset
+
+    src_stmt = select(DataSource)
+    if tenant_id is not None:
+        src_stmt = src_stmt.where(DataSource.tenant_id == tenant_id)
+    sources = {s.id: s for s in (await session.execute(src_stmt)).scalars().all()}
+    restricted_by_ds = await restricted_columns_by_dataset(session, tenant_id=tenant_id)
+
+    def _src_no_egress(ds_obj: Dataset | None, src_id: uuid.UUID | None = None) -> bool:
+        target = ds_obj.datasource_id if ds_obj is not None else src_id
+        if target is None:
+            return False
+        s_obj = sources.get(target)
+        return bool(s_obj is not None and (s_obj.connection_meta_json or {}).get("no_egress"))
+
     def _allowed_domain(did: uuid.UUID) -> bool:
         dom = domains.get(did)
         if dom is None or not dom.is_active:
@@ -787,12 +803,16 @@ async def hybrid_search(
     records: list[tuple[SemanticSearchHit, str, list[str], Any]] = []
     eligible_ids_by_type: dict[str, set[uuid.UUID]] = {}
     scope_has_no_egress = bool(query_no_egress)
+    if datasource_id is not None and _src_no_egress(None, datasource_id):
+        scope_has_no_egress = True
     if req.domain_id is not None and req.domain_id in domains and domains[req.domain_id].no_egress:
         scope_has_no_egress = True
     if req.dataset_id is not None and req.dataset_id in datasets:
         sel_ds = datasets[req.dataset_id]
-        if sel_ds.no_egress or (
-            sel_ds.domain_id in domains and domains[sel_ds.domain_id].no_egress
+        if (
+            _src_no_egress(sel_ds)
+            or sel_ds.no_egress
+            or (sel_ds.domain_id in domains and domains[sel_ds.domain_id].no_egress)
         ):
             scope_has_no_egress = True
 
@@ -801,7 +821,7 @@ async def hybrid_search(
             if not _allowed_dataset(ds):
                 continue
             dom = domains.get(ds.domain_id)
-            no_eg = bool(ds.no_egress or (dom.no_egress if dom else False))
+            no_eg = bool(_src_no_egress(ds) or ds.no_egress or (dom.no_egress if dom else False))
             hit = SemanticSearchHit(
                 entity_type="dataset",
                 id=ds.id,
@@ -842,7 +862,12 @@ async def hybrid_search(
             if isinstance(m_meta.get("aliases"), list):
                 extras.extend(str(a) for a in m_meta["aliases"])
             dom = domains.get(m_ds.domain_id)
-            no_eg = bool(m.no_egress or m_ds.no_egress or (dom.no_egress if dom else False))
+            no_eg = bool(
+                _src_no_egress(m_ds)
+                or m.no_egress
+                or m_ds.no_egress
+                or (dom.no_egress if dom else False)
+            )
             hit = SemanticSearchHit(
                 entity_type="metric",
                 id=m.id,
@@ -876,18 +901,29 @@ async def hybrid_search(
             dim_ds = datasets.get(dim.dataset_id)
             if dim_ds is None or not _allowed_dataset(dim_ds):
                 continue
-            sensitive_dim = bool(dim.is_sensitive or dim.no_egress)
+            dim_restricted = restricted_by_ds.get(dim.dataset_id, set())
+            dim_cols = extract_column_names(dim.column_expr)
+            col_restricted = bool(
+                dim_restricted and (dim_cols is None or dim_cols.intersection(dim_restricted))
+            )
+            sensitive_dim = bool(dim.is_sensitive or dim.no_egress or col_restricted)
             extras = [
                 dim.code,
                 dim.description,
-                dim.column_expr,
-                *(dim.synonyms_json or []),
+                "" if sensitive_dim else dim.column_expr,
+                *(
+                    [s for s in (dim.synonyms_json or []) if "=" not in str(s)]
+                    if sensitive_dim
+                    else (dim.synonyms_json or [])
+                ),
                 *([] if sensitive_dim else (dim.enum_values_json or [])),
             ]
             dom = domains.get(dim_ds.domain_id)
             no_eg = bool(
-                dim.no_egress
+                _src_no_egress(dim_ds)
+                or dim.no_egress
                 or dim.is_sensitive
+                or col_restricted
                 or dim_ds.no_egress
                 or (dom.no_egress if dom else False)
             )
@@ -941,7 +977,11 @@ async def hybrid_search(
                 *(rule.triggers_json or []),
             ]
             dom = domains.get(rule.domain_id)
-            no_eg = bool((r_ds.no_egress if r_ds else False) or (dom.no_egress if dom else False))
+            no_eg = bool(
+                _src_no_egress(r_ds)
+                or (r_ds.no_egress if r_ds else False)
+                or (dom.no_egress if dom else False)
+            )
             hit = SemanticSearchHit(
                 entity_type="business_rule",
                 id=rule.id,
@@ -988,7 +1028,9 @@ async def hybrid_search(
                 *(g.metric_codes_json or []),
             ]
             dom = domains.get(g_ds.domain_id)
-            no_eg = bool(g_ds.no_egress or (dom.no_egress if dom else False))
+            no_eg = bool(
+                _src_no_egress(g_ds) or g_ds.no_egress or (dom.no_egress if dom else False)
+            )
             hit = SemanticSearchHit(
                 entity_type="golden_sql",
                 id=g.id,
@@ -1048,7 +1090,8 @@ async def hybrid_search(
                 continue
             dom = domains.get(ce.domain_id) if ce.domain_id else None
             no_eg = bool(
-                ce.no_egress
+                _src_no_egress(ce_ds, ce.datasource_id)
+                or ce.no_egress
                 or (ce_ds.no_egress if ce_ds else False)
                 or (dom.no_egress if dom else False)
             )

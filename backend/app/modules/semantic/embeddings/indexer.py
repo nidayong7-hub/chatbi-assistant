@@ -119,10 +119,11 @@ async def load_embedding_documents(
         src_stmt = src_stmt.where(DataSource.tenant_id == tenant_id)
     sources = {s.id: s for s in (await session.execute(src_stmt)).scalars().all()}
 
-    def _src_no_egress(ds_obj: Dataset | None) -> bool:
-        if ds_obj is None:
+    def _src_no_egress(ds_obj: Dataset | None, src_id: uuid.UUID | None = None) -> bool:
+        target_id = ds_obj.datasource_id if ds_obj is not None else src_id
+        if target_id is None:
             return False
-        src = sources.get(ds_obj.datasource_id)
+        src = sources.get(target_id)
         return bool(src is not None and (src.connection_meta_json or {}).get("no_egress"))
 
     restricted_by_ds = await restricted_columns_by_dataset(session, tenant_id=tenant_id)
@@ -180,6 +181,7 @@ async def load_embedding_documents(
                 rule,
                 ds=r_ds,
                 domain=domains.get(rule.domain_id),
+                source_no_egress=_src_no_egress(r_ds),
                 for_external=for_external,
             )
         )
@@ -193,6 +195,7 @@ async def load_embedding_documents(
                 g,
                 ds=g_ds,
                 domain=domains.get(g_ds.domain_id) if g_ds else None,
+                source_no_egress=_src_no_egress(g_ds),
                 for_external=for_external,
             )
         )
@@ -207,6 +210,7 @@ async def load_embedding_documents(
                 entry,
                 domain=e_dom,
                 ds=e_ds,
+                source_no_egress=_src_no_egress(e_ds, entry.datasource_id),
                 for_external=for_external,
             )
         )
@@ -506,7 +510,7 @@ class SemanticEmbeddingIndexer:
                 vectors = await self._provider.embed_texts(
                     [d.text for d in batch],
                     content_kind="schema",
-                    no_egress=False,
+                    no_egress=any(d.no_egress for d in batch),
                 )
             except EmbeddingProviderError as exc:
                 safe_msg = redact_text(exc.detail)

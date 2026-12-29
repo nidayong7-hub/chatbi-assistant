@@ -657,5 +657,441 @@ async def test_m2_chat_export_writes_audit_trace_on_block_and_success(
         )
     )
     assert len(traces) == 1
-    assert traces[0].execution_status == "completed"
+    assert traces[0].execution_status == "success"
     assert "TOP_SECRET_VALUE" not in str(vars(traces[0]))
+
+
+async def test_r2_1_viewer_uuid_ask_resolves_registered_dataset(
+    db_session: AsyncSession, seeded_users: dict[str, dict[str, object]]
+) -> None:
+    """R2 Item 1: Opaque dataset UUID resolves to the registered dataset for authorized viewer."""
+    from app.modules.nl2sql.policy_loader import resolve_dataset_bundle
+
+    dom_id = seeded_users["viewer"]["domain_id"]
+    src = DataSource(
+        tenant_id=DEFAULT_TENANT_ID,
+        name="uuid_dw",
+        engine_type="postgres",
+        credentials_encrypted="x",
+        encryption_key_version=1,
+        is_read_only=True,
+        is_active=True,
+        last_test_status="ok_readonly",
+    )
+    db_session.add(src)
+    await db_session.flush()
+    ds = Dataset(
+        tenant_id=DEFAULT_TENANT_ID,
+        domain_id=dom_id,
+        datasource_id=src.id,
+        code="uuid_sales",
+        name="UUID Sales",
+        source_schema="public",
+        source_table="secret_phys_orders",
+        columns_json=[{"name": "region"}],
+        is_active=True,
+    )
+    db_session.add(ds)
+    await db_session.flush()
+    await register_dataset_classified_columns(
+        db_session, tenant_id=DEFAULT_TENANT_ID, dataset_id=ds.id, column_names=["region"]
+    )
+    await db_session.commit()
+
+    viewer_ctx = UserSecurityContext(
+        user_id=seeded_users["viewer"]["id"],
+        tenant_id=DEFAULT_TENANT_ID,
+        username="viewer",
+        email="v@example.com",
+        roles=["viewer"],
+        tier="viewer",
+        capabilities=["chat:ask", "explorer:read_registered"],
+        scopes={
+            ds.id: {
+                "domain": str(dom_id),
+                "source": str(src.id),
+                "row_mode": "all_rows",
+                "columns": {"region": "allow"},
+                "unclassified_columns": [],
+            }
+        },
+        allowed_domain_ids=[dom_id],
+    )
+    bundle = await resolve_dataset_bundle(
+        db_session,
+        user_ctx=viewer_ctx,
+        dataset_ref=str(ds.id),
+        require_datasource_ready=False,
+    )
+    assert bundle.dataset.id == ds.id
+
+
+async def test_r2_2_yaml_rebind_and_base_sql_invalidate_policies(
+    db_session: AsyncSession, seeded_users: dict[str, dict[str, object]]
+) -> None:
+    """R2 Item 2: YAML base_sql change requires admin and invalidates old policies/classified."""
+    from app.core.errors import ForbiddenError
+    from app.modules.access.models import Policy
+    from app.modules.semantic.repository import SemanticRepository
+    from app.modules.semantic.yaml_io import import_yaml_bundle
+
+    dom = await db_session.get(Domain, seeded_users["viewer"]["domain_id"])
+    src = DataSource(
+        tenant_id=DEFAULT_TENANT_ID,
+        name="yaml_dw",
+        engine_type="postgres",
+        credentials_encrypted="x",
+        encryption_key_version=1,
+        is_read_only=True,
+        is_active=True,
+        last_test_status="ok_readonly",
+    )
+    db_session.add(src)
+    await db_session.flush()
+    ds = Dataset(
+        tenant_id=DEFAULT_TENANT_ID,
+        domain_id=dom.id,
+        datasource_id=src.id,
+        code="yaml_orders",
+        name="YAML Orders",
+        source_schema="public",
+        source_table="orders",
+        base_sql="SELECT * FROM public.orders WHERE active = 1",
+        columns_json=[{"name": "region"}],
+        is_active=True,
+    )
+    db_session.add(ds)
+    await db_session.flush()
+    state = await db_session.get(AccessState, DEFAULT_TENANT_ID)
+    cfg = Config.model_validate(state.config or {})
+    cfg.policies.append(
+        Policy(role="viewer", dataset=ds.id, mode="all_rows", columns={"region": "allow"})
+    )
+    cfg.dataset_classified[str(ds.id)] = ["region"]
+    state.config = cfg.model_dump(mode="json")
+    await db_session.commit()
+
+    import yaml
+
+    yaml_text = yaml.safe_dump(
+        {
+            "domain": {"code": dom.code, "name": dom.name},
+            "datasets": [
+                {
+                    "code": "yaml_orders",
+                    "name": "YAML Orders",
+                    "source_schema": "public",
+                    "source_table": "orders",
+                    "base_sql": "SELECT * FROM public.orders",
+                    "columns": [{"name": "region"}],
+                }
+            ],
+        },
+        allow_unicode=True,
+    )
+    analyst_ctx = UserSecurityContext(
+        user_id=seeded_users["viewer"]["id"],
+        tenant_id=DEFAULT_TENANT_ID,
+        username="analyst",
+        email="a@example.com",
+        roles=["analyst"],
+        capabilities=["semantic:manage"],
+    )
+    with pytest.raises(ForbiddenError):
+        await import_yaml_bundle(
+            SemanticRepository(db_session),
+            yaml_text,
+            tenant_id=DEFAULT_TENANT_ID,
+            default_datasource_id=src.id,
+            actor_ctx=analyst_ctx,
+        )
+
+    admin_ctx = UserSecurityContext(
+        user_id=seeded_users["admin"]["id"],
+        tenant_id=DEFAULT_TENANT_ID,
+        username="admin",
+        email="admin@example.com",
+        roles=["admin"],
+        capabilities=["governance:manage", "semantic:manage"],
+    )
+    await import_yaml_bundle(
+        SemanticRepository(db_session),
+        yaml_text,
+        tenant_id=DEFAULT_TENANT_ID,
+        default_datasource_id=src.id,
+        actor_ctx=admin_ctx,
+    )
+    await db_session.refresh(state)
+    new_cfg = Config.model_validate(state.config or {})
+    assert not any(p.dataset == ds.id for p in new_cfg.policies)
+    assert new_cfg.dataset_classified[str(ds.id)] == []
+
+
+async def test_r2_3_tenant_scoped_fake_super_admin_role_ignored(
+    db_session: AsyncSession,
+) -> None:
+    """R2 Item 3: A tenant-scoped role named 'super_admin' never grants platform super_admin."""
+    from app.db.models import Role, UserRole
+
+    t2 = Tenant(code="fake_sa_t", name="Fake SA", status="active")
+    db_session.add(t2)
+    await db_session.flush()
+    fake_role = Role(tenant_id=t2.id, name="super_admin", scope="tenant", is_system=False)
+    user = User(
+        tenant_id=t2.id,
+        username="spoof_sa",
+        email="spoof@t2.local",
+        display_name="Spoof",
+        password_hash=hash_password("SpoofPass!2026"),
+        is_active=True,
+    )
+    db_session.add_all([fake_role, user])
+    await db_session.flush()
+    db_session.add(UserRole(user_id=user.id, role_id=fake_role.id))
+    await db_session.commit()
+
+    repo = AuthRepository(db_session)
+    assert await repo.get_user_roles(user.id, tenant_id=t2.id) == []
+    assert await repo.has_platform_super_admin_role(user.id) is False
+
+
+async def test_r2_4_missing_classified_inventory_fails_closed_for_admin(
+    db_session: AsyncSession, seeded_users: dict[str, dict[str, object]]
+) -> None:
+    """R2 Item 4: Missing dataset_classified + no policy denies ALL columns even for admin."""
+    from app.modules.access.engine import restricted_columns_by_dataset
+
+    dom_id = seeded_users["viewer"]["domain_id"]
+    src = DataSource(
+        tenant_id=DEFAULT_TENANT_ID,
+        name="uninit_dw",
+        engine_type="postgres",
+        credentials_encrypted="x",
+        encryption_key_version=1,
+        is_read_only=True,
+        is_active=True,
+        last_test_status="ok_readonly",
+    )
+    db_session.add(src)
+    await db_session.flush()
+    ds = Dataset(
+        tenant_id=DEFAULT_TENANT_ID,
+        domain_id=dom_id,
+        datasource_id=src.id,
+        code="uninit_tbl",
+        name="Uninit",
+        source_schema="public",
+        source_table="uninit_orders",
+        columns_json=[{"name": "secret_amount"}],
+    )
+    db_session.add(ds)
+    await db_session.commit()
+
+    state = await db_session.get(AccessState, DEFAULT_TENANT_ID)
+    cfg = Config.model_validate(state.config or {})
+    res = decision(ds, cfg, Membership(), ["admin"], has_admin_tier=True)
+    assert res["columns"]["secret_amount"] == "deny"
+    assert res["unclassified_columns"] == ["secret_amount"]
+    restricted = await restricted_columns_by_dataset(
+        db_session, tenant_id=DEFAULT_TENANT_ID, dataset_ids=[ds.id]
+    )
+    assert "secret_amount" in restricted[ds.id]
+
+
+def test_r2_5_audit_projection_redacts_physical_table_for_viewer() -> None:
+    """R2 Item 5: Non-dev trace detail masks schema.table while keeping benign decimals/versions."""
+    from app.modules.audit.projection import project_trace_detail
+
+    trace = QueryTrace(
+        id=uuid.uuid4(),
+        tenant_id=DEFAULT_TENANT_ID,
+        request_id="req-v",
+        user_id=uuid.uuid4(),
+        access_stamp="s",
+        question="[数据浏览预览] sandbox_u1.sales_pii_abc 增长 1.5% v2.0",
+        track="explorer_preview",
+        guard_status="pass",
+        execution_status="completed",
+        row_count=1,
+        duration_ms=5,
+        llm_call_count=0,
+        is_recompute=False,
+        created_at=datetime.now(tz=UTC),
+    )
+    viewer_out = project_trace_detail(
+        trace, user_name="viewer", steps=[], egress_audits=[], include_dev=False
+    )
+    assert "sales_pii_abc" not in viewer_out.trace.question
+    assert "1.5%" in viewer_out.trace.question
+    assert "v2.0" in viewer_out.trace.question
+    dev_out = project_trace_detail(
+        trace, user_name="dev", steps=[], egress_audits=[], include_dev=True
+    )
+    assert "sandbox_u1.sales_pii_abc" in dev_out.trace.question
+
+
+def test_r2_6_ast_column_cls_handles_qualified_expressions_and_parse_error() -> None:
+    """R2 Item 6: Qualified/expression/unparseable column_expr enforce CLS under all_rows."""
+    from app.modules.semantic.service import _dimension_cls_level
+
+    scope = {
+        "row_mode": "all_rows",
+        "columns": {"customer_phone": "mask_partial", "secret_note": "deny", "city": "allow"},
+        "unclassified_columns": [],
+    }
+    for expr, expected in (
+        ("t.customer_phone", "mask_partial"),
+        ("COALESCE(t.secret_note, city)", "deny"),
+        ("public.orders.city", "allow"),
+        ("SELECT ((( broken", "deny"),
+    ):
+        dim = Dimension(
+            id=uuid.uuid4(),
+            dataset_id=uuid.uuid4(),
+            code="d",
+            name="D",
+            column_expr=expr,
+        )
+        assert _dimension_cls_level(dim, scope) == expected
+
+
+def test_r2_7_three_layer_no_egress_and_qualified_dim_enum_strip() -> None:
+    """R2 Item 7: Rules, goldens, catalog skip external on source_no_egress; expr dim stripped."""
+    from app.db.models.semantic import BusinessRule, GoldenSQL, TableCatalogEntry
+    from app.modules.semantic.embeddings.texts import (
+        build_golden_document,
+        build_rule_document,
+        build_table_catalog_document,
+    )
+
+    dom = Domain(tenant_id=DEFAULT_TENANT_ID, code="d7", name="D7", no_egress=False, is_active=True)
+    ds = Dataset(
+        tenant_id=DEFAULT_TENANT_ID,
+        domain_id=dom.id,
+        datasource_id=uuid.uuid4(),
+        code="ds7",
+        name="DS7",
+        source_schema="public",
+        source_table="t7",
+        no_egress=False,
+        is_active=True,
+    )
+    rule = BusinessRule(
+        id=uuid.uuid4(),
+        tenant_id=DEFAULT_TENANT_ID,
+        domain_id=dom.id,
+        dataset_id=ds.id,
+        title="R",
+        rule_text="body",
+        rule_type="filter",
+        is_active=True,
+    )
+    golden = GoldenSQL(
+        id=uuid.uuid4(),
+        tenant_id=DEFAULT_TENANT_ID,
+        dataset_id=ds.id,
+        question="q",
+        sql_text="SELECT 1",
+        is_verified=True,
+        status="verified",
+    )
+    entry = TableCatalogEntry(
+        id=uuid.uuid4(),
+        tenant_id=DEFAULT_TENANT_ID,
+        domain_id=dom.id,
+        datasource_id=ds.datasource_id,
+        schema_name="public",
+        table_name="t7",
+        is_active=True,
+        no_egress=False,
+    )
+    r_doc = build_rule_document(rule, ds=ds, domain=dom, source_no_egress=True, for_external=True)
+    g_doc = build_golden_document(
+        golden, ds=ds, domain=dom, source_no_egress=True, for_external=True
+    )
+    assert r_doc.skip_reason == "no_egress_policy"
+    assert g_doc.skip_reason == "no_egress_policy"
+    assert (
+        build_table_catalog_document(
+            entry, domain=dom, ds=ds, source_no_egress=True, for_external=True
+        ).skip_reason
+        == "no_egress_policy"
+    )
+    dim = Dimension(
+        id=uuid.uuid4(),
+        dataset_id=ds.id,
+        code="d_expr",
+        name="DExpr",
+        column_expr="UPPER(t7.secret_col)",
+        value_mode="enum",
+        enum_values_json=["TOP_SECRET_ENUM"],
+        is_active=True,
+    )
+    local_doc = build_dimension_document(
+        dim, ds=ds, domain=dom, restricted_cols={"secret_col"}, for_external=False
+    )
+    assert "TOP_SECRET_ENUM" not in local_doc.text
+
+
+async def test_r2_9_logout_acquires_user_lock(
+    db_session: AsyncSession,
+    seeded_users: dict[str, dict[str, object]],
+    test_settings: Settings,
+) -> None:
+    """R2 Item 9: AuthService.logout locks the user row before revoking refresh tokens."""
+    from unittest.mock import AsyncMock
+
+    from app.modules.auth.service import AuthService
+
+    repo = AuthRepository(db_session)
+    now = datetime.now(tz=UTC)
+    tok = RefreshToken(
+        tenant_id=DEFAULT_TENANT_ID,
+        user_id=seeded_users["viewer"]["id"],
+        token_hash=hash_refresh_token("logout-raw"),
+        expires_at=now + timedelta(days=1),
+    )
+    db_session.add(tok)
+    await db_session.commit()
+
+    spy = AsyncMock(wraps=repo.lock_user)
+    repo.lock_user = spy  # type: ignore[method-assign]
+    svc = AuthService(repo, test_settings)
+    await svc.logout(raw_refresh_token="logout-raw")
+    spy.assert_awaited_once_with(seeded_users["viewer"]["id"])
+
+
+async def test_r2_11_dashboard_audit_records_denied_and_error_outcomes(
+    db_session: AsyncSession, seeded_users: dict[str, dict[str, object]]
+) -> None:
+    """R2 Item 11: _audit_dashboard_op distinguishes success, denied, and error outcomes."""
+    from types import SimpleNamespace
+
+    from app.modules.dashboards.router import _audit_dashboard_op
+
+    view = SimpleNamespace(
+        ctx=UserSecurityContext(
+            user_id=seeded_users["viewer"]["id"],
+            tenant_id=DEFAULT_TENANT_ID,
+            username="viewer",
+            email="v@example.com",
+            roles=["viewer"],
+        ),
+        domain=SimpleNamespace(id=seeded_users["viewer"]["domain_id"]),
+        db=db_session,
+    )
+    await _audit_dashboard_op(view, "筛选选项", 0.0, 0, "STALE_LAYOUT")
+    await _audit_dashboard_op(view, "查询", 0.0, 0, "RuntimeError")
+    await _audit_dashboard_op(view, "查询", 0.0, 3, None)
+
+    traces = list(
+        await db_session.scalars(
+            select(QueryTrace)
+            .where(QueryTrace.track == "dashboard")
+            .order_by(QueryTrace.created_at.asc())
+        )
+    )
+    statuses = {t.error_code: t.execution_status for t in traces}
+    assert statuses["STALE_LAYOUT"] == "denied"
+    assert statuses["RuntimeError"] == "error"
+    assert statuses[None] == "success"

@@ -64,6 +64,7 @@ interface AppContextValue {
   activeTenant: ActiveTenantContext | null;
   managedTenants: TenantItem[];
   refreshManagedTenants: () => Promise<void>;
+  refreshCurrentUser: () => Promise<UserProfile | null>;
   switchActiveTenant: (
     target: { id: string; code: string; name: string } | null
   ) => Promise<UserProfile | null>;
@@ -199,14 +200,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [queryClient]);
 
   const switchUser = React.useCallback(
-    (nextUser: UserProfile | null, opts?: { preserveEpoch?: boolean }) => {
+    (
+      nextUser: UserProfile | null,
+      opts?: { preserveEpoch?: boolean; preserveDelegation?: boolean }
+    ) => {
       if (!opts?.preserveEpoch) {
         advanceSessionEpoch();
       }
-      // Always wipe previous user's scoped state and cache BEFORE switching
-      setActiveTenantId(null);
-      setDelegatedTenant(null);
-      setManagedTenants([]);
+      const keepDelegation = Boolean(
+        opts?.preserveDelegation && nextUser && isSuperAdminUser(nextUser)
+      );
+      if (!keepDelegation) {
+        setActiveTenantId(null);
+        setDelegatedTenant(null);
+        setManagedTenants([]);
+      }
       resetUserScopedState();
       prevUserIdRef.current = nextUser?.id ?? null;
 
@@ -241,7 +249,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if(document.hidden || epoch!==getSessionEpoch())return
       try{
         const profile=await api.getMe(abort.signal);
-        if (!abort.signal.aborted && epoch===getSessionEpoch() && profile.access_revision!==user?.access_revision) switchUser(profile)
+        if (!abort.signal.aborted && epoch===getSessionEpoch() && profile.access_revision!==user?.access_revision) {
+          switchUser(profile, { preserveDelegation: true });
+        }
       }catch(e){
         if(!abort.signal.aborted && epoch===getSessionEpoch() && e instanceof ApiError && e.status===401){
           setAccessToken(null,epoch)
@@ -459,11 +469,29 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     void refreshManagedTenants();
   }, [authStatus, refreshManagedTenants, user]);
 
+  const refreshCurrentUser = React.useCallback(async (): Promise<UserProfile | null> => {
+    if (USE_MOCK) return user;
+    const epoch = getSessionEpoch();
+    try {
+      const profile = await api.getMe();
+      if (getSessionEpoch() === epoch) {
+        setUser(profile);
+        return profile;
+      }
+    } catch {
+      // Keep current user on transient failure
+    }
+    return null;
+  }, [user]);
+
   const switchActiveTenant = React.useCallback(
     async (
       target: { id: string; code: string; name: string } | null
     ): Promise<UserProfile | null> => {
       if (!isSuperAdminUser(user)) return null;
+      const prevUser = user;
+      const prevDelegated = delegatedTenant;
+      const prevTenantId = prevDelegated?.isDelegated ? prevDelegated.id : null;
       const nextEpoch = advanceSessionEpoch();
       resetUserScopedState();
       if (!target || target.id === user?.tenant_id) {
@@ -483,16 +511,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         // Refresh /auth/me with the target X-Tenant-Id header so capabilities (e.g. governance:manage)
         // are updated BEFORE navigating to /users or exiting delegation.
         const refreshed = await api.getMe();
-        if (getSessionEpoch() === nextEpoch) {
-          setUser(refreshed);
-          return refreshed;
+        if (getSessionEpoch() !== nextEpoch) {
+          throw new Error("租户切换已被新操作取消");
         }
-      } catch {
-        // Leave existing state if transient error occurs
+        setUser(refreshed);
+        return refreshed;
+      } catch (err) {
+        // Roll back header, delegated tenant, and user state on failure (never report fake success).
+        if (getSessionEpoch() === nextEpoch) {
+          setActiveTenantId(prevTenantId);
+          setDelegatedTenant(prevDelegated);
+          setUser(prevUser);
+        }
+        throw err;
       }
-      return null;
     },
-    [resetUserScopedState, user]
+    [delegatedTenant, resetUserScopedState, user]
   );
 
   const value: AppContextValue = {
@@ -504,6 +538,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     activeTenant,
     managedTenants,
     refreshManagedTenants,
+    refreshCurrentUser,
     switchActiveTenant,
     resetUserScopedState,
     switchUser,

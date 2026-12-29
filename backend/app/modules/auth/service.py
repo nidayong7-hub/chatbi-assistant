@@ -298,6 +298,11 @@ class AuthService:
             return
         token_hash = hash_refresh_token(raw_refresh_token)
         stored = await self._repo.get_refresh_token_by_hash(token_hash)
+        if stored is None:
+            return
+        # Serialize logout revocation with concurrent /auth/refresh via user row lock.
+        await self._repo.lock_user(stored.user_id)
+        stored = await self._repo.get_refresh_token_by_hash(token_hash)
         if stored is not None and stored.revoked_at is None:
             await self._repo.revoke_refresh_token(stored)
             await self._repo.commit()
@@ -353,7 +358,7 @@ class AuthService:
                     code="SESSION_REVOKED",
                 )
         roles = await self._repo.get_user_roles(user.id, tenant_id=tenant.id)
-        is_super = "super_admin" in roles
+        is_super = await self._repo.has_platform_super_admin_role(user.id)
 
         acting_tenant = tenant
         if requested_tenant_id is not None and requested_tenant_id != tenant.id:

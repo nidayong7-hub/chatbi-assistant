@@ -283,9 +283,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <button
             type="button"
             onClick={async () => {
-              await switchActiveTenant(null);
-              toast("已返回默认平台租户");
-              router.push("/tenants");
+              try {
+                await switchActiveTenant(null);
+                toast("已返回默认平台租户");
+                router.push("/tenants");
+              } catch {
+                toast("退出代管失败，请稍后重试");
+              }
             }}
             className="shrink-0 rounded border border-amber-300 bg-white px-2 py-0.5 text-[11.5px] font-semibold text-amber-900 transition hover:bg-amber-100"
           >

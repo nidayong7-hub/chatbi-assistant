@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from app.core.logging import redact_text, redact_value
@@ -15,6 +16,16 @@ from app.modules.audit.schemas import (
     TraceStepMessageSchema,
 )
 from app.modules.query_guard.contracts import UserSecurityContext
+
+_PHYS_REF_RE = re.compile(
+    r'(?<![@/\w])"?[a-zA-Z_][a-zA-Z0-9_]*"?\."?[a-zA-Z_][a-zA-Z0-9_]*"?(?![@\w.])'
+)
+
+
+def _redact_physical_refs(text: str) -> str:
+    """Mask schema.table physical identifiers for non-privileged viewers."""
+    return _PHYS_REF_RE.sub("[数据表]", text)
+
 
 _SAFE_SPAN_SUMMARY: dict[str, str] = {
     "LLM": "已完成语义查询规划（未发送明细行数据）。",
@@ -256,7 +267,7 @@ def project_trace_detail(
             request_id=trace.request_id,
             user_id=str(trace.user_id),
             user_name=user_name,
-            question=redact_text(trace.question),
+            question=_redact_physical_refs(redact_text(trace.question)),
             caliber_badge=trace.caliber_badge,
             track=(
                 "免 LLM 快速重算"

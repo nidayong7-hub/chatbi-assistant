@@ -308,17 +308,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 </span>
               </span>
             ))}
-          {visible("/semantic") && <Button
-            asChild
-            variant="outline"
-            size="sm"
-            className="hidden border-cb-primary-border bg-cb-primary-soft text-cb-primary hover:bg-blue-100 lg:inline-flex"
-          >
-            <Link href="/semantic">
-              <BookOpen className="h-3.5 w-3.5" />
-              语义层管理
-            </Link>
-          </Button>}
           {USE_MOCK && (
             <Button
               variant="trace"

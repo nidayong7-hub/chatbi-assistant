@@ -758,9 +758,7 @@ class ExplorerService:
                 user_id=user_ctx.user_id,
                 dataset_id=dataset.id if dataset else None,
                 datasource_id=ds.id,
-                question=(
-                    f"[数据浏览预览] {trace_target} (PAGE {page}, LIMIT {effective_limit})"
-                ),
+                question=(f"[数据浏览预览] {trace_target} (PAGE {page}, LIMIT {effective_limit})"),
                 track="explorer_preview",
                 generated_sql=raw_sql,
                 guarded_sql=guarded.guarded_sql,

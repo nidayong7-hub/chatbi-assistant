@@ -12,10 +12,10 @@ from app.core.config import Settings
 from app.db.models import DEFAULT_TENANT_ID
 from app.db.models.audit import LLMEgressAudit, QueryTrace, QueryTraceStep
 from app.db.models.semantic import Dataset, Domain
-from tests.access_helpers import grant_dataset_policy
 from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from tests.access_helpers import grant_dataset_policy
 
 
 async def _login(client: AsyncClient, username: str, password: str) -> str:
@@ -275,7 +275,7 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
     v_forbidden = await client.get(f"/api/v1/audit/traces/{admin_trace.id}", headers=viewer_headers)
     assert v_forbidden.status_code == 403
 
-    # Tenant admin (with governance:manage + trace:view_dev) sees all tenant traces with redacted secrets.
+    # Tenant admin (governance:manage + trace:view_dev) sees redacted tenant traces.
     a_list = await client.get("/api/v1/audit/traces", headers=admin_headers)
     assert a_list.status_code == 200
     assert a_list.json()["total"] == 3
@@ -297,7 +297,7 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
     assert body["repair_history"][1]["stage"] == "repair"
     assert body["repair_history"][1]["succeeded"] is True
 
-    # Tenant admin with governance:manage + trace:view_dev can audit viewer traces inside same tenant.
+    # Tenant admin with governance:manage + trace:view_dev can audit same-tenant viewer traces.
     a_prev_detail = await client.get(f"/api/v1/audit/traces/{trace_id}", headers=admin_headers)
     assert a_prev_detail.status_code == 200
 

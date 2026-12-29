@@ -19,7 +19,6 @@ from app.db.models import (
     DataSource,
     Domain,
     Role,
-    Tenant,
     User,
     UserRole,
 )
@@ -49,7 +48,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 
 async def _login(client: AsyncClient, username: str, password: str) -> tuple[str, dict[str, Any]]:
-    resp = await client.post("/api/v1/auth/login", json={"username": username, "password": password})
+    resp = await client.post(
+        "/api/v1/auth/login", json={"username": username, "password": password}
+    )
     assert resp.status_code == 200, resp.text
     body = resp.json()
     return str(body["access_token"]), body
@@ -237,7 +238,9 @@ def test_synthetic_preview_executes_guardrail_filtered_and_empty() -> None:
         ],
     )
     # Valid attribute -> sees only matching synthetic row, phone masked.
-    scope_ok = decision(ds, cfg, Membership(values={"region": ["华东"]}), ["viewer"], has_admin_tier=False)
+    scope_ok = decision(
+        ds, cfg, Membership(values={"region": ["华东"]}), ["viewer"], has_admin_tier=False
+    )
     rls, cls = rules_for(scope_ok)
     ctx_ok = UserSecurityContext(
         user_id=uuid.uuid4(),
@@ -339,7 +342,7 @@ async def test_admin_default_all_datasets_with_cls_and_audit(
         assert op in user["capabilities"], f"missing {op}"
     assert str(dom_id) in user["allowed_domain_ids"]
 
-    # Create a second admin to configure CLS masking on the `admin` role (respects SELF_CHANGE guard).
+    # Create a second admin to configure CLS masking on `admin` (respects SELF_CHANGE guard).
     admin_role = await db_session.scalar(
         select(Role).where(Role.tenant_id == DEFAULT_TENANT_ID, Role.name == "admin")
     )
@@ -496,8 +499,12 @@ async def test_same_name_roles_isolated_across_tenants_and_single_tenant_flag(
     assert b_body["user"]["multi_tenant_enabled"] is True
 
     # Both tenants create a custom role named "华东销售" with NO conflict.
-    a_snap = (await client.get("/api/v1/access", headers={"Authorization": f"Bearer {a_tok}"})).json()
-    b_snap = (await client.get("/api/v1/access", headers={"Authorization": f"Bearer {b_tok}"})).json()
+    a_snap = (
+        await client.get("/api/v1/access", headers={"Authorization": f"Bearer {a_tok}"})
+    ).json()
+    b_snap = (
+        await client.get("/api/v1/access", headers={"Authorization": f"Bearer {b_tok}"})
+    ).json()
 
     r_a = await client.put(
         "/api/v1/access",
@@ -571,7 +578,8 @@ def test_alembic_0013_upgrade_and_downgrade_roundtrip(
             t2_id = uuid.uuid4()
             conn.execute(
                 sa.text(
-                    "INSERT INTO tenants (id, code, name, status, plan, is_default, quota_json, settings_json) "
+                    "INSERT INTO tenants "
+                    "(id, code, name, status, plan, is_default, quota_json, settings_json) "
                     "VALUES (:id, 't2', 'T2', 'active', 'standard', 0, '{}', '{}')"
                 ),
                 {"id": t2_id.hex},

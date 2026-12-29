@@ -133,9 +133,7 @@ def test_h2_h3_0013_repairs_cross_tenant_user_roles_and_downgrades_cleanly(
                 {"id": u2_id.hex, "tid": t2_id.hex},
             )
             conn.execute(
-                sa.text(
-                    "INSERT INTO user_roles (id, user_id, role_id) VALUES (:id, :uid, :rid)"
-                ),
+                sa.text("INSERT INTO user_roles (id, user_id, role_id) VALUES (:id, :uid, :rid)"),
                 {"id": uuid.uuid4().hex, "uid": u2_id.hex, "rid": analyst_role_id.hex},
             )
 
@@ -171,13 +169,17 @@ def test_h2_h3_0013_repairs_cross_tenant_user_roles_and_downgrades_cleanly(
                 sa.text("SELECT name FROM roles GROUP BY name HAVING COUNT(*) > 1")
             ).fetchall()
             assert dup_roles == []
-            u2_roles = conn.execute(
-                sa.text(
-                    "SELECT r.name FROM user_roles ur "
-                    "JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = :uid"
-                ),
-                {"uid": u2_id.hex},
-            ).scalars().all()
+            u2_roles = (
+                conn.execute(
+                    sa.text(
+                        "SELECT r.name FROM user_roles ur "
+                        "JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = :uid"
+                    ),
+                    {"uid": u2_id.hex},
+                )
+                .scalars()
+                .all()
+            )
             assert u2_roles == ["analyst"]
             import json
 
@@ -266,9 +268,7 @@ async def test_c2_analyst_cannot_rebind_and_admin_rebind_resets_grants(
         allowed_domain_ids=[dom_id],
     )
     with pytest.raises(ForbiddenError):
-        await sem_svc.update_dataset(
-            ds.id, DatasetUpdate(source_table="secret_table"), analyst_ctx
-        )
+        await sem_svc.update_dataset(ds.id, DatasetUpdate(source_table="secret_table"), analyst_ctx)
 
     admin_ctx = UserSecurityContext(
         user_id=seeded_users["admin"]["id"],
@@ -651,11 +651,7 @@ async def test_m2_chat_export_writes_audit_trace_on_block_and_success(
     content, _, _ = await svc.export_message_result(msg.id, admin_ctx, output_format="csv")
     assert "TOP_SECRET_VALUE" in content
 
-    traces = list(
-        await db_session.scalars(
-            select(QueryTrace).where(QueryTrace.track == "export")
-        )
-    )
+    traces = list(await db_session.scalars(select(QueryTrace).where(QueryTrace.track == "export")))
     assert len(traces) == 1
     assert traces[0].execution_status == "success"
     assert "TOP_SECRET_VALUE" not in str(vars(traces[0]))
@@ -1152,9 +1148,9 @@ def test_r3_2_audit_projection_redacts_quoted_cjk_hyphen_and_bare_tables() -> No
     from app.modules.audit.projection import _redact_physical_refs
 
     sample = (
-        '[数据浏览预览] raw_sandbox_tbl '
+        "[数据浏览预览] raw_sandbox_tbl "
         'SELECT * FROM "业务-库"."销售_明细" JOIN `sec-db`.`订单表` '
-        'JOIN [dbo].[客户-信息] WHERE rate = 1.5 AND ver = v2.0'
+        "JOIN [dbo].[客户-信息] WHERE rate = 1.5 AND ver = v2.0"
     )
     out = _redact_physical_refs(sample)
     assert "raw_sandbox_tbl" not in out
@@ -1463,9 +1459,283 @@ async def test_r3_7_chat_export_does_not_record_success_on_serialization_error(
     with pytest.raises(RuntimeError, match="boom serialization"):
         await svc.export_message_result(msg.id, admin_ctx, output_format="csv")
 
-    traces = list(
-        await db_session.scalars(select(QueryTrace).where(QueryTrace.track == "export"))
-    )
+    traces = list(await db_session.scalars(select(QueryTrace).where(QueryTrace.track == "export")))
     assert len(traces) == 1
     assert traces[0].execution_status == "error"
     assert traces[0].error_code == "RuntimeError"
+
+
+def test_qa_h5_mixed_quote_and_three_part_redaction() -> None:
+    """QA H5: Mixed-quote and 3-part qualified names never leave '.orders' residue."""
+    from app.modules.audit.projection import _redact_physical_refs
+
+    cases = [
+        'FROM "public".orders WHERE 1=1',
+        "FROM `public`.orders WHERE 1=1",
+        'FROM public."orders" WHERE 1=1',
+        'FROM "public"."orders" WHERE 1=1',
+        "FROM [public].orders WHERE 1=1",
+        'FROM cat."public".orders WHERE 1=1',
+    ]
+    for raw in cases:
+        masked = _redact_physical_refs(raw)
+        assert ".orders" not in masked, f"leaked in: {masked}"
+        assert '."orders"' not in masked, f"leaked in: {masked}"
+        assert "orders" not in masked, f"leaked in: {masked}"
+        assert "[数据表]" in masked
+
+
+async def test_qa_h6_multi_hit_clarification_filters_denied_dimension(
+    db_session: AsyncSession, seeded_users: dict[str, dict[str, object]]
+) -> None:
+    """QA H6: Multi-hit clarification never leaks CLS-denied dimension name/code/binding."""
+    from app.modules.nl2sql.entities import resolve_entities
+    from app.modules.nl2sql.policy_loader import ResolvedDatasetBundle
+    from app.modules.query_guard.contracts import CLSRule
+
+    dom = await db_session.get(Domain, seeded_users["viewer"]["domain_id"])
+    src = DataSource(
+        tenant_id=DEFAULT_TENANT_ID,
+        name="qa_h6_dw",
+        engine_type="postgres",
+        credentials_encrypted="x",
+        encryption_key_version=1,
+        is_read_only=True,
+        is_active=True,
+        last_test_status="ok_readonly",
+    )
+    db_session.add(src)
+    await db_session.flush()
+    ds = Dataset(
+        tenant_id=DEFAULT_TENANT_ID,
+        domain_id=dom.id,
+        datasource_id=src.id,
+        code="qa_h6_ds",
+        name="QA H6 DS",
+        source_schema="public",
+        source_table="qa_h6_tbl",
+        columns_json=[{"name": "region"}, {"name": "customer_phone"}],
+        is_active=True,
+    )
+    db_session.add(ds)
+    await db_session.flush()
+    d_open = Dimension(
+        id=uuid.uuid4(),
+        tenant_id=DEFAULT_TENANT_ID,
+        dataset_id=ds.id,
+        code="public_label",
+        name="公开标签",
+        column_expr="region",
+        value_mode="enum",
+        enum_values_json=["华东"],
+        is_active=True,
+    )
+    d_denied = Dimension(
+        id=uuid.uuid4(),
+        tenant_id=DEFAULT_TENANT_ID,
+        dataset_id=ds.id,
+        code="private_label",
+        name="私密手机标签",
+        column_expr="customer_phone",
+        value_mode="enum",
+        enum_values_json=["华东"],
+        is_active=True,
+    )
+    d_open2 = Dimension(
+        id=uuid.uuid4(),
+        tenant_id=DEFAULT_TENANT_ID,
+        dataset_id=ds.id,
+        code="public_label_2",
+        name="公开备注标签",
+        column_expr="region",
+        value_mode="enum",
+        enum_values_json=["华东"],
+        is_active=True,
+    )
+    bundle = ResolvedDatasetBundle(
+        domain=dom,
+        dataset=ds,
+        datasource=src,
+        dialect="postgres",
+        dimensions=[d_open, d_denied, d_open2],
+        rls_rules=[],
+        cls_rules=[CLSRule(column_name="customer_phone", action="deny")],
+        mapped=True,
+    )
+    res = await resolve_entities(db_session, bundle, "查华东销售额", [], [])
+    assert res.card is not None
+    payload = res.card.model_dump_json()
+    assert "private_label" not in payload
+    assert "私密手机标签" not in payload
+    assert "customer_phone" not in payload
+    assert "public_label" in payload
+    assert "public_label_2" in payload
+
+    # When only 1 open dim remains alongside 1 denied dim, no clarification leaks the denied dim
+    bundle_single = ResolvedDatasetBundle(
+        domain=dom,
+        dataset=ds,
+        datasource=src,
+        dialect="postgres",
+        dimensions=[d_open, d_denied],
+        rls_rules=[],
+        cls_rules=[CLSRule(column_name="customer_phone", action="deny")],
+        mapped=True,
+    )
+    res_single = await resolve_entities(db_session, bundle_single, "查华东销售额", [], [])
+    assert res_single.card is None
+
+
+async def test_qa_h7_domain_dataset_mismatch_and_no_egress_blocks_embedding_and_llm(
+    db_session: AsyncSession, seeded_users: dict[str, dict[str, object]]
+) -> None:
+    """QA H7: Open+no_egress & no_egress+open mismatches reject with 0 external calls."""
+    from unittest.mock import AsyncMock
+
+    from app.core.errors import NotFoundError
+    from app.modules.nl2sql.policy_loader import resolve_dataset_bundle
+    from app.modules.semantic.embeddings.config import EmbeddingProfile
+    from app.modules.semantic.retrieval import hybrid_search
+    from app.modules.semantic.schemas import SemanticSearchRequest
+
+    dom_open = Domain(
+        tenant_id=DEFAULT_TENANT_ID, code="dom_open_qa", name="Open Dom", no_egress=False
+    )
+    dom_locked = Domain(
+        tenant_id=DEFAULT_TENANT_ID, code="dom_lock_qa", name="Locked Dom", no_egress=True
+    )
+    src = DataSource(
+        tenant_id=DEFAULT_TENANT_ID,
+        name="qa_h7_dw",
+        engine_type="postgres",
+        credentials_encrypted="x",
+        encryption_key_version=1,
+        is_read_only=True,
+        is_active=True,
+        last_test_status="ok_readonly",
+    )
+    db_session.add_all([dom_open, dom_locked, src])
+    await db_session.flush()
+    ds_open = Dataset(
+        tenant_id=DEFAULT_TENANT_ID,
+        domain_id=dom_open.id,
+        datasource_id=src.id,
+        code="ds_open_qa",
+        name="Open DS",
+        source_schema="public",
+        source_table="open_qa_tbl",
+        no_egress=False,
+        is_active=True,
+    )
+    ds_locked = Dataset(
+        tenant_id=DEFAULT_TENANT_ID,
+        domain_id=dom_locked.id,
+        datasource_id=src.id,
+        code="ds_lock_qa",
+        name="Locked DS",
+        source_schema="public",
+        source_table="lock_qa_tbl",
+        no_egress=True,
+        is_active=True,
+    )
+    db_session.add_all([ds_open, ds_locked])
+    await db_session.commit()
+
+    admin_ctx = UserSecurityContext(
+        user_id=seeded_users["admin"]["id"],
+        tenant_id=DEFAULT_TENANT_ID,
+        username="admin",
+        email="admin@example.com",
+        roles=["admin"],
+        tier="admin",
+        capabilities=["chat:ask", "governance:manage"],
+        allowed_domain_ids=[dom_open.id, dom_locked.id],
+        scopes={
+            ds_open.id: {
+                "domain": str(dom_open.id),
+                "source": str(src.id),
+                "row_mode": "all_rows",
+                "columns": {},
+                "unclassified_columns": [],
+            },
+            ds_locked.id: {
+                "domain": str(dom_locked.id),
+                "source": str(src.id),
+                "row_mode": "all_rows",
+                "columns": {},
+                "unclassified_columns": [],
+            },
+        },
+    )
+
+    # Inverted mismatch: locked domain B + open dataset A MUST fail closed in policy_loader
+    with pytest.raises(NotFoundError):
+        await resolve_dataset_bundle(
+            db_session,
+            user_ctx=admin_ctx,
+            domain_id=dom_locked.id,
+            dataset_id=ds_open.id,
+            require_datasource_ready=False,
+        )
+
+    # Mixed candidates call external embedding 0 times
+    ext_provider = MagicMock()
+    ext_provider.profile = EmbeddingProfile(
+        provider="siliconflow",
+        endpoint_url="https://api.example.com/v1/embeddings",
+        model_name="bge-qa",
+        model_version="v1",
+        dimension=3,
+        send_dimensions_param=False,
+        allow_external=True,
+        is_external_endpoint=True,
+        timeout_seconds=10.0,
+        batch_size=16,
+        max_retries=0,
+        api_key_source="EMBEDDING_API_KEY",
+    )
+    ext_provider.embed_texts = AsyncMock(return_value=[[0.1, 0.2, 0.3]])
+    resp = await hybrid_search(
+        db_session,
+        SemanticSearchRequest(query="敏感问题", entity_types=["dataset"], top_k=5),
+        tenant_id=DEFAULT_TENANT_ID,
+        allowed_domain_ids={dom_open.id, dom_locked.id},
+        allowed_datasource_ids={src.id},
+        embedding_provider=ext_provider,
+    )
+    assert resp.degradation_reason == "NO_EGRESS_POLICY"
+    assert ext_provider.embed_texts.await_count == 0
+
+
+async def test_qa_m2_dashboard_audit_persists_result_expired_as_denied(
+    db_session: AsyncSession, seeded_users: dict[str, dict[str, object]]
+) -> None:
+    """QA M2: dashboard audit() persists RESULT_EXPIRED & LAYOUT_STALE as denied."""
+    from types import SimpleNamespace
+
+    from app.modules.dashboards.router import audit
+
+    ds_id = uuid.uuid4()
+    view = SimpleNamespace(
+        ctx=UserSecurityContext(
+            user_id=seeded_users["viewer"]["id"],
+            tenant_id=DEFAULT_TENANT_ID,
+            username="viewer",
+            email="v@example.com",
+            roles=["viewer"],
+        ),
+        bundles={ds_id: SimpleNamespace(datasource=SimpleNamespace(id=uuid.uuid4()))},
+        db=db_session,
+    )
+    card = SimpleNamespace(dataset_id=ds_id)
+    await audit(view, card, "查询", 0.0, 0, "RESULT_EXPIRED")
+    await audit(view, card, "导出", 0.0, 0, "UnicodeEncodeError")
+    await audit(view, card, "导出", 0.0, 2, None)
+
+    traces = list(
+        await db_session.scalars(select(QueryTrace).where(QueryTrace.dataset_id == ds_id))
+    )
+    by_err = {t.error_code: t.execution_status for t in traces}
+    assert by_err["RESULT_EXPIRED"] == "denied"
+    assert by_err["UnicodeEncodeError"] == "error"
+    assert by_err[None] == "success"

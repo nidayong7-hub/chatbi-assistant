@@ -105,9 +105,7 @@ async def _ensure_role(
     is_system: bool = True,
 ) -> Role:
     existing = (
-        await session.execute(
-            select(Role).where(Role.tenant_id == tenant_id, Role.name == name)
-        )
+        await session.execute(select(Role).where(Role.tenant_id == tenant_id, Role.name == name))
     ).scalar_one_or_none()
     if existing is not None:
         existing.description = description
@@ -296,14 +294,9 @@ async def seed_rbac_demo(
         phone_col = next((c for c in ds_cols if "phone" in c.lower()), None)
 
         def _col_map(phone_level: str) -> dict[str, str]:
-            return {
-                c: (phone_level if c == phone_col else "allow")
-                for c in ds_cols
-            }
+            return {c: (phone_level if c == phone_col else "allow") for c in ds_cols}
 
-        row_filters = (
-            [AttributeFilter(column=region_col, attribute="region")] if region_col else []
-        )
+        row_filters = [AttributeFilter(column=region_col, attribute="region")] if region_col else []
         row_mode = "by_attributes" if row_filters else "all_rows"
         policies.extend(
             [
@@ -312,28 +305,28 @@ async def seed_rbac_demo(
                     dataset=sales_ds.id,
                     mode=row_mode,
                     filters=row_filters,
-                    columns=_col_map("mask_partial"),  # type: ignore[arg-type]
+                    columns=_col_map("mask_partial"),
                 ),
                 Policy(
                     role="财务查看",
                     dataset=sales_ds.id,
                     mode=row_mode,
                     filters=row_filters,
-                    columns=_col_map("deny"),  # type: ignore[arg-type]
+                    columns=_col_map("deny"),
                 ),
                 Policy(
                     role="analyst",
                     dataset=sales_ds.id,
                     mode="all_rows",
                     filters=[],
-                    columns=_col_map("mask_partial"),  # type: ignore[arg-type]
+                    columns=_col_map("mask_partial"),
                 ),
                 Policy(
                     role="admin",
                     dataset=sales_ds.id,
                     mode="all_rows",
                     filters=[],
-                    columns=_col_map("mask_partial"),  # type: ignore[arg-type]
+                    columns=_col_map("mask_partial"),
                 ),
             ]
         )

@@ -54,9 +54,7 @@ class AuthRepository:
             & or_(Role.tenant_id.is_(None), Role.tenant_id == DEFAULT_TENANT_ID)
         )
         tenant_clause = (
-            (Role.scope == "tenant")
-            & (Role.tenant_id == tenant_id)
-            & (Role.name != "super_admin")
+            (Role.scope == "tenant") & (Role.tenant_id == tenant_id) & (Role.name != "super_admin")
         )
         stmt = (
             select(Role.name, Role.scope)

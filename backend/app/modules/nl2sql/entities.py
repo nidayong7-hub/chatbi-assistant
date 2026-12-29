@@ -460,7 +460,11 @@ async def resolve_entities(
         if term not in remaining:
             continue
         remaining = remaining.replace(term, " ")
-        hits = list(hit_map)
+        # Filter CLS-denied dimensions BEFORE building any clarification card
+        # so denied dimension names, codes, and bindings never leak.
+        hits = [d for d in hit_map if not _is_dim_cls_denied(bundle, d)]
+        if not hits:
+            continue
         binding = next((b for b in reversed(bindings) if normalize(b.term) == term), None)
         chosen = next((d for d in hits if binding and d.code == binding.dimension), None)
         alternatives = []
@@ -488,15 +492,6 @@ async def resolve_entities(
         else:
             chosen = hits[0]
             if chosen.value_mode != "open_entity":
-                continue
-        if hide_candidates(bundle, chosen):
-            from app.modules.access.engine import extract_column_names
-
-            cols = extract_column_names(chosen.column_expr)
-            cls_denied = cols is None or any(
-                r.action == "deny" and r.column_name.casefold() in cols for r in bundle.cls_rules
-            )
-            if cls_denied:
                 continue
         value = hit_map[chosen]
         pred = SemanticFilter(field=chosen.code, op="eq", value=value)
@@ -532,6 +527,16 @@ async def resolve_entities(
     return result
 
 
+def _is_dim_cls_denied(bundle: ResolvedDatasetBundle, dim: Dimension) -> bool:
+    """Return True if dim references any CLS-denied column (or fails AST parsing)."""
+    from app.modules.access.engine import extract_column_names
+
+    cols = extract_column_names(dim.column_expr)
+    if cols is None:
+        return True
+    return any(r.action == "deny" and r.column_name.casefold() in cols for r in bundle.cls_rules)
+
+
 def hide_candidates(bundle: ResolvedDatasetBundle, dim: Dimension) -> bool:
     from app.modules.access.engine import extract_column_names
 
@@ -540,9 +545,7 @@ def hide_candidates(bundle: ResolvedDatasetBundle, dim: Dimension) -> bool:
     cols = extract_column_names(dim.column_expr)
     if cols is None:
         return True
-    return any(
-        r.action != "allow" and r.column_name.casefold() in cols for r in bundle.cls_rules
-    )
+    return any(r.action != "allow" and r.column_name.casefold() in cols for r in bundle.cls_rules)
 
 
 async def mask_messages(

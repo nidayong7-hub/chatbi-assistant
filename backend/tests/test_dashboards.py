@@ -421,7 +421,9 @@ async def test_v2_dashboard_queries_and_snapshot(setup_board, v2_board, client, 
         current = (await client.get(path, headers=viewer)).json()
         denied = await client.post(kpi + "/query", headers=viewer, json=run(current))
         assert denied.status_code == 403
-        assert (await client.post(kpi + "/export", headers=admin, json=admin_ref)).status_code == 409
+        assert (
+            await client.post(kpi + "/export", headers=admin, json=admin_ref)
+        ).status_code == 409
     metric.expression_sql = "SUM(amount)"
     state.config = {**state.config, "members": dict.fromkeys(state.config["members"], {})}
     state.revision += 1

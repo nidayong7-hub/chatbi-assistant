@@ -15,7 +15,6 @@ from alembic.config import Config
 from app.core.config import Settings, get_settings
 from app.core.crypto import generate_master_key_b64
 from app.db.models.datasources import DataSource
-from tests.access_helpers import grant_dataset_policy
 from app.db.models.semantic import (
     BusinessRule,
     Dataset,
@@ -60,6 +59,7 @@ from fastapi import FastAPI
 from httpx import AsyncClient
 from sqlalchemy import inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from tests.access_helpers import grant_dataset_policy
 
 
 class _FakeConnector:

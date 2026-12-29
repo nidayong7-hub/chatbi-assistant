@@ -218,8 +218,7 @@ def decision(
     for r in admin_default_roles:
         unrestricted = True
         admin_cols = {
-            col: ("allow" if col.casefold() in classified_set else "deny")
-            for col in ds_fields
+            col: ("allow" if col.casefold() in classified_set else "deny") for col in ds_fields
         }
         grants.append(
             {
@@ -567,9 +566,7 @@ async def build_context(
     scope_tenant = acting_tenant or home_tenant
     effective_tenant_id = scope_tenant.id if scope_tenant is not None else user.tenant_id
     is_delegated = (
-        home_tenant is not None
-        and acting_tenant is not None
-        and acting_tenant.id != home_tenant.id
+        home_tenant is not None and acting_tenant is not None and acting_tenant.id != home_tenant.id
     )
     state = await db.get(AccessState, effective_tenant_id)
     cfg = Config.model_validate(state.config if state else {})

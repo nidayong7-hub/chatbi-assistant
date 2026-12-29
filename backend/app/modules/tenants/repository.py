@@ -110,11 +110,7 @@ class TenantRepository:
 
         user_ids = sorted(
             set(
-                (
-                    await self._session.execute(
-                        select(User.id).where(User.tenant_id == tenant_id)
-                    )
-                )
+                (await self._session.execute(select(User.id).where(User.tenant_id == tenant_id)))
                 .scalars()
                 .all()
             )

@@ -890,6 +890,52 @@ class NL2SQLOrchestrator:
             can_user_unmodeled = user_ctx.permits("chat:unmodeled_query")
             allow_unmodeled_fallback = False
             scope_no_egress = bool(domain_obj and domain_obj.no_egress)
+            # Fail-closed consistency check for explicit domain / dataset / datasource scope
+            # BEFORE any external embedding or LLM call.
+            if dataset_id is not None:
+                explicit_ds = (
+                    await self._session.execute(
+                        select(Dataset).where(
+                            Dataset.id == dataset_id,
+                            Dataset.tenant_id == user_ctx.effective_tenant_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if explicit_ds is not None:
+                    if domain_obj is not None and explicit_ds.domain_id != domain_obj.id:
+                        raise BadRequestError(
+                            "指定的数据集不属于所选主题域",
+                            code="DOMAIN_DATASET_MISMATCH",
+                        )
+                    if datasource_id is not None and explicit_ds.datasource_id != datasource_id:
+                        raise BadRequestError(
+                            "指定的数据集不属于所选数据源",
+                            code="DATASOURCE_DATASET_MISMATCH",
+                        )
+                    if explicit_ds.no_egress:
+                        scope_no_egress = True
+                    parent_dom = (
+                        await self._session.execute(
+                            select(Domain).where(
+                                Domain.id == explicit_ds.domain_id,
+                                Domain.tenant_id == user_ctx.effective_tenant_id,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if parent_dom is not None and parent_dom.no_egress:
+                        scope_no_egress = True
+                    parent_src = (
+                        await self._session.execute(
+                            select(DataSource).where(
+                                DataSource.id == explicit_ds.datasource_id,
+                                DataSource.tenant_id == user_ctx.effective_tenant_id,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if parent_src is not None and (parent_src.connection_meta_json or {}).get(
+                        "no_egress"
+                    ):
+                        scope_no_egress = True
             if allowed_ds_ids:
                 ds_scope_rows = list(
                     (
@@ -913,7 +959,7 @@ class NL2SQLOrchestrator:
                         for d in ds_scope_rows
                     )
             if not scope_no_egress:
-                # Check candidate domains/datasets for any no_egress flag before calling embeddings.
+                # Check candidate domains/datasets for ANY no_egress flag before calling embeddings.
                 dom_filter = allowed_domain_filter(user_ctx)
                 dom_ne_stmt = select(Domain.id).where(
                     Domain.tenant_id == user_ctx.effective_tenant_id,
@@ -939,10 +985,9 @@ class NL2SQLOrchestrator:
                     ds_ne_stmt = ds_ne_stmt.where(Dataset.id == dataset_id)
                 elif user_ctx.scopes is not None:
                     ds_ne_stmt = ds_ne_stmt.where(Dataset.id.in_(list(user_ctx.scopes) or []))
-                if (
-                    (await self._session.execute(dom_ne_stmt.limit(1))).first() is not None
-                    or (await self._session.execute(ds_ne_stmt.limit(1))).first() is not None
-                ):
+                if (await self._session.execute(dom_ne_stmt.limit(1))).first() is not None or (
+                    await self._session.execute(ds_ne_stmt.limit(1))
+                ).first() is not None:
                     scope_no_egress = True
 
             core_terms = extract_core_business_terms(rewritten_question)
@@ -1645,13 +1690,17 @@ class NL2SQLOrchestrator:
                     dataset_id=bundle.dataset.id,
                     require_datasource_ready=True,
                 )
-            if (domain_obj and domain_obj.no_egress) or any(
-                m.no_egress
-                and any(
-                    term and term.casefold() in question.casefold()
-                    for term in (m.code, m.name, *(m.synonyms_json or []))
+            if (
+                scope_no_egress
+                or (domain_obj and domain_obj.no_egress)
+                or any(
+                    m.no_egress
+                    and any(
+                        term and term.casefold() in question.casefold()
+                        for term in (m.code, m.name, *(m.synonyms_json or []))
+                    )
+                    for m in bundle.metrics
                 )
-                for m in bundle.metrics
             ):
                 bundle.no_egress = True
             trace.dataset_id = bundle.dataset.id
@@ -1795,7 +1844,12 @@ class NL2SQLOrchestrator:
             resolved_metric_names: list[str] = []
             resolved_metric_cols: list[str] = []
             resolved_dim_cols: list[str] = []
-            can_use_llm = self._llm is not None and self._llm_configured and not bundle.no_egress
+            can_use_llm = (
+                self._llm is not None
+                and self._llm_configured
+                and not bundle.no_egress
+                and not scope_no_egress
+            )
 
             fallback_reason = None
             private_sql = False

@@ -224,8 +224,7 @@ class LLMGateway:
             s_meta = _src_meta(target_dataset)
             s_lv = _as_dlp_level(s_meta.get("egress_dlp_level"))
             if s_lv is not None and (
-                db_dataset_level is None
-                or _LEVEL_ORDER[s_lv] < _LEVEL_ORDER[db_dataset_level]
+                db_dataset_level is None or _LEVEL_ORDER[s_lv] < _LEVEL_ORDER[db_dataset_level]
             ):
                 db_dataset_level = s_lv
             if s_meta.get("no_egress"):

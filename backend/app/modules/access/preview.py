@@ -87,8 +87,7 @@ def simulate(ctx: UserSecurityContext, bundle: ResolvedDatasetBundle) -> dict[st
         hit = [
             g["role"]
             for g in grants
-            if g["mode"] == "all_rows"
-            or (g["mode"] == "by_attributes" and matches(r, g["terms"]))
+            if g["mode"] == "all_rows" or (g["mode"] == "by_attributes" and matches(r, g["terms"]))
         ]
         status = "ok" if i in result else "out"
         details.append(

@@ -182,8 +182,7 @@ async def test_platform_tenant_lifecycle_super_admin_guard_and_m3_l3(
     db_session: AsyncSession,
     seeded_users: dict[str, dict[str, object]],
 ) -> None:
-    meta = await _seed_platform_roles_and_super_admin(db_session)
-    sa_id = meta["super_admin"].id
+    await _seed_platform_roles_and_super_admin(db_session)
 
     # Tenant admin is forbidden from /api/v1/platform/tenants
     tenant_admin_tok, tenant_admin_login = await _login(client, "admin", "AdminPass!2026")

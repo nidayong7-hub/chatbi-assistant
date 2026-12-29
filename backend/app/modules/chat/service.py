@@ -723,9 +723,7 @@ class ChatService:
             caliber_badge="导出",
             track="export",
             guard_status=(
-                "blocked"
-                if outcome == "denied"
-                else ("error" if outcome == "error" else "passed")
+                "blocked" if outcome == "denied" else ("error" if outcome == "error" else "passed")
             ),
             execution_status=outcome,
             row_count=row_count,

@@ -5,13 +5,13 @@ from typing import Any
 
 import pytest
 from app.db.models.audit import LLMEgressAudit, QueryTrace
-from tests.access_helpers import grant_dataset_policy
 from app.db.models.semantic import DimensionValueEntry, GoldenSQL
 from app.modules.chat.router import get_connector_resolver, get_nl2sql_orchestrator
 from app.modules.nl2sql.contracts import DimensionBinding
 from app.modules.nl2sql.entities import resolve_entities
 from app.modules.nl2sql.policy_loader import resolve_dataset_bundle
-from sqlalchemy import delete, select
+from sqlalchemy import select
+from tests.access_helpers import grant_dataset_policy
 
 from test_nl2sql_and_chat import (
     _build_sales_sqlite,

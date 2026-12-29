@@ -129,9 +129,7 @@ async def _audit_dashboard_op(
 ) -> None:
     """Record dashboard metadata/export audit trace without raw filter values or row data."""
     outcome = (
-        "success"
-        if not error_code
-        else ("denied" if error_code in _DENIED_CODES else "error")
+        "success" if not error_code else ("denied" if error_code in _DENIED_CODES else "error")
     )
     trace = QueryTrace(
         tenant_id=view.ctx.effective_tenant_id,
@@ -142,9 +140,7 @@ async def _audit_dashboard_op(
         caliber_badge="看板",
         track="dashboard",
         guard_status=(
-            "blocked"
-            if outcome == "denied"
-            else ("error" if outcome == "error" else "passed")
+            "blocked" if outcome == "denied" else ("error" if outcome == "error" else "passed")
         ),
         execution_status=outcome,
         row_count=rows,
@@ -271,9 +267,16 @@ def find(view: Board, payload: Run, key: str) -> Card:
     raise NotFoundError("卡片不可用", code="DASHBOARD_RESOURCE_NOT_FOUND")
 
 
+def _outcome_for(error_code: str | None) -> str:
+    if not error_code:
+        return "success"
+    return "denied" if error_code in _DENIED_CODES else "error"
+
+
 async def audit(
     view: Board, c: Card, action: str, start: float, rows: int, error: str | None = None
 ) -> UUID:
+    outcome = _outcome_for(error)
     trace = QueryTrace(
         tenant_id=view.ctx.effective_tenant_id,
         access_stamp=view.ctx.stamp,
@@ -285,8 +288,10 @@ async def audit(
         question="数据看板 · " + action,
         row_count=rows,
         duration_ms=int(1000 * (time.monotonic() - start)),
-        guard_status="blocked" if error else "passed",
-        execution_status="error" if error else "success",
+        guard_status=(
+            "blocked" if outcome == "denied" else ("error" if outcome == "error" else "passed")
+        ),
+        execution_status=outcome,
         error_code=error,
         llm_call_count=0,
     )
@@ -297,8 +302,12 @@ async def audit(
             query_trace_id=trace.id,
             name=action,
             stage="execute",
-            status="error" if error else "ok",
-            attributes_json={"rows": rows, "cache_hit": action == "缓存命中"},
+            status="ok" if outcome == "success" else outcome,
+            attributes_json={
+                "rows": rows,
+                "cache_hit": action == "缓存命中",
+                "outcome": outcome,
+            },
         )
     )
     await view.db.commit()
@@ -360,13 +369,18 @@ async def export(view: View, card_key: str, payload: Snapshot) -> Response:
     except Exception as exc:
         await _audit_dashboard_op(view, "导出", start, 0, type(exc).__name__)
         raise
-    stream = io.StringIO(newline="")
-    writer = csv.writer(stream)
-    for row in [data["columns"], *data["rows"]]:
-        writer.writerow(map(cell, row))
+    try:
+        stream = io.StringIO(newline="")
+        writer = csv.writer(stream)
+        for row in [data["columns"], *data["rows"]]:
+            writer.writerow(map(cell, row))
+        csv_bytes = stream.getvalue().encode("utf-8-sig")
+    except Exception as exc:
+        await audit(view, c, "导出", start, 0, type(exc).__name__)
+        raise
     await audit(view, c, "导出", start, len(data["rows"]))
     return Response(
-        stream.getvalue().encode("utf-8-sig"),
+        csv_bytes,
         media_type="text/csv",
         headers={
             "Content-Disposition": 'attachment; filename="dashboard.csv"',

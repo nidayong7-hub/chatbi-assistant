@@ -225,7 +225,7 @@ async def resolve_dataset_bundle(
         stmt = stmt.where(Dataset.datasource_id == datasource_id)
     if dataset_id is not None:
         stmt = stmt.where(Dataset.id == dataset_id)
-    elif domain_id is not None:
+    if domain_id is not None:
         stmt = stmt.where(Dataset.domain_id == domain_id)
 
     candidates = list((await session.execute(stmt)).scalars().all())
@@ -246,19 +246,6 @@ async def resolve_dataset_bundle(
 
     if dataset_ref:
         matched = [ds for ds in candidates if _dataset_matches_ref(ds, dataset_ref)]
-        if not matched and domain_code and datasource_id is None:
-            all_active = list(
-                (
-                    await session.execute(
-                        select(Dataset).where(
-                            Dataset.tenant_id == tenant_id, Dataset.is_active.is_(True)
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            matched = [ds for ds in all_active if _dataset_matches_ref(ds, dataset_ref)]
         candidates = matched
 
     if not candidates:

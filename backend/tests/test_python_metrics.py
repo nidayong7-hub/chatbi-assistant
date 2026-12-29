@@ -9,7 +9,6 @@ import pytest
 import yaml
 from app.core.errors import BadRequestError
 from app.db.models.audit import QueryTraceStep
-from tests.access_helpers import grant_dataset_policy
 from app.db.models.semantic import Metric
 from app.modules.chat.router import get_connector_resolver, get_nl2sql_orchestrator
 from app.modules.llm_gateway.gateway import LLMGateway
@@ -18,6 +17,7 @@ from app.modules.nl2sql.orchestrator import NL2SQLOrchestrator
 from app.modules.python_metrics.config import PythonConfig
 from app.modules.python_metrics.sandbox import run_python
 from sqlalchemy import select
+from tests.access_helpers import grant_dataset_policy
 
 from test_nl2sql_and_chat import (
     _build_sales_sqlite,

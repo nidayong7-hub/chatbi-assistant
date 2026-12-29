@@ -17,21 +17,17 @@ from app.modules.audit.schemas import (
 )
 from app.modules.query_guard.contracts import UserSecurityContext
 
-_PHYS_REF_RE = re.compile(
-    r'(?<![@/\w])'
-    r'(?:"[^"\r\n]+\"\."[^"\r\n]+"|`[^`\r\n]+`\.`[^`\r\n]+`|\[[^\]\r\n]+\]\.\[[^\]\r\n]+\]'
-    r'|[\w\u4e00-\u9fff-]+\.[\w\u4e00-\u9fff-]+)'
-    r'(?![@\w.])'
-)
+_IDENT_ATOM = r'(?:"[^"\r\n]+"|`[^`\r\n]+`|\[[^\]\r\n]+\]|[\w\u4e00-\u9fff-]+)'
+_PHYS_REF_RE = re.compile(rf"(?<![@/\w]){_IDENT_ATOM}(?:\.{_IDENT_ATOM}){{1,2}}(?![@\w.])")
 _SQL_TABLE_CTX_RE = re.compile(
-    r'(\b(?:FROM|JOIN|INTO|TABLE|UPDATE)\s+)(?:"[^"\r\n]+"|`[^`\r\n]+`|\[[^\]\r\n]+\]|[\w\u4e00-\u9fff.-]+)',
+    rf"(\b(?:FROM|JOIN|INTO|TABLE|UPDATE)\s+){_IDENT_ATOM}(?:\.{_IDENT_ATOM}){{0,2}}",
     re.IGNORECASE,
 )
-_PREVIEW_HEADER_RE = re.compile(r'(\[数据浏览预览\]\s+)([^\s(]+)')
+_PREVIEW_HEADER_RE = re.compile(r"(\[数据浏览预览\]\s+)([^\s(]+)")
 
 
 def _redact_physical_refs(text: str) -> str:
-    """Mask schema.table, quoted/CJK/hyphenated identifiers, and bare table names for viewers."""
+    """Mask qualified/mixed-quote/CJK/hyphenated/3-part identifiers and bare table names."""
 
     def _mask_dotted(match: re.Match[str]) -> str:
         tok = match.group(0)

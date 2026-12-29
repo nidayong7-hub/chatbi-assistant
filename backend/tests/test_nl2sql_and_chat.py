@@ -13,7 +13,6 @@ from app.core.config import Settings
 from app.core.crypto import CredentialCipher
 from app.db.models.audit import QueryTrace, QueryTraceStep
 from app.db.models.datasources import DataSource
-from tests.access_helpers import grant_dataset_policy
 from app.db.models.semantic import BusinessRule, Dataset, Dimension, Domain, GoldenSQL, Metric
 from app.modules.chat.router import get_connector_resolver, get_llm_gateway, get_nl2sql_orchestrator
 from app.modules.datasources.connectors.base import (
@@ -38,6 +37,7 @@ from fastapi import FastAPI
 from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from tests.access_helpers import grant_dataset_policy
 
 
 class _InMemorySQLiteConnector:
@@ -309,7 +309,9 @@ async def _seed_sales_semantic(
     from app.db.models import DEFAULT_TENANT_ID, User
     from sqlalchemy import select
 
-    viewer_u = (await db_session.execute(select(User).where(User.username == "viewer"))).scalar_one_or_none()
+    viewer_u = (
+        await db_session.execute(select(User).where(User.username == "viewer"))
+    ).scalar_one_or_none()
     member_map = {viewer_u.id: {"region": ["east"]}} if viewer_u else {}
     await grant_dataset_policy(
         db_session,

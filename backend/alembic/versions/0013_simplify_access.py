@@ -296,9 +296,7 @@ def upgrade() -> None:
             clean_members[str(uid)] = {"values": clean_vals}
         clean_role_defs = cfg.get("role_defs") if isinstance(cfg.get("role_defs"), dict) else {}
         clean_classified = (
-            cfg.get("dataset_classified")
-            if isinstance(cfg.get("dataset_classified"), dict)
-            else {}
+            cfg.get("dataset_classified") if isinstance(cfg.get("dataset_classified"), dict) else {}
         )
         new_cfg = {
             "attributes": clean_attrs,
@@ -307,9 +305,7 @@ def upgrade() -> None:
             "policies": [],
             "dataset_classified": clean_classified,
         }
-        conn.execute(
-            state_tbl.update().where(state_tbl.c.tenant_id == tid).values(config=new_cfg)
-        )
+        conn.execute(state_tbl.update().where(state_tbl.c.tenant_id == tid).values(config=new_cfg))
 
 
 def downgrade() -> None:
@@ -332,9 +328,11 @@ def downgrade() -> None:
     )
 
     # 1. Refuse downgrade if custom (non-builtin) duplicate role names exist across tenants.
-    dup_rows = conn.execute(
-        sa.text("SELECT name FROM roles GROUP BY name HAVING COUNT(*) > 1")
-    ).scalars().all()
+    dup_rows = (
+        conn.execute(sa.text("SELECT name FROM roles GROUP BY name HAVING COUNT(*) > 1"))
+        .scalars()
+        .all()
+    )
     for dup_name in dup_rows:
         if dup_name not in BUILTIN_ROLE_NAMES and dup_name != "super_admin":
             raise RuntimeError(
@@ -395,7 +393,10 @@ def downgrade() -> None:
         ("data_steward", "数据管家（语义口径治理与审核）"),
         ("developer", "平台研发（可检视本租户 Langfuse 全链路 Trace 与 DLP 审计）"),
     ):
-        if conn.execute(sa.select(roles_full.c.id).where(roles_full.c.name == rname)).first() is None:
+        if (
+            conn.execute(sa.select(roles_full.c.id).where(roles_full.c.name == rname)).first()
+            is None
+        ):
             conn.execute(
                 roles_full.insert().values(
                     id=uuid.uuid4(),
@@ -469,9 +470,15 @@ def downgrade() -> None:
         sa.Column("subject_id", sa.Uuid(as_uuid=True), nullable=False),
         sa.Column("permission", sa.String(32), nullable=False, server_default="read"),
         sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.true()),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-        sa.UniqueConstraint("domain_id", "subject_type", "subject_id", name="domain_subject_unique"),
+        sa.Column(
+            "created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+        ),
+        sa.Column(
+            "updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+        ),
+        sa.UniqueConstraint(
+            "domain_id", "subject_type", "subject_id", name="domain_subject_unique"
+        ),
     )
     op.create_index("ix_domain_permissions_tenant_id", "domain_permissions", ["tenant_id"])
     op.create_index("ix_domain_permissions_domain_id", "domain_permissions", ["domain_id"])
@@ -505,8 +512,12 @@ def downgrade() -> None:
         sa.Column("predicate_json", JSON_TYPE, nullable=False, server_default=sa.text("'{}'")),
         sa.Column("priority", sa.Integer(), nullable=False, server_default="100"),
         sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.true()),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+        sa.Column(
+            "created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+        ),
+        sa.Column(
+            "updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+        ),
     )
     op.create_index("ix_rls_policies_tenant_id", "rls_policies", ["tenant_id"])
     op.create_index("ix_rls_policies_dataset_id", "rls_policies", ["dataset_id"])
@@ -537,8 +548,12 @@ def downgrade() -> None:
         sa.Column("action", sa.String(32), nullable=False, server_default="mask_partial"),
         sa.Column("mask_config_json", JSON_TYPE, nullable=False, server_default=sa.text("'{}'")),
         sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.true()),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+        sa.Column(
+            "created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+        ),
+        sa.Column(
+            "updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+        ),
     )
     op.create_index("ix_cls_policies_tenant_id", "cls_policies", ["tenant_id"])
     op.create_index("ix_cls_policies_dataset_id", "cls_policies", ["dataset_id"])

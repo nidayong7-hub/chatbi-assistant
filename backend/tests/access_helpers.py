@@ -100,9 +100,7 @@ async def grant_dataset_policy(
     if column_overrides:
         cols.update(column_overrides)
     flt_objs = [AttributeFilter(column=c, attribute=a) for c, a in (filters or [])]
-    cfg.policies = [
-        p for p in cfg.policies if (p.role, p.dataset) != (role_name, dataset.id)
-    ]
+    cfg.policies = [p for p in cfg.policies if (p.role, p.dataset) != (role_name, dataset.id)]
     cfg.policies.append(
         Policy(
             role=role_name,

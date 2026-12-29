@@ -109,27 +109,11 @@
   stroke-linecap: round;
   stroke-linejoin: round;
 }
-.access-v2 .seg {
-  background: #f0f3f8;
-  padding: 3px;
-  border-radius: 9px;
-  display: flex;
-}
-.access-v2 .seg button,
 .access-v2 nav button,
 .access-v2 .link {
   background: none;
   border: 0;
   color: #526077;
-}
-.access-v2 .seg button {
-  padding: 5px 12px;
-  font-size: 13px;
-}
-.access-v2 .seg .on {
-  color: #2556d1;
-  background: white;
-  box-shadow: 0 1px 4px #19243b20;
 }
 .access-v2 .layout {
   display: grid;
@@ -465,9 +449,6 @@
   .access-v2 nav button {
     width: 32%;
     margin: 1px 0;
-  }
-  .access-v2 .seg button {
-    padding: 5px 9px;
   }
   .access-v2 header {
     gap: 6px;

@@ -470,9 +470,7 @@ class SemanticEmbeddingIndexer:
                 ):
                     prev.status = "stale"
 
-        prof_row = await _get_or_create_profile_row(
-            self._session, profile, tenant_id=eff_tenant_id
-        )
+        prof_row = await _get_or_create_profile_row(self._session, profile, tenant_id=eff_tenant_id)
         prof_row.provider = profile.provider
         prof_row.is_active = True
         prof_row.status = "building"

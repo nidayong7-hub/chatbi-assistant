@@ -465,9 +465,7 @@ async def load(
     if write and not edit:
         raise ForbiddenError("无看板管理权限", code="DASHBOARD_FORBIDDEN")
     config = await db.scalar(
-        select(Dashboard).where(
-            Dashboard.tenant_id == tenant_id, Dashboard.domain_id == domain_id
-        )
+        select(Dashboard).where(Dashboard.tenant_id == tenant_id, Dashboard.domain_id == domain_id)
     )
     core = (config.bindings_json if config else {}).get("core_dataset_ids", [])
     bundles = []

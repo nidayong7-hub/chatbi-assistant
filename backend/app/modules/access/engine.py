@@ -213,9 +213,7 @@ async def build_context(
     # retires positive V1 ACLs for that principal, never its protective RLS/CLS.
     # Platform super_admin keeps active-domain visibility within the acting tenant.
     legacy = (
-        set(old_domains)
-        if is_super or (member is None and DATA_OPS.intersection(caps))
-        else set()
+        set(old_domains) if is_super or (member is None and DATA_OPS.intersection(caps)) else set()
     )
     ids = {p.dataset for p in cfg.policies if p.role in roles}
     domains: set[UUID] = set(legacy)

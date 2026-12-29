@@ -183,9 +183,7 @@ class GovernanceService:
                 code="INVALID_ROLE",
             )
         allow_platform_roles = (
-            actor.is_super_admin
-            and tenant_id == actor.tenant_id
-            and tenant_id == DEFAULT_TENANT_ID
+            actor.is_super_admin and tenant_id == actor.tenant_id and tenant_id == DEFAULT_TENANT_ID
         )
         if not allow_platform_roles and any(
             r.scope == "platform" or r.name == "super_admin" for r in roles
@@ -246,9 +244,7 @@ class GovernanceService:
         next_role_ids: list[uuid.UUID] | None = None
 
         allow_platform_roles = (
-            actor.is_super_admin
-            and tenant_id == actor.tenant_id
-            and tenant_id == DEFAULT_TENANT_ID
+            actor.is_super_admin and tenant_id == actor.tenant_id and tenant_id == DEFAULT_TENANT_ID
         )
         if payload.roles is not None:
             role_objs = await self._repo.get_roles_by_names(payload.roles)

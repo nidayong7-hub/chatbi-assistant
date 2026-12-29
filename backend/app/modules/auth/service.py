@@ -513,17 +513,21 @@ class AuthService:
         is_admin = "admin" in role_set or is_super
         attrs = dict(user.attributes_json or {})
 
-        dom_access_pairs = [
-            (d, "admin" if is_super else "read")
-            for d in await self._repo.session.scalars(
-                select(Domain)
-                .where(
-                    Domain.tenant_id == scope_tenant.id,
-                    Domain.id.in_(ctx.allowed_domain_ids),
+        dom_access_pairs = (
+            [
+                (d, "admin" if is_super else "read")
+                for d in await self._repo.session.scalars(
+                    select(Domain)
+                    .where(
+                        Domain.tenant_id == scope_tenant.id,
+                        Domain.id.in_(ctx.allowed_domain_ids),
+                    )
+                    .order_by(Domain.code)
                 )
-                .order_by(Domain.code)
-            )
-        ] if ctx.allowed_domain_ids else []
+            ]
+            if ctx.allowed_domain_ids
+            else []
+        )
         domain_ids = [d.id for d, _ in dom_access_pairs]
         datasets = await self._repo.get_active_datasets_for_domains(
             domain_ids,

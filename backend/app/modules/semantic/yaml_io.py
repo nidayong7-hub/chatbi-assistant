@@ -295,9 +295,7 @@ async def import_yaml_bundle(
                 dataset.source_table,
             ) != (datasource_id, ds_item.source_schema, ds_item.source_table)
             if dataset_rebound and not dry_run:
-                for bound in await repo.list_dimensions(
-                    tenant_id=tenant_id, dataset_id=dataset.id
-                ):
+                for bound in await repo.list_dimensions(tenant_id=tenant_id, dataset_id=dataset.id):
                     if bound.value_mode == "open_entity":
                         await reset_index(repo.session, bound)
             changed |= _set_if_changed(dataset, "datasource_id", datasource_id)

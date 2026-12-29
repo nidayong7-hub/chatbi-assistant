@@ -564,10 +564,7 @@ async def mask_messages(
             decoded.append(m["content"])
     text = "\n".join(flatten(decoded))
     private.update(
-        t
-        for _, t, _ in await indexed_terms(
-            session, text, tenant_id=bundle.datasource.tenant_id
-        )
+        t for _, t, _ in await indexed_terms(session, text, tenant_id=bundle.datasource.tenant_id)
     )
     normalized = normalize(text)
     terms = sorted((t for t in private if t and t in normalized), key=len, reverse=True)

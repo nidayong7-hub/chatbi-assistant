@@ -43,9 +43,7 @@ class Temporary:
         if len(self.data) > self.capacity:
             self.data.popitem(last=False)
 
-    def get(
-        self, key: str, *, consume: bool = False, tenant_id: UUID | str | None = None
-    ) -> Any:
+    def get(self, key: str, *, consume: bool = False, tenant_id: UUID | str | None = None) -> Any:
         scoped_key = tenant_scoped_key(tenant_id, key) if tenant_id is not None else key
         if scoped_key not in self.data:
             return None

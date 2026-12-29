@@ -26,9 +26,7 @@ class AccessState(Base):
 
 class AccessChange(Base, TimestampMixin):
     __tablename__ = "access_changes"
-    __table_args__ = (
-        Index("ix_access_changes_tenant_created", "tenant_id", "created_at"),
-    )
+    __table_args__ = (Index("ix_access_changes_tenant_created", "tenant_id", "created_at"),)
 
     tenant_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),

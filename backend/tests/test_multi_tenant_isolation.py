@@ -928,9 +928,7 @@ async def test_access_v2_dashboards_cache_catalog_embeddings_and_quotas(
             ]
         )
 
-    await sync_table_catalog(
-        db_session, connector_resolver=_resolver, tenant_id=DEFAULT_TENANT_ID
-    )
+    await sync_table_catalog(db_session, connector_resolver=_resolver, tenant_id=DEFAULT_TENANT_ID)
     await sync_table_catalog(db_session, connector_resolver=_resolver, tenant_id=gamma_id)
 
     cat_b = await list_table_catalog_entries(db_session, tenant_id=gamma_id)
@@ -988,9 +986,7 @@ async def test_access_v2_dashboards_cache_catalog_embeddings_and_quotas(
         stage="unit_test",
     )
     audits = (
-        await db_session.scalars(
-            select(LLMEgressAudit).where(LLMEgressAudit.tenant_id == gamma_id)
-        )
+        await db_session.scalars(select(LLMEgressAudit).where(LLMEgressAudit.tenant_id == gamma_id))
     ).all()
     assert len(audits) == 1
     assert audits[0].query_trace_id is not None
@@ -1259,9 +1255,7 @@ def test_alembic_0012_upgrade_backfill_and_safe_downgrade(
                 assert row is not None, tbl
                 assert uuid.UUID(str(row[0])) == DEFAULT_TENANT_ID, tbl
 
-            state_row = conn.execute(
-                sa.text("SELECT revision FROM access_state LIMIT 1")
-            ).first()
+            state_row = conn.execute(sa.text("SELECT revision FROM access_state LIMIT 1")).first()
             assert state_row is not None and state_row[0] == 5
 
             ds_row = conn.execute(
@@ -1294,9 +1288,7 @@ def test_alembic_0012_upgrade_backfill_and_safe_downgrade(
                 {"id": sole_uid.hex, "tid": DEFAULT_TENANT_ID.hex},
             )
             conn.execute(
-                sa.text(
-                    "INSERT INTO user_roles (id, user_id, role_id) VALUES (:id, :uid, :rid)"
-                ),
+                sa.text("INSERT INTO user_roles (id, user_id, role_id) VALUES (:id, :uid, :rid)"),
                 {"id": uuid.uuid4().hex, "uid": sole_uid.hex, "rid": str(sa_role_id)},
             )
         engine.dispose()

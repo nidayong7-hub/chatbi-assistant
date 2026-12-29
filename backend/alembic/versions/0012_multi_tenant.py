@@ -515,9 +515,7 @@ def downgrade() -> None:
         sa.Column("revision", sa.BigInteger(), nullable=False),
         sa.Column("config", JSON_TYPE, nullable=False, server_default=sa.text("'{}'")),
     )
-    conn.execute(
-        access_state_old.insert().values(id=1, revision=restored_rev, config=restored_cfg)
-    )
+    conn.execute(access_state_old.insert().values(id=1, revision=restored_rev, config=restored_cfg))
 
     existing_dash_idx = {idx["name"] for idx in sa.inspect(conn).get_indexes("domain_dashboards")}
     if "ix_domain_dashboards_domain_id" in existing_dash_idx:

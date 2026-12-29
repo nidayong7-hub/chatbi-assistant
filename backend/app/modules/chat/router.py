@@ -314,9 +314,7 @@ async def _stream_ask_response(
             from app.db.models import AccessState
 
             revision = await db_session.scalar(
-                select(AccessState.revision).where(
-                    AccessState.tenant_id == ctx.effective_tenant_id
-                )
+                select(AccessState.revision).where(AccessState.tenant_id == ctx.effective_tenant_id)
             )
             if (revision or 0) != ctx.revision:
                 return

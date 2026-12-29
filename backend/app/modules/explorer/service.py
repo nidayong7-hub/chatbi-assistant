@@ -18,7 +18,6 @@ from app.core.errors import BadRequestError, ForbiddenError, NotFoundError, Serv
 from app.core.logging import get_request_id, redact_text
 from app.db.base import utc_now
 from app.db.models.audit import QueryTrace, QueryTraceStep
-from app.db.models.auth import Role
 from app.db.models.datasources import DataSource, UploadedFile
 from app.db.models.semantic import Dataset, Domain, GoldenSQL, Metric
 from app.modules.audit.repository import AuditRepository
@@ -155,12 +154,6 @@ class ExplorerService:
         if exp_dt <= now:
             raise ForbiddenError("Uploaded sandbox file has expired", code="FILE_EXPIRED")
 
-    async def _load_role_ids(self, role_names: list[str]) -> set[uuid.UUID]:
-        if not role_names:
-            return set()
-        res = await self._session.execute(select(Role.id).where(Role.name.in_(role_names)))
-        return set(res.scalars().all())
-
     async def _datasets_by_table(
         self, ds: DataSource, tables: list[TableMeta]
     ) -> dict[str, list[Dataset]]:
@@ -239,9 +232,11 @@ class ExplorerService:
             if severity[rule.action] >= severity[actions.get(key, "allow")]:
                 actions[key] = rule.action
         scope = (user_ctx.scopes or {}).get(dataset.id)
-        if scope and not scope["legacy"]:
+        if scope:
             for col in table.columns:
-                if col.name not in scope["fields"]:
+                if col.name not in scope["fields"] or col.name in scope.get(
+                    "unclassified_columns", ()
+                ):
                     actions[col.name.lower()] = "deny"
         return dataset, domain, bundle.rls_rules, bundle.cls_rules, actions, False
 
@@ -256,7 +251,7 @@ class ExplorerService:
             return False
         if dataset is not None:
             return user_ctx.dataset_allowed(dataset.id, dataset.domain_id)
-        return ds.engine_type.lower() == "duckdb"
+        return ds.engine_type.lower() == "duckdb" or user_ctx.permits("explorer:browse_raw")
 
     def _assert_table_authorized(
         self,
@@ -278,7 +273,7 @@ class ExplorerService:
                     code="DOMAIN_FORBIDDEN",
                 )
             return
-        if ds.engine_type.lower() != "duckdb":
+        if ds.engine_type.lower() != "duckdb" and not user_ctx.permits("explorer:browse_raw"):
             raise ForbiddenError(
                 "Unregistered physical table cannot be browsed directly",
                 code="TABLE_NOT_REGISTERED",

@@ -15,7 +15,7 @@ from alembic.config import Config
 from app.core.config import Settings, get_settings
 from app.core.crypto import generate_master_key_b64
 from app.db.models.datasources import DataSource
-from app.db.models.governance import CLSPolicy
+from tests.access_helpers import grant_dataset_policy
 from app.db.models.semantic import (
     BusinessRule,
     Dataset,
@@ -385,13 +385,16 @@ async def _seed_police_and_sales(
         is_verified=True,
         status="verified",
     )
-    cls_deny = CLSPolicy(
-        dataset_id=ds_case.id,
-        column_name="case_number",
-        action="mask_partial",
-        is_active=True,
+    session.add_all([d_city, d_time, r_mand, g_city])
+    await session.flush()
+    await grant_dataset_policy(
+        session,
+        tenant_id=ds_case.tenant_id,
+        role_name="viewer",
+        dataset=ds_case,
+        mode="all_rows",
+        column_overrides={"case_number": "mask_partial"},
     )
-    session.add_all([d_city, d_time, r_mand, g_city, cls_deny])
     await session.commit()
 
     police_tables = [
@@ -809,8 +812,9 @@ async def test_two_stage_selection_eval_suite_and_cold_start_end_to_end(
         user_id=uuid.UUID(str(seeded_users["admin"]["id"])),
         username="admin",
         email="admin@example.com",
-        roles=["admin", "developer"],
-        # Internal cold-start engine exercise only. No implicit admin bypass.
+        roles=["admin"],
+        tier="admin",
+        can_export=True,
         capabilities=["chat:ask", "chat:unmodeled_query", "trace:read", "trace:view_dev"],
         allowed_domain_ids=[fx["dom_police"].id, fx["dom_sales"].id],
     )

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -49,19 +49,21 @@ class UserProfile(BaseModel):
     acting_tenant_id: uuid.UUID | None = None
     acting_tenant_code: str | None = None
     acting_tenant_name: str | None = None
+    tenant_count: int = 1
+    multi_tenant_enabled: bool = False
     is_super_admin: bool = False
     email: str
     username: str
     display_name: str
     is_active: bool
     roles: list[str] = Field(default_factory=list)
-    attributes_json: dict[str, Any] = Field(default_factory=dict)
+    tier: Literal["viewer", "analyst", "admin"] | None = None
+    can_export: bool = False
     allowed_domain_ids: list[uuid.UUID] = Field(default_factory=list)
     allowed_domain_codes: list[str] = Field(default_factory=list)
     capabilities: list[str] = Field(default_factory=list)
     access_revision: int = 0
-    organizations: list[str] = Field(default_factory=list)
-    properties: dict[str, str] = Field(default_factory=dict)
+    properties: dict[str, list[str]] = Field(default_factory=dict)
     last_login_at: datetime | None = None
 
 
@@ -69,7 +71,7 @@ class MyColumnProtectionItem(BaseModel):
     """Redacted column-level protection summary visible to the current user."""
 
     column_name: str
-    action: Literal["mask_partial", "mask_hash", "deny"]
+    action: Literal["mask_partial", "deny"]
     label: str
 
 
@@ -82,6 +84,7 @@ class MyDatasetPermissionSummary(BaseModel):
     row_scope_summaries: list[str] = Field(default_factory=list)
     has_missing_rls_attr: bool = False
     masked_columns: list[MyColumnProtectionItem] = Field(default_factory=list)
+    unclassified_columns: list[str] = Field(default_factory=list)
 
 
 class MyDomainAccessItem(BaseModel):
@@ -101,17 +104,19 @@ class MyPermissionsResponse(BaseModel):
     tenant_id: uuid.UUID
     tenant_code: str
     tenant_name: str
+    tenant_count: int = 1
+    multi_tenant_enabled: bool = False
     username: str
     display_name: str
     email: str
     roles: list[str] = Field(default_factory=list)
+    tier: Literal["viewer", "analyst", "admin"] | None = None
+    can_export: bool = False
     is_admin: bool = False
     is_super_admin: bool = False
-    attributes_json: dict[str, Any] = Field(default_factory=dict)
     capabilities: list[str] = Field(default_factory=list)
     access_revision: int = 0
-    organizations: list[str] = Field(default_factory=list)
-    properties: dict[str, str] = Field(default_factory=dict)
+    properties: dict[str, list[str]] = Field(default_factory=dict)
     domains: list[MyDomainAccessItem] = Field(default_factory=list)
     summary_warnings: list[str] = Field(default_factory=list)
 

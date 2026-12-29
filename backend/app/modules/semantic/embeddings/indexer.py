@@ -13,7 +13,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings
 from app.core.logging import redact_text
 from app.db.base import utc_now
-from app.db.models.governance import CLSPolicy
 from app.db.models.semantic import (
     BusinessRule,
     Dataset,
@@ -25,6 +24,7 @@ from app.db.models.semantic import (
     SemanticEmbeddingProfile,
     TableCatalogEntry,
 )
+from app.modules.access.engine import restricted_columns_by_dataset
 from app.modules.semantic.embeddings.config import EmbeddingProfile
 from app.modules.semantic.embeddings.provider import (
     EmbeddingProvider,
@@ -96,7 +96,6 @@ async def load_embedding_documents(
     """Collect canonical semantic documents across all 6 types with tenant/CLS/no_egress filter."""
     dom_stmt = select(Domain)
     ds_stmt = select(Dataset)
-    cls_stmt = select(CLSPolicy).where(CLSPolicy.is_active.is_(True))
     m_stmt = select(Metric)
     dim_stmt = select(Dimension)
     rule_stmt = select(BusinessRule)
@@ -105,7 +104,6 @@ async def load_embedding_documents(
     if tenant_id is not None:
         dom_stmt = dom_stmt.where(Domain.tenant_id == tenant_id)
         ds_stmt = ds_stmt.where(Dataset.tenant_id == tenant_id)
-        cls_stmt = cls_stmt.where(CLSPolicy.tenant_id == tenant_id)
         m_stmt = m_stmt.where(Metric.tenant_id == tenant_id)
         dim_stmt = dim_stmt.where(Dimension.tenant_id == tenant_id)
         rule_stmt = rule_stmt.where(BusinessRule.tenant_id == tenant_id)
@@ -114,11 +112,7 @@ async def load_embedding_documents(
     domains = {d.id: d for d in (await session.execute(dom_stmt)).scalars().all()}
     datasets = {d.id: d for d in (await session.execute(ds_stmt)).scalars().all()}
 
-    cls_rows = (await session.execute(cls_stmt)).scalars().all()
-    restricted_by_ds: dict[uuid.UUID, set[str]] = {}
-    for c in cls_rows:
-        if c.action != "allow":
-            restricted_by_ds.setdefault(c.dataset_id, set()).add(c.column_name.casefold())
+    restricted_by_ds = await restricted_columns_by_dataset(session, tenant_id=tenant_id)
 
     docs: list[EmbeddingDocument] = []
 

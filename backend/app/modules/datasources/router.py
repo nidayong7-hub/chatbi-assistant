@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.db.session import get_db_session
-from app.modules.auth.dependencies import get_current_user_context, require_roles
+from app.modules.auth.dependencies import get_current_user_context, require_operation
 from app.modules.datasources.repository import DatasourceRepository
 from app.modules.datasources.schemas import (
     CreateDatasourceRequest,
@@ -42,7 +42,7 @@ async def list_datasources(
 @router.post("/test", response_model=DatasourceTestResponse)
 async def test_inline_datasource(
     payload: CreateDatasourceRequest,
-    _ctx: UserSecurityContext = Depends(require_roles("admin", "analyst")),
+    _ctx: UserSecurityContext = Depends(require_operation("semantic:manage")),
     service: DatasourceService = Depends(get_datasource_service),
 ) -> DatasourceTestResponse:
     return await service.test_inline_connection(payload)
@@ -51,7 +51,7 @@ async def test_inline_datasource(
 @router.post("", response_model=DatasourceItemResponse, status_code=status.HTTP_201_CREATED)
 async def create_datasource(
     payload: CreateDatasourceRequest,
-    ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_operation("datasources:manage")),
     service: DatasourceService = Depends(get_datasource_service),
 ) -> DatasourceItemResponse:
     return await service.create_datasource(payload, ctx)
@@ -70,7 +70,7 @@ async def get_datasource(
 async def update_datasource(
     datasource_id: uuid.UUID,
     payload: UpdateDatasourceRequest,
-    ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_operation("datasources:manage")),
     service: DatasourceService = Depends(get_datasource_service),
 ) -> DatasourceItemResponse:
     return await service.update_datasource(datasource_id, payload, ctx)
@@ -79,7 +79,7 @@ async def update_datasource(
 @router.delete("/{datasource_id}", response_model=DeleteDatasourceResponse)
 async def delete_datasource(
     datasource_id: uuid.UUID,
-    ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_operation("datasources:manage")),
     service: DatasourceService = Depends(get_datasource_service),
 ) -> DeleteDatasourceResponse:
     await service.delete_datasource(datasource_id, ctx)

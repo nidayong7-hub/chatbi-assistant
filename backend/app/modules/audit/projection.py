@@ -16,19 +16,6 @@ from app.modules.audit.schemas import (
 )
 from app.modules.query_guard.contracts import UserSecurityContext
 
-DEV_TRACE_ROLES: frozenset[str] = frozenset(
-    {
-        "admin",
-        "developer",
-        "engineer",
-        "security_auditor",
-        "auditor",
-        "super_admin",
-        "superadmin",
-        "owner",
-    }
-)
-
 _SAFE_SPAN_SUMMARY: dict[str, str] = {
     "LLM": "已完成语义查询规划（未发送明细行数据）。",
     "RETRIEVER": "已完成授权语义口径检索与范围裁剪。",
@@ -84,9 +71,7 @@ def _scrub_trace_payload(value: Any, *, _depth: int = 0) -> Any:
 
 
 def can_view_dev_trace(user_ctx: UserSecurityContext) -> bool:
-    """Only privileged admin/dev/auditor roles receive SQL diffs, prompts, and raw errors."""
-    if user_ctx.is_super_admin:
-        return True
+    """Only callers with trace:view_dev + trace:read receive SQL diffs, prompts, and raw errors."""
     return user_ctx.permits("trace:view_dev") and user_ctx.permits("trace:read")
 
 

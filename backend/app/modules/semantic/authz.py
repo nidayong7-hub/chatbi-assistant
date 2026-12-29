@@ -1,20 +1,17 @@
-"""Domain-level RBAC/ABAC authorization helpers for the semantic layer."""
+"""Domain-level authorization helpers for the semantic layer (single permission source)."""
 
 from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import ForbiddenError
-from app.db.models.auth import Role
-from app.db.models.governance import DomainPermission
 from app.modules.query_guard.contracts import UserSecurityContext
 
 
 def assert_domain_read(ctx: UserSecurityContext, domain_id: uuid.UUID) -> None:
-    """Check the effective domains, including for administrators."""
+    """Check the effective authorized domains computed by the unified access engine."""
     if domain_id not in ctx.allowed_domain_ids:
         raise ForbiddenError(
             "You do not have read access to this semantic domain",
@@ -23,54 +20,19 @@ def assert_domain_read(ctx: UserSecurityContext, domain_id: uuid.UUID) -> None:
 
 
 def allowed_domain_filter(ctx: UserSecurityContext) -> set[uuid.UUID] | None:
-    """Scope all domain queries to the current user."""
+    """Scope all domain queries to the current user's authorized domains."""
     return set(ctx.allowed_domain_ids)
 
 
 async def has_domain_manage_permission(
-    session: AsyncSession,
+    _session: AsyncSession,
     ctx: UserSecurityContext,
     domain_id: uuid.UUID,
 ) -> bool:
-    """Check whether caller is admin or holds an explicit DomainPermission(permission='manage')."""
-    if ctx.has_role("admin"):
+    """Check whether caller holds semantic:manage and read access to domain_id."""
+    if ctx.permits("governance:manage"):
         return True
-    if not ctx.has_any_role(("analyst", "data_steward")):
-        return False
-
-    return await has_explicit_manage(session, ctx, domain_id)
-
-
-async def has_explicit_manage(
-    session: AsyncSession, ctx: UserSecurityContext, domain_id: uuid.UUID
-) -> bool:
-    role_ids: list[uuid.UUID] = []
-    if ctx.roles:
-        res = await session.execute(select(Role.id).where(Role.name.in_(ctx.roles)))
-        role_ids = list(res.scalars().all())
-
-    subject_clauses = [
-        and_(
-            DomainPermission.subject_type == "user",
-            DomainPermission.subject_id == ctx.user_id,
-        )
-    ]
-    if role_ids:
-        subject_clauses.append(
-            and_(
-                DomainPermission.subject_type == "role",
-                DomainPermission.subject_id.in_(role_ids),
-            )
-        )
-
-    stmt = select(DomainPermission.id).where(
-        DomainPermission.tenant_id == ctx.effective_tenant_id,
-        DomainPermission.domain_id == domain_id,
-        DomainPermission.permission == "manage",
-        DomainPermission.is_active.is_(True),
-        or_(*subject_clauses),
-    )
-    return (await session.execute(stmt)).first() is not None
+    return ctx.permits("semantic:manage") and domain_id in ctx.allowed_domain_ids
 
 
 async def assert_domain_manage(
@@ -78,7 +40,7 @@ async def assert_domain_manage(
     ctx: UserSecurityContext,
     domain_id: uuid.UUID,
 ) -> None:
-    """Raise 403 unless caller is admin or holds manage permission on domain_id."""
+    """Raise 403 unless caller holds semantic:manage on domain_id."""
     if not await has_domain_manage_permission(session, ctx, domain_id):
         raise ForbiddenError(
             "You do not have manage permission for this semantic domain",
@@ -87,9 +49,9 @@ async def assert_domain_manage(
 
 
 def assert_admin(ctx: UserSecurityContext, action: str = "perform this action") -> None:
-    """Raise 403 unless caller holds the admin role."""
-    if not ctx.has_role("admin"):
+    """Raise 403 unless caller holds governance:manage capability."""
+    if not ctx.permits("governance:manage"):
         raise ForbiddenError(
-            f"Admin role is required to {action}",
-            code="INSUFFICIENT_ROLE",
+            f"Administrator permissions are required to {action}",
+            code="OPERATION_FORBIDDEN",
         )

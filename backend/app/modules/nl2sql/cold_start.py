@@ -63,7 +63,7 @@ async def resolve_cold_start(
     connector_resolver: Callable[[DataSource], DataSourceConnector],
     preferred_table_refs: set[str] | None = None,
 ) -> ResolvedDatasetBundle | ClarificationEvent:
-    if not user_ctx.permits("chat:unmodeled_query") or user_ctx.has_role("viewer"):
+    if not user_ctx.permits("chat:unmodeled_query"):
         raise ForbiddenError("当前角色不可查询未认证库表。", code="UNMODELED_QUERY_FORBIDDEN")
     tenant_id = user_ctx.effective_tenant_id
     if datasource_id:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any
 
 from sqlalchemy import (
     Boolean,
@@ -18,7 +17,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.db.base import Base, JSONType, TimestampMixin, UUIDPrimaryKeyMixin
+from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 from app.db.models.tenant import DEFAULT_TENANT_ID, Tenant
 
 
@@ -38,12 +37,6 @@ class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     display_name: Mapped[str] = mapped_column(String(120), nullable=False)
     password_hash: Mapped[str] = mapped_column(Text, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    # ABAC row-level authorization attributes (e.g. {"region": ["east"], "dept_id": "sales"})
-    attributes_json: Mapped[dict[str, Any]] = mapped_column(
-        JSONType,
-        nullable=False,
-        default=dict,
-    )
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     tenant: Mapped[Tenant] = relationship()
@@ -59,10 +52,18 @@ class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
 class Role(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "roles"
+    __table_args__ = (UniqueConstraint("tenant_id", "name", name="uq_roles_tenant_name"),)
 
-    name: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        default=DEFAULT_TENANT_ID,
+        index=True,
+    )
+    name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     description: Mapped[str] = mapped_column(String(255), nullable=False, default="")
-    # "platform" (super_admin) | "tenant" (admin, analyst, viewer, data_steward, developer)
+    # "platform" (super_admin) | "tenant" (admin, analyst, viewer, custom business roles)
     scope: Mapped[str] = mapped_column(
         String(16),
         nullable=False,

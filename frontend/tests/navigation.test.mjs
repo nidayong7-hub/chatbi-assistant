@@ -11,36 +11,31 @@ if (!distDir) {
 
 const nav = require(path.join(distDir, "navigation.js"));
 
-const LEGACY_OPS = [
+const VIEWER_OPS = [
   "chat:ask",
-  "explorer:read_registered",
   "dashboard:read",
-  "results:export",
-  "semantic:read",
+  "explorer:read_registered",
   "files:upload",
   "trace:read",
 ];
 
-const MANAGEMENT_OPS = [
-  "governance:manage",
-  "datasources:manage",
+const ANALYST_OPS = [
+  ...VIEWER_OPS,
+  "semantic:read",
   "semantic:manage",
-];
-
-const SUPER_ADMIN_OPS = [
-  "platform:manage_tenants",
-  ...MANAGEMENT_OPS,
-  "chat:ask",
-  "chat:unmodeled_query",
-  "explorer:read_registered",
-  "explorer:browse_raw",
-  "dashboard:read",
-  "results:export",
-  "semantic:read",
-  "files:upload",
-  "trace:read",
   "trace:view_dev",
 ];
+
+const ADMIN_OPS = [
+  ...ANALYST_OPS,
+  "results:export",
+  "governance:manage",
+  "datasources:manage",
+  "explorer:browse_raw",
+  "chat:unmodeled_query",
+];
+
+const SUPER_ADMIN_OPS = ["platform:manage_tenants"];
 
 function makeUser(overrides) {
   return {
@@ -50,7 +45,9 @@ function makeUser(overrides) {
     display_name: "测试用户",
     is_active: true,
     roles: [],
-    attributes_json: {},
+    capabilities: [],
+    multi_tenant_enabled: false,
+    tenant_count: 1,
     last_login_at: null,
     ...overrides,
   };
@@ -65,7 +62,7 @@ function itemHrefs(user) {
 }
 
 describe("NAV_GROUPS structure & label hygiene", () => {
-  it("defines exactly 5 groups in required order", () => {
+  it("defines 5 groups and removes duplicate /governance menu item", () => {
     assert.deepEqual(
       nav.NAV_GROUPS.map((g) => [g.id, g.label]),
       [
@@ -76,89 +73,45 @@ describe("NAV_GROUPS structure & label hygiene", () => {
         ["platform", "平台"],
       ]
     );
-  });
-
-  it("removes /uploads and renames /governance to 审计日志, with /traces added", () => {
     const allItems = nav.NAV_GROUPS.flatMap((g) => g.items);
-    assert.equal(
-      allItems.some((i) => i.href === "/uploads"),
-      false
-    );
-    assert.equal(
-      allItems.some((i) => i.label.includes("Excel 上传")),
-      false
-    );
-    assert.equal(
-      allItems.find((i) => i.href === "/governance")?.label,
-      "审计日志"
-    );
-    assert.equal(
-      allItems.find((i) => i.href === "/traces")?.label,
-      "智能体链路追踪"
-    );
-    assert.equal(
-      allItems.find((i) => i.href === "/datasources")?.label,
-      "数据源"
-    );
-    assert.equal(
-      allItems.find((i) => i.href === "/semantic")?.label,
-      "语义层"
-    );
+    assert.equal(allItems.some((i) => i.href === "/uploads"), false);
+    assert.equal(allItems.some((i) => i.href === "/governance"), false);
+    assert.equal(allItems.find((i) => i.href === "/users")?.label, "用户与权限");
+    assert.equal(allItems.find((i) => i.href === "/traces")?.label, "智能体链路追踪");
+    assert.equal(allItems.find((i) => i.href === "/datasources")?.label, "数据源");
+    assert.equal(allItems.find((i) => i.href === "/semantic")?.label, "语义层");
   });
 });
 
-describe("Role-based sidebar visibility and direct route guards", () => {
+describe("Simplified capability-based sidebar visibility and route guards", () => {
   it("hides everything and blocks protected routes for unauthenticated users", () => {
     assert.deepEqual(groupIds(null), []);
     assert.equal(nav.canAccessRoute(null, "/"), false);
-    assert.equal(nav.canAccessRoute(null, "/datasources"), false);
-    assert.equal(nav.canAccessRoute(null, "/uploads"), false);
     assert.equal(nav.canAccessRoute(null, "/login"), true);
   });
 
-  it("shows ONLY 分析 group to business users (viewer / analyst / regional_manager / data_steward)", () => {
-    for (const roles of [
-      ["viewer"],
-      ["analyst"],
-      ["regional_manager", "analyst"],
-      ["data_steward"],
-    ]) {
-      const user = makeUser({
-        roles,
-        capabilities: roles.includes("analyst") || roles.includes("data_steward")
-          ? [...LEGACY_OPS, "semantic:edit_authorized"]
-          : [...LEGACY_OPS],
-      });
-      assert.deepEqual(groupIds(user), ["analysis"]);
-      assert.deepEqual(itemHrefs(user), ["/", "/dashboards", "/explorer"]);
-
-      for (const blocked of [
-        "/datasources",
-        "/datasources/123",
-        "/uploads",
-        "/semantic",
-        "/users",
-        "/governance",
-        "/traces",
-        "/evaluation",
-        "/tenants",
-      ]) {
-        assert.equal(
-          nav.canAccessRoute(user, blocked),
-          false,
-          `expected ${roles.join(",")} to be blocked from ${blocked}`
-        );
-      }
-    }
+  it("viewer sees 分析 + 数据源(文件上传) only", () => {
+    const viewer = makeUser({ roles: ["viewer"], tier: "viewer", capabilities: VIEWER_OPS });
+    assert.deepEqual(groupIds(viewer), ["analysis", "data"]);
+    assert.deepEqual(itemHrefs(viewer), ["/", "/dashboards", "/explorer", "/datasources"]);
+    assert.equal(nav.canUploadFiles(viewer), true);
+    assert.equal(nav.canManageDbDatasources(viewer), false);
+    assert.equal(nav.canAccessRoute(viewer, "/semantic"), false);
+    assert.equal(nav.canAccessRoute(viewer, "/users"), false);
+    assert.equal(nav.canAccessRoute(viewer, "/governance"), false);
+    assert.equal(nav.canAccessRoute(viewer, "/traces"), false);
+    assert.equal(nav.canAccessRoute(viewer, "/evaluation"), false);
+    assert.equal(nav.canAccessRoute(viewer, "/tenants"), false);
   });
 
-  it("shows 分析 + 数据管理 + 运维与质量 to developer", () => {
-    const dev = makeUser({
-      roles: ["developer"],
-      capabilities: [...LEGACY_OPS, "trace:view_dev"],
+  it("analyst sees 分析 + 数据管理 + 运维与质量 (aligned with trace:view_dev)", () => {
+    const analyst = makeUser({
+      roles: ["analyst"],
+      tier: "analyst",
+      capabilities: ANALYST_OPS,
     });
-    assert.deepEqual(groupIds(dev), ["analysis", "data", "ops"]);
-    assert.deepEqual(itemHrefs(dev), [
+    assert.deepEqual(groupIds(analyst), ["analysis", "data", "ops"]);
+    assert.deepEqual(itemHrefs(analyst), [
       "/",
       "/dashboards",
       "/explorer",
@@ -167,117 +120,54 @@ describe("Role-based sidebar visibility and direct route guards", () => {
       "/traces",
       "/evaluation",
     ]);
-    assert.equal(nav.canAccessRoute(dev, "/uploads"), true);
-    assert.equal(nav.canUploadFiles(dev), true);
-    assert.equal(nav.canManageDbDatasources(dev), false);
-    assert.equal(nav.canAccessRoute(dev, "/users"), false);
-    assert.equal(nav.canAccessRoute(dev, "/governance"), false);
-    assert.equal(nav.canAccessRoute(dev, "/tenants"), false);
+    assert.equal(nav.canAccessRoute(analyst, "/users"), false);
+    assert.equal(nav.canAccessRoute(analyst, "/governance"), false);
+    assert.equal(nav.canAccessRoute(analyst, "/tenants"), false);
   });
 
-  it("shows 数据管理(数据源) + 系统管理 to pure access-v2 tenant admin", () => {
+  it("admin sees 分析 + 数据管理 + 系统管理 + 运维与质量 (and never /tenants)", () => {
     const admin = makeUser({
       roles: ["admin"],
-      capabilities: [...MANAGEMENT_OPS],
+      tier: "admin",
+      can_export: true,
+      capabilities: ADMIN_OPS,
     });
-    assert.deepEqual(groupIds(admin), ["data", "system"]);
-    assert.deepEqual(itemHrefs(admin), [
-      "/datasources",
-      "/users",
-      "/governance",
-    ]);
+    assert.deepEqual(groupIds(admin), ["analysis", "data", "system", "ops"]);
     assert.equal(nav.canManageDbDatasources(admin), true);
-    assert.equal(nav.canUploadFiles(admin), false);
-    assert.equal(nav.canAccessRoute(admin, "/"), false);
-    assert.equal(nav.canAccessRoute(admin, "/semantic"), false);
-    assert.equal(nav.canAccessRoute(admin, "/traces"), false);
-    assert.equal(nav.canAccessRoute(admin, "/evaluation"), false);
+    assert.equal(nav.canUploadFiles(admin), true);
+    assert.equal(nav.canAccessRoute(admin, "/users"), true);
+    assert.equal(nav.canAccessRoute(admin, "/governance"), true);
     assert.equal(nav.canAccessRoute(admin, "/tenants"), false);
   });
 
-  it("shows 分析 + 数据管理 + 系统管理 + 运维与质量 to seeded admin+developer", () => {
-    const seededAdmin = makeUser({
-      roles: ["admin", "developer"],
-      capabilities: [...MANAGEMENT_OPS, ...LEGACY_OPS, "trace:view_dev"],
-    });
-    assert.deepEqual(groupIds(seededAdmin), ["analysis", "data", "system", "ops"]);
-    assert.equal(nav.canAccessRoute(seededAdmin, "/semantic"), true);
-    assert.equal(nav.canAccessRoute(seededAdmin, "/traces"), true);
-    assert.equal(nav.canAccessRoute(seededAdmin, "/tenants"), false);
-  });
-
-  it("shows ALL 5 groups and grants all routes to super_admin", () => {
-    const sa = makeUser({
+  it("super_admin hides /tenants menu in single-tenant mode but shows it when multi_tenant_enabled=true", () => {
+    const single = makeUser({
       roles: ["super_admin"],
       is_super_admin: true,
-      capabilities: [...SUPER_ADMIN_OPS],
+      capabilities: SUPER_ADMIN_OPS,
+      tenant_count: 1,
+      multi_tenant_enabled: false,
     });
-    assert.deepEqual(groupIds(sa), [
-      "analysis",
-      "data",
-      "system",
-      "ops",
-      "platform",
-    ]);
-    assert.deepEqual(itemHrefs(sa), [
-      "/",
-      "/dashboards",
-      "/explorer",
-      "/datasources",
-      "/semantic",
-      "/users",
-      "/governance",
-      "/traces",
-      "/evaluation",
-      "/tenants",
-    ]);
-    assert.equal(nav.canManageDbDatasources(sa), true);
-    assert.equal(nav.canUploadFiles(sa), true);
-    assert.equal(nav.canAccessRoute(sa, "/tenants"), true);
-    assert.equal(nav.canAccessRoute(sa, "/uploads"), true);
-  });
+    assert.deepEqual(groupIds(single), []);
+    // Direct URL remains accessible so super_admin can create a 2nd tenant.
+    assert.equal(nav.canAccessRoute(single, "/tenants"), true);
+    assert.equal(nav.canAccessRoute(single, "/"), false);
 
-  it("supports custom v2 roles strictly by capabilities", () => {
-    const askOnly = makeUser({
-      roles: ["v2_guest"],
-      capabilities: ["chat:ask"],
-    });
-    assert.deepEqual(groupIds(askOnly), ["analysis"]);
-    assert.deepEqual(itemHrefs(askOnly), ["/"]);
-    assert.equal(nav.canAccessRoute(askOnly, "/dashboards"), false);
-    assert.equal(nav.canAccessRoute(askOnly, "/explorer"), false);
-    assert.equal(nav.canAccessRoute(askOnly, "/datasources"), false);
-
-    const devCustom = makeUser({
-      roles: ["v2_sre"],
-      capabilities: ["chat:ask", "trace:read", "trace:view_dev"],
-    });
-    assert.deepEqual(groupIds(devCustom), ["analysis", "ops"]);
-    assert.deepEqual(itemHrefs(devCustom), ["/", "/traces", "/evaluation"]);
-  });
-
-  it("works in mock/legacy mode when capabilities is omitted", () => {
-    const mockBiz = makeUser({
-      roles: ["regional_manager", "analyst"],
-    });
-    assert.deepEqual(groupIds(mockBiz), ["analysis"]);
-    assert.equal(nav.canAccessRoute(mockBiz, "/datasources"), false);
-
-    const mockSuper = makeUser({
-      roles: ["super_admin", "developer", "admin"],
+    const multi = makeUser({
+      roles: ["super_admin"],
       is_super_admin: true,
+      capabilities: SUPER_ADMIN_OPS,
+      tenant_count: 2,
+      multi_tenant_enabled: true,
     });
-    assert.deepEqual(groupIds(mockSuper), [
-      "analysis",
-      "data",
-      "system",
-      "ops",
-      "platform",
-    ]);
+    assert.deepEqual(groupIds(multi), ["platform"]);
+    assert.deepEqual(itemHrefs(multi), ["/tenants"]);
+    assert.equal(nav.canAccessRoute(multi, "/tenants"), true);
+    assert.equal(nav.canAccessRoute(multi, "/"), false);
   });
 
   it("normalizes trailing slashes and leaves unknown routes to Next.js 404", () => {
-    const viewer = makeUser({ roles: ["viewer"], capabilities: [...LEGACY_OPS] });
+    const viewer = makeUser({ roles: ["viewer"], capabilities: VIEWER_OPS });
     assert.equal(nav.canAccessRoute(viewer, "/governance/"), false);
     assert.equal(nav.canAccessRoute(viewer, "/traces/tr_123"), false);
     assert.equal(nav.canAccessRoute(viewer, "/dashboards/"), true);

@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models.auth import RefreshToken, Role, User
+from app.db.models.auth import RefreshToken, User
 from app.db.models.datasources import DataSource
 from app.db.models.semantic import Domain
 from app.db.models.tenant import Tenant
@@ -99,11 +99,6 @@ class TenantRepository:
             await self._session.execute(
                 select(User).where(or_(User.username == username, User.email == email.lower()))
             )
-        ).scalar_one_or_none()
-
-    async def get_role_by_name(self, name: str) -> Role | None:
-        return (
-            await self._session.execute(select(Role).where(Role.name == name))
         ).scalar_one_or_none()
 
     async def revoke_all_tenant_refresh_tokens(self, tenant_id: uuid.UUID) -> int:

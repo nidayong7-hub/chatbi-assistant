@@ -1,4 +1,14 @@
-"""Closed authoring grammar. A scope is an OR of nonempty AND groups."""
+"""Simplified access control grammar.
+
+Single source of truth per tenant stored in ``access_state.config``:
+- 3 functional tiers: ``viewer`` < ``analyst`` < ``admin`` (plus platform ``super_admin``)
+- Export toggle: ``can_export`` (controls ``results:export``)
+- Attribute dictionary + multi-value user attributes (OIDC-sync friendly, no org tree)
+- Flat AND row filter conditions per (role, dataset); fail-closed on missing/empty attributes
+- 3-level column protection: ``allow`` | ``mask_partial`` | ``deny`` (unclassified -> ``deny``)
+"""
+
+from __future__ import annotations
 
 from typing import Annotated, Literal
 from uuid import UUID
@@ -7,27 +17,13 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints,
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
 Value = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
-Op = Literal[
-    "chat:ask",
-    "explorer:read_registered",
-    "dashboard:read",
-    "results:export",
-    "semantic:read",
-    "trace:read",
-    "trace:view_dev",
-    "files:upload",
-]
+Tier = Literal["viewer", "analyst", "admin"]
 Level = Literal["allow", "mask_partial", "deny"]
+RowMode = Literal["all_rows", "by_attributes"]
 
 
 class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
-
-
-class Organization(Strict):
-    name: Name
-    parent: Name | None = None
-    code: Name | None = None
 
 
 class Attribute(Strict):
@@ -36,9 +32,9 @@ class Attribute(Strict):
 
 
 class Membership(Strict):
-    # Ordered: first is primary, subsequent entries are secondary.
-    orgs: list[Name] = Field(default_factory=list, max_length=50)
-    values: dict[Name, Value] = Field(default_factory=dict, max_length=100)
+    """Multi-value user attributes keyed by attribute name (OIDC-ready)."""
+
+    values: dict[Name, list[Value]] = Field(default_factory=dict, max_length=100)
 
 
 class Account(Membership):
@@ -51,83 +47,66 @@ class Account(Membership):
     active: bool = True
 
 
+class RoleDef(Strict):
+    """Functional tier + export toggle for a tenant business role."""
+
+    tier: Tier = "viewer"
+    can_export: bool = False
+
+
 class RoleSpec(Strict):
     name: Name
-    operations: list[Op]
+    tier: Tier = "viewer"
+    can_export: bool = False
     copy_from: Name | None = None
 
 
-class Condition(Strict):
+class AttributeFilter(Strict):
+    """Flat equality/membership predicate: dataset column IN user.values[attribute]."""
+
     column: Value
-    source: Literal["org", "primary", "tree", "attribute", "constant"]
-    key: Value | None = None
-
-    @model_validator(mode="after")
-    def check_source(self) -> "Condition":
-        if (self.source in ("attribute", "constant")) != bool(self.key):
-            raise ValueError("请选择属性或输入匹配值")
-        return self
-
-
-Group = Annotated[list[Condition], Field(min_length=1, max_length=10)]
-Groups = Annotated[list[Group], Field(max_length=12)]
+    attribute: Name
 
 
 class Policy(Strict):
     role: Name
     dataset: UUID
-    all_rows: bool = False
-    allow: Groups = Field(default_factory=list)
-    deny: Groups = Field(default_factory=list)
+    mode: RowMode = "all_rows"
+    filters: list[AttributeFilter] = Field(default_factory=list, max_length=20)
     columns: dict[Value, Level] = Field(default_factory=dict, max_length=1000)
-    binding: str = ""
 
     @model_validator(mode="after")
-    def valid_scope(self) -> "Policy":
-        if self.all_rows and self.allow:
-            raise ValueError("全部记录不可同时设置允许条件")
+    def valid_scope(self) -> Policy:
+        if self.mode == "all_rows" and self.filters:
+            raise ValueError("全部行模式下不可设置属性过滤条件")
+        if self.mode == "by_attributes" and not self.filters:
+            raise ValueError("按属性过滤模式需至少配置一个条件")
         return self
 
 
-class Draft(Strict):
-    """Portable structure only. No physical field, binding, literal or account value."""
-
+class PolicyRef(Strict):
     role: Name
-    resource: Name
-    all_rows: bool = False
-    allow: Groups = Field(default_factory=list)
-    deny: Groups = Field(default_factory=list)
-    columns: dict[Value, Level] = Field(default_factory=dict, max_length=1000)
-
-
-class Template(Strict):
-    version: Literal[2]
-    organizations: list[Organization] = Field(max_length=500)
-    attributes: list[Attribute] = Field(max_length=100)
-    roles: list[RoleSpec] = Field(max_length=100)
-    drafts: list[Draft] = Field(max_length=500)
+    dataset: UUID
 
 
 class Config(Strict):
-    organizations: dict[str, Organization] = Field(default_factory=dict)
     attributes: dict[str, Attribute] = Field(default_factory=dict)
     members: dict[str, Membership] = Field(default_factory=dict)
-    operations: dict[str, list[Op]] = Field(default_factory=dict)
+    role_defs: dict[str, RoleDef] = Field(default_factory=dict)
     policies: list[Policy] = Field(default_factory=list)
-    drafts: list[Draft] = Field(default_factory=list)
 
 
 class Edit(Strict):
     revision: int = Field(ge=0)
     account: Account | None = None
     role: RoleSpec | None = None
-    organization: Organization | None = None
+    delete_role: Name | None = None
     attribute: Attribute | None = None
     policy: Policy | None = None
-    template: Template | None = None
+    delete_policy: PolicyRef | None = None
 
     @model_validator(mode="after")
-    def single_edit(self) -> "Edit":
+    def single_edit(self) -> Edit:
         if sum(v is not None for k, v in self if k != "revision") != 1:
             raise ValueError("每次只能提交一项变更")
         return self

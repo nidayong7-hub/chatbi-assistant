@@ -40,4 +40,6 @@
 
 ## 迁移策略
 
-通过 Alembic `0008_multi_tenant.py` 采用 **Expand → Backfill → Contract** 方式无损升级：创建 `tenants` 表并初始化默认租户（`code="default"`、`id=00000000-0000-0000-0000-000000000001`），将存量数据全部回填至默认租户，随后收紧 `NOT NULL`、外键及租户内唯一约束。
+通过 Alembic `0012_multi_tenant.py` 采用 **Expand → Backfill → Contract** 方式无损升级：创建 `tenants` 表并初始化默认租户（`code="default"`、`id=00000000-0000-0000-0000-000000000001`），将存量数据全部回填至默认租户，随后收紧 `NOT NULL`、外键及租户内唯一约束。
+
+后续在 `0013_simplify_access.py` 中进一步将 `roles` 表改造为按租户隔离（增加 `tenant_id` 与 `(tenant_id, name)` 唯一约束），并下线旧版 V1 治理表；详情见 [ADR-005](./ADR-005-simplified-access-architecture.md)。

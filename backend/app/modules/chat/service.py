@@ -139,7 +139,7 @@ class ChatService:
             ).scalar_one_or_none()
             if uf is None:
                 raise NotFoundError("Uploaded file not found", code="FILE_NOT_FOUND")
-            if uf.owner_id != user_ctx.user_id and not user_ctx.has_role("admin"):
+            if uf.owner_id != user_ctx.user_id and not user_ctx.permits("governance:manage"):
                 raise ForbiddenError("You do not have access to this file", code="FILE_FORBIDDEN")
 
         sess = await self._repo.create_session(
@@ -664,7 +664,7 @@ class ChatService:
             ).scalar_one_or_none()
             if trace is None:
                 raise NotFoundError("Query trace not found", code="TRACE_NOT_FOUND")
-            if not user_ctx.is_any_admin and trace.user_id != user_ctx.user_id:
+            if not user_ctx.permits("governance:manage") and trace.user_id != user_ctx.user_id:
                 raise NotFoundError("Query trace not found", code="TRACE_NOT_FOUND")
             if msg.query_trace_id is not None and msg.query_trace_id != payload.query_trace_id:
                 raise NotFoundError("Query trace not found", code="TRACE_NOT_FOUND")

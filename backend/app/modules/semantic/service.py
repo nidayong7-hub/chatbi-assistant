@@ -115,7 +115,7 @@ T = TypeVar("T", Dimension, Metric)
 def scrub_examples(row: T, ctx: UserSecurityContext) -> T:  # noqa: UP047 - Python 3.11
     """Never serve stored enum/sample values as if they passed per-row filtering."""
     scope = (ctx.scopes or {}).get(row.dataset_id, {})
-    if not scope or scope.get("legacy"):
+    if not scope or scope.get("row_mode") == "all_rows":
         return row
     # Return a separate, unmapped-to-this-session instance for response serialization.
     from sqlalchemy import inspect

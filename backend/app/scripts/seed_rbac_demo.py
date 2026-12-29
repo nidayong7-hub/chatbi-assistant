@@ -1,13 +1,19 @@
-"""Idempotent RBAC/ABAC demo seed: 5 roles, 4 contrast accounts, domain/RLS/CLS policies.
+"""Idempotent simplified RBAC demo seed.
+
+Seeds:
+- Platform role ``super_admin`` (dedicated to tenant lifecycle management)
+- Tenant built-in roles: ``viewer``, ``analyst``, ``admin``
+- 2 example business roles in ``access_state.config``:
+  - ``华东销售`` (tier=viewer, can_export=True, region-filtered sales dataset, masked phone)
+  - ``财务查看`` (tier=viewer, can_export=False, region-filtered sales dataset, denied phone)
+- 4 contrast accounts:
+  - ``admin`` (role: ``admin`` — sees all tenant datasets, raw browse, unmodeled query, audited)
+  - ``sales_east`` (role: ``华东销售``, attribute ``region=["华东"]``)
+  - ``analyst_south`` (role: ``analyst``, attribute ``region=["华南"]``)
+  - ``viewer_finance`` (role: ``财务查看``, deliberately missing ``region`` -> fail-closed 0 rows)
 
 Usage (from backend/):
-    DEMO_SEED_PASSWORD='...' python -m app.scripts.seed_rbac_demo
-
-Safety rules:
-- Refuses to run with fallback dev passwords when APP_ENV is staging/production.
-- Never overwrites an existing admin user's password unless SEED_RESET_ADMIN_PASSWORD=1.
-- Reads live `region` values from the active `dws_sales_orders` dataset datasource when reachable.
-- Fully idempotent: safe to re-run repeatedly without creating duplicate rows.
+    DEMO_RBAC_PASSWORD='...' python -m app.scripts.seed_rbac_demo
 """
 
 from __future__ import annotations
@@ -20,37 +26,36 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.core.security import hash_password
+from app.db.models.access import AccessChange, AccessState
 from app.db.models.auth import Role, User, UserRole
-from app.db.models.datasources import DataSource
-from app.db.models.governance import CLSPolicy, DomainPermission, RLSPolicy
-from app.db.models.semantic import Dataset, Domain
+from app.db.models.semantic import Dataset
 from app.db.models.tenant import DEFAULT_TENANT_CODE, DEFAULT_TENANT_ID, DEFAULT_TENANT_NAME, Tenant
 from app.db.session import dispose_db, get_session_factory, init_db
-from app.modules.datasources.repository import DatasourceRepository
-from app.modules.datasources.service import DatasourceService
+from app.modules.access.engine import fields
+from app.modules.access.models import (
+    Attribute,
+    AttributeFilter,
+    Config,
+    Membership,
+    Policy,
+    RoleDef,
+)
 
 logger = logging.getLogger("app.scripts.seed_rbac_demo")
 
-# Env var supplying the demo account password (required in staging/production).
 _DEMO_PASSWORD_ENV = "DEMO_RBAC_PASSWORD"  # noqa: S105
 _LOCAL_DEFAULT_DEV_PASS = "ChatBI!Demo2026"  # noqa: S105
 
-SYSTEM_ROLES: tuple[tuple[str, str, str], ...] = (
-    ("super_admin", "平台超级管理员（管理全部租户与平台级配置）", "platform"),
-    ("admin", "租户管理员（本租户全权限，含数据源、语义发布、治理台与研发 Trace）", "tenant"),
-    ("analyst", "数据分析师（只读浏览授权主题域，支持受控探索与免 LLM 重算）", "tenant"),
-    ("viewer", "业务查看员（仅限授权域认证指标查看，禁止裸表探索与研发 Trace）", "tenant"),
-    ("data_steward", "数据管家（语义口径治理与审核）", "tenant"),
-    ("developer", "平台研发（可检视本租户 Langfuse 全链路 Trace 与 DLP 审计）", "tenant"),
+BUILTIN_TENANT_ROLES: tuple[tuple[str, str], ...] = (
+    ("viewer", "业务用户（问数、看板、已授权数据集浏览、上传文件、本人链路摘要）"),
+    ("analyst", "分析师（含业务用户全部能力 + 语义层读写与编辑 + 研发链路追踪）"),
+    ("admin", "企业管理员（本租户全部功能 + 原始表浏览 + 未建模问数）"),
 )
-
-RLS_SALES_NAME = "销售大区行级隔离"
-RLS_OMNI_NAME = "全渠道大区行级隔离"
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,7 +64,7 @@ class DemoUserSpec:
     email: str
     display_name: str
     roles: tuple[str, ...]
-    attributes: dict[str, Any]
+    properties: dict[str, list[str]]
     preserve_existing_password: bool = False
 
 
@@ -91,15 +96,31 @@ async def _ensure_tenant(
 
 
 async def _ensure_role(
-    session: AsyncSession, name: str, description: str, scope: str = "tenant"
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    name: str,
+    description: str,
+    scope: str = "tenant",
+    is_system: bool = True,
 ) -> Role:
-    existing = (await session.execute(select(Role).where(Role.name == name))).scalar_one_or_none()
+    existing = (
+        await session.execute(
+            select(Role).where(Role.tenant_id == tenant_id, Role.name == name)
+        )
+    ).scalar_one_or_none()
     if existing is not None:
-        if not existing.description:
-            existing.description = description
+        existing.description = description
         existing.scope = scope
+        existing.is_system = is_system
         return existing
-    role = Role(name=name, description=description, scope=scope, is_system=True)
+    role = Role(
+        tenant_id=tenant_id,
+        name=name,
+        description=description,
+        scope=scope,
+        is_system=is_system,
+    )
     session.add(role)
     await session.flush()
     return role
@@ -125,211 +146,24 @@ async def _ensure_user(
             display_name=spec.display_name,
             password_hash=hash_password(password),
             is_active=True,
-            attributes_json=dict(spec.attributes),
         )
         session.add(user)
         await session.flush()
         status = "created"
     else:
         user = existing
+        user.tenant_id = tenant_id
         user.display_name = spec.display_name
         user.is_active = True
-        # Merge for bootstrap admin so existing metadata (e.g. is_bootstrap_admin) stays intact
-        if spec.preserve_existing_password:
-            merged = dict(user.attributes_json or {})
-            merged.update(spec.attributes)
-            user.attributes_json = merged
-            if os.environ.get("SEED_RESET_ADMIN_PASSWORD") == "1":
-                user.password_hash = hash_password(password)
-        else:
-            user.attributes_json = dict(spec.attributes)
-            if reset_existing_passwords:
-                user.password_hash = hash_password(password)
+        if reset_existing_passwords and not spec.preserve_existing_password:
+            user.password_hash = hash_password(password)
         status = "updated"
 
-    desired_role_ids = {role_map[r].id for r in spec.roles if r in role_map}
-    existing_links = list(
-        (await session.execute(select(UserRole).where(UserRole.user_id == user.id))).scalars().all()
-    )
-    existing_role_ids = {lnk.role_id for lnk in existing_links}
-    for rid in desired_role_ids - existing_role_ids:
-        session.add(UserRole(user_id=user.id, role_id=rid))
-    if not spec.preserve_existing_password:
-        for lnk in existing_links:
-            if lnk.role_id not in desired_role_ids:
-                await session.delete(lnk)
+    await session.execute(delete(UserRole).where(UserRole.user_id == user.id))
+    for rname in spec.roles:
+        session.add(UserRole(user_id=user.id, role_id=role_map[rname].id))
     await session.flush()
     return user, status
-
-
-async def _ensure_domain_perm(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    domain_id: uuid.UUID,
-    subject_type: str,
-    subject_id: uuid.UUID,
-    permission: str,
-) -> str:
-    existing = (
-        await session.execute(
-            select(DomainPermission).where(
-                DomainPermission.tenant_id == tenant_id,
-                DomainPermission.domain_id == domain_id,
-                DomainPermission.subject_type == subject_type,
-                DomainPermission.subject_id == subject_id,
-            )
-        )
-    ).scalar_one_or_none()
-    if existing is None:
-        session.add(
-            DomainPermission(
-                tenant_id=tenant_id,
-                domain_id=domain_id,
-                subject_type=subject_type,
-                subject_id=subject_id,
-                permission=permission,
-                is_active=True,
-            )
-        )
-        await session.flush()
-        return "created"
-    existing.permission = permission
-    existing.is_active = True
-    await session.flush()
-    return "updated"
-
-
-async def _ensure_rls_policy(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    dataset_id: uuid.UUID,
-    name: str,
-    description: str,
-    predicate_json: dict[str, Any],
-    priority: int = 10,
-) -> str:
-    existing = (
-        await session.execute(
-            select(RLSPolicy).where(
-                RLSPolicy.tenant_id == tenant_id,
-                RLSPolicy.dataset_id == dataset_id,
-                RLSPolicy.name == name,
-            )
-        )
-    ).scalar_one_or_none()
-    if existing is None:
-        session.add(
-            RLSPolicy(
-                tenant_id=tenant_id,
-                dataset_id=dataset_id,
-                name=name,
-                description=description,
-                subject_type="all",
-                subject_id=None,
-                predicate_json=predicate_json,
-                priority=priority,
-                is_active=True,
-            )
-        )
-        await session.flush()
-        return "created"
-    existing.description = description
-    existing.subject_type = "all"
-    existing.subject_id = None
-    existing.predicate_json = predicate_json
-    existing.priority = priority
-    existing.is_active = True
-    await session.flush()
-    return "updated"
-
-
-async def _ensure_cls_policy(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    dataset_id: uuid.UUID,
-    column_name: str,
-    subject_type: str,
-    subject_id: uuid.UUID | None,
-    action: str,
-    mask_config_json: dict[str, Any] | None = None,
-) -> str:
-    stmt = select(CLSPolicy).where(
-        CLSPolicy.tenant_id == tenant_id,
-        CLSPolicy.dataset_id == dataset_id,
-        CLSPolicy.column_name == column_name,
-        CLSPolicy.subject_type == subject_type,
-    )
-    if subject_id is None:
-        stmt = stmt.where(CLSPolicy.subject_id.is_(None))
-    else:
-        stmt = stmt.where(CLSPolicy.subject_id == subject_id)
-    existing = (await session.execute(stmt)).scalars().first()
-    cfg = mask_config_json if action == "mask_partial" else {}
-    if existing is None:
-        session.add(
-            CLSPolicy(
-                tenant_id=tenant_id,
-                dataset_id=dataset_id,
-                column_name=column_name,
-                subject_type=subject_type,
-                subject_id=subject_id,
-                action=action,
-                mask_config_json=cfg or {},
-                is_active=True,
-            )
-        )
-        await session.flush()
-        return "created"
-    existing.action = action
-    existing.mask_config_json = cfg or {}
-    existing.is_active = True
-    await session.flush()
-    return "updated"
-
-
-async def _detect_real_regions(
-    session: AsyncSession,
-    settings: Settings,
-    sales_ds: Dataset | None,
-) -> tuple[list[str], str, str]:
-    """Read distinct region values from live PG16 sales table when reachable."""
-    default_east = "华东"
-    default_south = "华南"
-    if sales_ds is None:
-        return [], default_east, default_south
-    source = await session.get(DataSource, sales_ds.datasource_id)
-    if source is None or not source.is_active or source.last_test_status != "ok_readonly":
-        return [], default_east, default_south
-    try:
-        ds_service = DatasourceService(DatasourceRepository(session), settings)
-        connector = ds_service.build_connector_for(source)
-        table_ref = (
-            f'"{sales_ds.source_schema}"."{sales_ds.source_table}"'
-            if sales_ds.source_schema
-            else f'"{sales_ds.source_table}"'
-        )
-        qres = await connector.execute_sync(
-            f"SELECT DISTINCT region FROM {table_ref} ORDER BY region LIMIT 50",  # noqa: S608
-            timeout_seconds=10,
-            max_rows=50,
-        )
-        regions = [str(r[0]) for r in qres.rows if r and r[0] is not None]
-    except Exception as exc:
-        logger.warning("Could not inspect live regions (%s); using defaults", type(exc).__name__)
-        return [], default_east, default_south
-
-    east = next(
-        (r for r in regions if "华东" in r or r.lower() in {"east", "east_cn"}),
-        default_east,
-    )
-    south = next(
-        (r for r in regions if "华南" in r or r.lower() in {"south", "south_cn"}),
-        default_south,
-    )
-    return regions, east, south
 
 
 async def seed_rbac_demo(
@@ -340,7 +174,7 @@ async def seed_rbac_demo(
     demo_password: str | None = None,
     reset_existing_passwords: bool = False,
 ) -> dict[str, Any]:
-    """Idempotently initialize RBAC roles, 4 contrast demo accounts, and RLS/CLS policies."""
+    """Idempotently initialize simplified roles, attributes, policies, and demo users."""
     resolved_password = (
         demo_password
         or os.environ.get(_DEMO_PASSWORD_ENV)
@@ -352,60 +186,71 @@ async def seed_rbac_demo(
     tenant = await _ensure_tenant(session, code=tenant_code)
 
     role_map: dict[str, Role] = {}
-    for rname, rdesc, rscope in SYSTEM_ROLES:
-        role_map[rname] = await _ensure_role(session, rname, rdesc, rscope)
-
-    sales_ds = (
-        await session.execute(
-            select(Dataset).where(
-                Dataset.tenant_id == tenant.id, Dataset.code == "dws_sales_orders"
-            )
+    await _ensure_role(
+        session,
+        tenant_id=DEFAULT_TENANT_ID,
+        name="super_admin",
+        description="平台超级管理员（专职平台租户管理）",
+        scope="platform",
+        is_system=True,
+    )
+    for rname, rdesc in BUILTIN_TENANT_ROLES:
+        role_map[rname] = await _ensure_role(
+            session,
+            tenant_id=tenant.id,
+            name=rname,
+            description=rdesc,
+            scope="tenant",
+            is_system=True,
         )
-    ).scalar_one_or_none()
-    omni_ds = (
-        await session.execute(
-            select(Dataset).where(
-                Dataset.tenant_id == tenant.id, Dataset.code == "dws_omni_retail_orders"
-            )
+    for rname, rdesc in (
+        ("华东销售", "示例业务角色：业务用户档 + 允许导出 + 大区属性过滤"),
+        ("财务查看", "示例业务角色：业务用户档 + 禁止导出 + 大区属性过滤 + 手机号隐藏"),
+    ):
+        role_map[rname] = await _ensure_role(
+            session,
+            tenant_id=tenant.id,
+            name=rname,
+            description=rdesc,
+            scope="tenant",
+            is_system=False,
         )
-    ).scalar_one_or_none()
-
-    detected_regions, east_val, south_val = await _detect_real_regions(session, settings, sales_ds)
 
     user_specs = [
         DemoUserSpec(
             username="admin",
             email="admin@chatbi.local",
-            display_name="平台管理员",
-            roles=("admin", "developer"),
-            attributes={"department": "数据平台部", "title": "总部管理员"},
+            display_name="企业管理员",
+            roles=("admin",),
+            properties={"dept": ["数据平台部"]},
             preserve_existing_password=True,
         ),
         DemoUserSpec(
             username="sales_east",
             email="sales_east@chatbi.local",
             display_name="华东销售经理",
-            roles=("analyst",),
-            attributes={"region": [east_val], "dept": "sales", "title": "华东销售经理"},
+            roles=("华东销售",),
+            properties={"region": ["华东"], "dept": ["销售部"]},
         ),
         DemoUserSpec(
             username="analyst_south",
             email="analyst_south@chatbi.local",
             display_name="华南分析师",
             roles=("analyst",),
-            attributes={"region": [south_val], "dept": "analytics", "title": "华南分析师"},
+            properties={"region": ["华南"], "dept": ["分析部"]},
         ),
         DemoUserSpec(
             username="viewer_finance",
             email="viewer_finance@chatbi.local",
             display_name="财务查看员",
-            roles=("viewer",),
-            # Deliberately omits `region` to demonstrate RLS fail-closed (1=0) + CLS deny.
-            attributes={"dept": "finance", "title": "财务查看员"},
+            roles=("财务查看",),
+            # Deliberately omits `region` to demonstrate fail-closed 0 rows.
+            properties={"dept": ["财务部"]},
         ),
     ]
 
     users_summary: list[dict[str, Any]] = []
+    member_entries: dict[str, Membership] = {}
     for spec in user_specs:
         user, status = await _ensure_user(
             session,
@@ -415,172 +260,126 @@ async def seed_rbac_demo(
             role_map=role_map,
             reset_existing_passwords=reset_existing_passwords,
         )
+        member_entries[str(user.id)] = Membership(values=dict(spec.properties))
         users_summary.append(
             {
                 "username": user.username,
-                "email": user.email,
-                "display_name": user.display_name,
-                "roles": list(spec.roles),
-                "attributes_json": dict(user.attributes_json or {}),
                 "status": status,
+                "roles": list(spec.roles),
+                "properties": dict(spec.properties),
             }
         )
 
-    # Domain permissions
-    domain_perms_summary: list[dict[str, Any]] = []
-    sales_domain = (
+    sales_ds = (
         await session.execute(
-            select(Domain).where(Domain.tenant_id == tenant.id, Domain.code == "sales")
+            select(Dataset).where(
+                Dataset.tenant_id == tenant.id, Dataset.code == "dws_sales_orders"
+            )
         )
     ).scalar_one_or_none()
-    omni_domain = (
-        await session.execute(
-            select(Domain).where(Domain.tenant_id == tenant.id, Domain.code == "omni_retail")
-        )
-    ).scalar_one_or_none()
-
-    if sales_domain is not None:
-        for role_name, perm_level in (("analyst", "read"), ("viewer", "read")):
-            st = await _ensure_domain_perm(
-                session,
-                tenant_id=tenant.id,
-                domain_id=sales_domain.id,
-                subject_type="role",
-                subject_id=role_map[role_name].id,
-                permission=perm_level,
-            )
-            domain_perms_summary.append(
-                {"domain": "sales", "role": role_name, "permission": perm_level, "status": st}
-            )
-    if omni_domain is not None:
-        st = await _ensure_domain_perm(
-            session,
-            tenant_id=tenant.id,
-            domain_id=omni_domain.id,
-            subject_type="role",
-            subject_id=role_map["analyst"].id,
-            permission="read",
-        )
-        domain_perms_summary.append(
-            {"domain": "omni_retail", "role": "analyst", "permission": "read", "status": st}
-        )
-
-    # RLS & CLS policies on dws_sales_orders (and RLS on dws_omni_retail_orders if present)
-    rls_summary: list[dict[str, Any]] = []
-    cls_summary: list[dict[str, Any]] = []
-    deactivated_legacy_cls = 0
-
+    policies: list[Policy] = []
     if sales_ds is not None:
-        st = await _ensure_rls_policy(
-            session,
+        ds_cols = fields(sales_ds)
+        region_col = next((c for c in ds_cols if "region" in c.lower()), None)
+        phone_col = next((c for c in ds_cols if "phone" in c.lower()), None)
+
+        def _col_map(phone_level: str) -> dict[str, str]:
+            return {
+                c: (phone_level if c == phone_col else "allow")
+                for c in ds_cols
+            }
+
+        row_filters = (
+            [AttributeFilter(column=region_col, attribute="region")] if region_col else []
+        )
+        row_mode = "by_attributes" if row_filters else "all_rows"
+        policies.extend(
+            [
+                Policy(
+                    role="华东销售",
+                    dataset=sales_ds.id,
+                    mode=row_mode,
+                    filters=row_filters,
+                    columns=_col_map("mask_partial"),  # type: ignore[arg-type]
+                ),
+                Policy(
+                    role="财务查看",
+                    dataset=sales_ds.id,
+                    mode=row_mode,
+                    filters=row_filters,
+                    columns=_col_map("deny"),  # type: ignore[arg-type]
+                ),
+                Policy(
+                    role="analyst",
+                    dataset=sales_ds.id,
+                    mode="all_rows",
+                    filters=[],
+                    columns=_col_map("mask_partial"),  # type: ignore[arg-type]
+                ),
+                Policy(
+                    role="admin",
+                    dataset=sales_ds.id,
+                    mode="all_rows",
+                    filters=[],
+                    columns=_col_map("mask_partial"),  # type: ignore[arg-type]
+                ),
+            ]
+        )
+
+    cfg = Config(
+        attributes={
+            "region": Attribute(name="region", options=["华东", "华南", "华北", "西南"]),
+            "dept": Attribute(name="dept", options=["销售部", "分析部", "财务部", "数据平台部"]),
+        },
+        members=member_entries,
+        role_defs={
+            "华东销售": RoleDef(tier="viewer", can_export=True),
+            "财务查看": RoleDef(tier="viewer", can_export=False),
+        },
+        policies=policies,
+    )
+    state = await session.get(AccessState, tenant.id)
+    if state is None:
+        state = AccessState(
             tenant_id=tenant.id,
-            dataset_id=sales_ds.id,
-            name=RLS_SALES_NAME,
-            description=(
-                "非管理员按用户 attributes_json.region 强制注入大区过滤；"
-                "缺失该属性时 fail-closed 返回 1=0（0 行）。"
-            ),
-            predicate_json={
-                "column": "region",
-                "op": "in",
-                "attr_key": "region",
-                "bypass_roles": ["admin"],
-            },
-            priority=10,
+            revision=1,
+            config=cfg.model_dump(mode="json"),
         )
-        rls_summary.append({"dataset": sales_ds.code, "name": RLS_SALES_NAME, "status": st})
-
-        # Deactivate any legacy subject_type='all' mask_partial policy on customer_phone
-        # so admin sees plaintext while analyst sees mask_partial and viewer gets deny.
-        legacy_all_cls = list(
-            (
-                await session.execute(
-                    select(CLSPolicy).where(
-                        CLSPolicy.tenant_id == tenant.id,
-                        CLSPolicy.dataset_id == sales_ds.id,
-                        CLSPolicy.column_name == "customer_phone",
-                        CLSPolicy.subject_type == "all",
-                        CLSPolicy.is_active.is_(True),
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-        for row in legacy_all_cls:
-            row.is_active = False
-            deactivated_legacy_cls += 1
-
-        for role_name, action, cfg in (
-            ("analyst", "mask_partial", {"prefix": 3, "suffix": 4, "mask": "****"}),
-            ("data_steward", "mask_partial", {"prefix": 3, "suffix": 4, "mask": "****"}),
-            ("viewer", "deny", {}),
-        ):
-            st = await _ensure_cls_policy(
-                session,
-                tenant_id=tenant.id,
-                dataset_id=sales_ds.id,
-                column_name="customer_phone",
-                subject_type="role",
-                subject_id=role_map[role_name].id,
-                action=action,
-                mask_config_json=cfg,
-            )
-            cls_summary.append(
-                {
-                    "dataset": sales_ds.code,
-                    "column": "customer_phone",
-                    "role": role_name,
-                    "action": action,
-                    "status": st,
-                }
-            )
-
-    if omni_ds is not None:
-        st = await _ensure_rls_policy(
-            session,
+        session.add(state)
+    else:
+        state.config = cfg.model_dump(mode="json")
+        state.revision += 1
+    session.add(
+        AccessChange(
             tenant_id=tenant.id,
-            dataset_id=omni_ds.id,
-            name=RLS_OMNI_NAME,
-            description="全渠道零售订单按大区行级隔离（admin 豁免，缺属性 fail-closed）。",
-            predicate_json={
-                "column": "region",
-                "op": "in",
-                "attr_key": "region",
-                "bypass_roles": ["admin"],
-            },
-            priority=10,
+            revision=state.revision,
+            actor="seed_rbac_demo",
+            action="初始化种子",
+            target=f"{len(users_summary)} 个账号 · {len(policies)} 条数据集授权",
         )
-        rls_summary.append({"dataset": omni_ds.code, "name": RLS_OMNI_NAME, "status": st})
-
+    )
     await session.commit()
     return {
-        "detected_regions": detected_regions,
-        "east_region": east_val,
-        "south_region": south_val,
-        "roles": sorted(role_map.keys()),
+        "tenant": tenant.code,
         "users": users_summary,
-        "domain_permissions": domain_perms_summary,
-        "rls_policies": rls_summary,
-        "cls_policies": cls_summary,
-        "deactivated_legacy_all_cls": deactivated_legacy_cls,
+        "policies_count": len(policies),
+        "revision": state.revision,
     }
 
 
-async def _cli_main() -> None:
+async def _main() -> None:
     settings = get_settings()
     init_db(settings)
-    try:
-        async with get_session_factory()() as session:
-            summary = await seed_rbac_demo(
-                session,
-                settings,
-                reset_existing_passwords=os.environ.get("SEED_RESET_DEMO_PASSWORDS") == "1",
-            )
-            print(json.dumps(summary, ensure_ascii=False, indent=2))
-    finally:
-        await dispose_db()
+    factory = get_session_factory()
+    async with factory() as session:
+        summary = await seed_rbac_demo(
+            session,
+            settings,
+            reset_existing_passwords=os.environ.get("SEED_RESET_ADMIN_PASSWORD") == "1",
+        )
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+    await dispose_db()
 
 
 if __name__ == "__main__":
-    asyncio.run(_cli_main())
+    asyncio.run(_main())

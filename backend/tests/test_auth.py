@@ -53,7 +53,11 @@ async def test_login_sets_httponly_cookie_and_me_returns_abac_attrs(
     me_body = me_resp.json()
     assert me_body["username"] == "viewer"
     assert me_body["roles"] == ["viewer"]
-    assert me_body["attributes_json"] == {"region": ["east"], "dept": "sales"}
+    assert me_body["tier"] == "viewer"
+    assert me_body["can_export"] is False
+    assert me_body["multi_tenant_enabled"] is False
+    assert me_body["tenant_count"] == 1
+    assert "properties" in me_body
     assert "password_hash" not in me_body
 
 
@@ -224,7 +228,7 @@ async def test_rbac_role_enforcement(
         headers={"Authorization": f"Bearer {viewer_token}"},
     )
     assert denied.status_code == 403
-    assert denied.json()["code"] == "INSUFFICIENT_ROLE"
+    assert denied.json()["code"] == "OPERATION_FORBIDDEN"
 
     admin_login = await client.post(
         "/api/v1/auth/login",
@@ -427,28 +431,22 @@ async def test_me_permissions_multi_role_redaction_and_missing_attr(
     from app.core.crypto import CredentialCipher
     from app.core.security import hash_password
     from app.db.models import (
-        CLSPolicy,
+        DEFAULT_TENANT_ID,
         Dataset,
         DataSource,
         Domain,
-        DomainPermission,
-        RLSPolicy,
         Role,
         User,
         UserRole,
     )
     from sqlalchemy import select
+    from tests.access_helpers import grant_dataset_policy
 
-    # Fetch existing sales domain and viewer role
     sales_dom = (
         await db_session.execute(select(Domain).where(Domain.code == "sales"))
     ).scalar_one()
     viewer_role = (await db_session.execute(select(Role).where(Role.name == "viewer"))).scalar_one()
-    analyst_role = (
-        await db_session.execute(select(Role).where(Role.name == "analyst"))
-    ).scalar_one()
 
-    # Create a secret finance domain unauthorized for viewer
     secret_dom = Domain(code="finance_secret", name="Secret Finance", egress_dlp_level="L3")
     ds_conn = DataSource(
         name="demo_pg",
@@ -487,76 +485,34 @@ async def test_me_permissions_multi_role_redaction_and_missing_attr(
     db_session.add_all([sales_ds, secret_ds])
     await db_session.flush()
 
-    # Another user missing the 'region' attribute
     no_attr_user = User(
         email="noattr@example.com",
         username="viewer_no_region",
         display_name="无大区查看员",
         password_hash=hash_password("NoAttr!2026"),
         is_active=True,
-        attributes_json={"dept": "finance"},
     )
     db_session.add(no_attr_user)
     await db_session.flush()
     db_session.add(UserRole(user_id=no_attr_user.id, role_id=viewer_role.id))
 
-    # Policies: RLS with bypass_roles, CLS for all (partial mask), CLS for viewer (deny),
-    # and a CLS rule strictly for analyst role (must NOT leak to viewer!)
-    rls_policy = RLSPolicy(
-        dataset_id=sales_ds.id,
-        name="销售大区隔离内部策略",
-        subject_type="all",
-        subject_id=None,
-        predicate_json={
-            "column": "region_code_internal",
-            "op": "in",
-            "attr_key": "region",
-            "bypass_roles": ["admin"],
-        },
-        priority=10,
-        is_active=True,
+    await grant_dataset_policy(
+        db_session,
+        tenant_id=DEFAULT_TENANT_ID,
+        role_name="viewer",
+        dataset=sales_ds,
+        mode="by_attributes",
+        filters=[("region", "region")],
+        column_overrides={"customer_phone": "mask_partial", "cost_amt": "deny"},
+        attributes={"region": ["east", "south"]},
+        member_values={seeded_users["viewer"]["id"]: {"region": ["east"]}},
     )
-    cls_phone = CLSPolicy(
-        dataset_id=sales_ds.id,
-        column_name="customer_phone",
-        subject_type="all",
-        subject_id=None,
-        action="mask_partial",
-        mask_config_json={"prefix": 3, "suffix": 4, "mask": "****"},
-        is_active=True,
-    )
-    cls_cost_viewer_deny = CLSPolicy(
-        dataset_id=sales_ds.id,
-        column_name="cost_amt",
-        subject_type="role",
-        subject_id=viewer_role.id,
-        action="deny",
-        mask_config_json={},
-        is_active=True,
-    )
-    cls_analyst_only = CLSPolicy(
-        dataset_id=sales_ds.id,
-        column_name="internal_margin_secret",
-        subject_type="role",
-        subject_id=analyst_role.id,
-        action="mask_hash",
-        mask_config_json={},
-        is_active=True,
-    )
-    # Give analyst access to finance_secret too for multi-role verification
-    db_session.add_all(
-        [
-            rls_policy,
-            cls_phone,
-            cls_cost_viewer_deny,
-            cls_analyst_only,
-            DomainPermission(
-                domain_id=secret_dom.id,
-                subject_type="role",
-                subject_id=analyst_role.id,
-                permission="read",
-            ),
-        ]
+    await grant_dataset_policy(
+        db_session,
+        tenant_id=DEFAULT_TENANT_ID,
+        role_name="analyst",
+        dataset=secret_ds,
+        mode="all_rows",
     )
     await db_session.commit()
 
@@ -581,18 +537,11 @@ async def test_me_permissions_multi_role_redaction_and_missing_attr(
     v_body = v_perm_resp.json()
 
     assert v_body["is_admin"] is False
+    assert v_body["tier"] == "viewer"
     assert [d["code"] for d in v_body["domains"]] == ["sales"]
-    # Must NOT leak unauthorized domains, other roles' policies, internal IDs, or raw SQL templates
     assert "finance_secret" not in v_text
     assert "dws_fin_pnl" not in v_text
-    assert "internal_margin_secret" not in v_text
     assert "secret_phys_orders_tbl" not in v_text
-    assert "region_code_internal" not in v_text
-    assert str(rls_policy.id) not in v_text
-    assert str(cls_phone.id) not in v_text
-    assert "predicate_json" not in v_text
-    assert "bypass_roles" not in v_text
-    assert "mask_config_json" not in v_text
     assert "SELECT" not in v_text.upper()
 
     v_ds = v_body["domains"][0]["datasets"][0]
@@ -602,7 +551,7 @@ async def test_me_permissions_multi_role_redaction_and_missing_attr(
     masked_map = {c["column_name"]: c["action"] for c in v_ds["masked_columns"]}
     assert masked_map == {"customer_phone": "mask_partial", "cost_amt": "deny"}
 
-    # 2) Viewer MISSING region attribute -> fail-closed warning
+    # 2) Viewer MISSING region attribute -> fail-closed 0 rows warning
     na_login = await client.post(
         "/api/v1/auth/login",
         json={"username": "viewer_no_region", "password": "NoAttr!2026"},
@@ -620,7 +569,7 @@ async def test_me_permissions_multi_role_redaction_and_missing_attr(
     assert any("region" in s for s in na_ds["row_scope_summaries"])
     assert any("销售订单表" in w for w in na_body["summary_warnings"])
 
-    # 3) System administration does not imply a business grant.
+    # 3) Admin defaults to all active tenant domains & business capabilities.
     a_login = await client.post(
         "/api/v1/auth/login",
         json={
@@ -636,5 +585,8 @@ async def test_me_permissions_multi_role_redaction_and_missing_attr(
     assert a_resp.status_code == 200
     a_body = a_resp.json()
     assert a_body["is_admin"] is True
-    assert a_body["domains"] == []
-    assert "chat:ask" not in a_body["capabilities"]
+    assert a_body["tier"] == "admin"
+    assert {d["code"] for d in a_body["domains"]} == {"sales", "finance_secret"}
+    assert "chat:ask" in a_body["capabilities"]
+    assert "explorer:browse_raw" in a_body["capabilities"]
+    assert "chat:unmodeled_query" in a_body["capabilities"]

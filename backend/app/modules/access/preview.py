@@ -1,5 +1,7 @@
 """Run the production SQL guard against isolated, synthetic rows only."""
 
+from __future__ import annotations
+
 from typing import Any
 
 import duckdb
@@ -19,7 +21,9 @@ def simulate(ctx: UserSecurityContext, bundle: ResolvedDatasetBundle) -> dict[st
         marker += "_"
     denied = {c.column_name.casefold() for c in bundle.cls_rules if c.action == "deny"}
     visible = [n for n in names if n.casefold() not in denied][:16]
-    grants, bans = scope["grants"], scope["bans"]
+    grants = scope.get("grants", [])
+    groups = scope.get("groups", [])
+    row_mode = scope.get("row_mode", "empty")
 
     def sample(i: int) -> dict[str, str]:
         return {n: f"示例{i + 1:02d}000000" for n in names}
@@ -29,27 +33,24 @@ def simulate(ctx: UserSecurityContext, bundle: ResolvedDatasetBundle) -> dict[st
             row[term["column"]] = str(term["values"][0])
 
     rows: list[dict[str, str]] = []
-    for grant in grants:
-        for group in grant["groups"] or [[]]:
+    if row_mode == "filtered":
+        for group in groups:
             row = sample(len(rows))
             fill(row, group)
             rows.append(row)
-            if bans:
-                blocked = row.copy()
-                fill(blocked, bans[0]["groups"][0])
-                rows.append(blocked)
-            if len(rows) >= 10:
+            if len(rows) >= 8:
                 break
-        if len(rows) >= 10:
-            break
-    rows.append(sample(len(rows)))
+        rows.append(sample(len(rows)))
+    elif row_mode == "all_rows":
+        for _ in range(3):
+            rows.append(sample(len(rows)))
+    else:
+        rows.append(sample(0))
+        rows.append(sample(1))
 
-    def matches(row: dict[str, str], entry: dict[str, Any]) -> bool:
-        return not entry["groups"] or any(
-            all(row[t["column"]] in t["values"] for t in group) for group in entry["groups"]
-        )
+    def matches(row: dict[str, str], terms: list[dict[str, Any]]) -> bool:
+        return all(row[t["column"]] in t["values"] for t in terms)
 
-    # Use quoted identifiers for schema metadata, bound values for generated records.
     def ident(n: str) -> str:
         return exp.to_identifier(n, quoted=True).sql(dialect="duckdb")
 
@@ -61,7 +62,7 @@ def simulate(ctx: UserSecurityContext, bundle: ResolvedDatasetBundle) -> dict[st
         c.model_copy(update={"column_name": ident(c.column_name)}) if c.column_name in names else c
         for c in bundle.cls_rules
     ]
-    cfg.max_rows = len(rows)
+    cfg.max_rows = max(len(rows), 1)
     sql = (
         exp.select(*(exp.column(n, quoted=True) for n in [marker, *visible]))
         .from_("access_sample")
@@ -80,12 +81,17 @@ def simulate(ctx: UserSecurityContext, bundle: ResolvedDatasetBundle) -> dict[st
             [[i, *[r[n] for n in names]] for i, r in enumerate(rows)],
         )
         result = {r[0]: r[1:] for r in db.execute(query.guarded_sql).fetchall()}
+
     details = []
     for i, r in enumerate(rows):
-        hit = [g["role"] for g in grants if matches(r, g)]
-        blocked_by = [g["role"] for g in bans if matches(r, g)]
-        status = "ok" if i in result else "deny" if blocked_by and hit else "out"
+        hit = [
+            g["role"]
+            for g in grants
+            if g["mode"] == "all_rows"
+            or (g["mode"] == "by_attributes" and matches(r, g["terms"]))
+        ]
+        status = "ok" if i in result else "out"
         details.append(
-            dict(index=i + 1, state=status, hit=hit, blocked=blocked_by, values=result.get(i))
+            {"index": i + 1, "state": status, "hit": hit, "blocked": [], "values": result.get(i)}
         )
-    return dict(columns=visible, rows=details)
+    return {"columns": visible, "rows": details}

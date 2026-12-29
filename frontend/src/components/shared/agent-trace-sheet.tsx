@@ -389,7 +389,7 @@ export function AgentTraceSheet() {
               </button>
             ) : (
               <span
-                title="仅 admin / developer / engineer 等授权角色可访问研发排错视图；当前角色已锁定为业务脱敏视角，不保留或展示 Prompt、SQL Diff 或原始调试载荷"
+                title="仅具备 trace:view_dev 权限的角色可访问研发排错视图；当前角色已锁定为业务脱敏视角，不保留或展示 Prompt、SQL Diff 或原始调试载荷"
                 className="inline-flex cursor-not-allowed items-center gap-1 rounded-md px-2.5 py-1 text-[11.5px] text-cb-text-4"
               >
                 <Lock className="h-3 w-3" />

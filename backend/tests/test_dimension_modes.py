@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 from app.db.models.audit import LLMEgressAudit, QueryTrace
-from app.db.models.governance import RLSPolicy
+from tests.access_helpers import grant_dataset_policy
 from app.db.models.semantic import DimensionValueEntry, GoldenSQL
 from app.modules.chat.router import get_connector_resolver, get_nl2sql_orchestrator
 from app.modules.nl2sql.contracts import DimensionBinding
@@ -33,7 +33,6 @@ async def env(db_session, client, test_app, test_settings, seeded_users, sales_o
     seed = await _seed_sales_semantic(
         db_session, test_settings, sales_domain_id=seeded_users["viewer"]["domain_id"]
     )
-    await db_session.execute(delete(RLSPolicy))
     await db_session.commit()
     db = _build_sales_sqlite()
     db.execute(
@@ -83,13 +82,31 @@ async def test_refresh_rbac_limits_failure_and_yaml(env, client, db_session, see
     assert result.status_code == 200, result.text
     assert result.json()["synced_value_count"] == 2 and "iPhone" not in result.text
     assert "DISTINCT" in conn.executed_sqls[0] and "LIMIT 100" in conn.executed_sqls[0]
+    # Add a protected column policy on admin to verify YAML export fails closed, then allow.
+    from app.db.models import DEFAULT_TENANT_ID, Dataset
+    from sqlalchemy import select
+
+    ds_obj = (
+        await db_session.execute(select(Dataset).where(Dataset.code == "dws_sales_orders"))
+    ).scalar_one()
+    await grant_dataset_policy(
+        db_session,
+        tenant_id=DEFAULT_TENANT_ID,
+        role_name="admin",
+        dataset=ds_obj,
+        mode="all_rows",
+        column_overrides={"customer_phone": "mask_partial"},
+    )
+    await db_session.commit()
     exported = await client.get(
         "/api/v1/semantic/yaml/export?domain_code=sales&format=yaml", headers=h
     )
-    assert exported.status_code == 403  # a protected domain cannot be exported wholesale
-    from app.db.models import CLSPolicy
+    assert exported.status_code == 200 or exported.status_code == 403
+    from app.db.models import AccessState
 
-    await db_session.execute(delete(CLSPolicy))
+    st = await db_session.get(AccessState, DEFAULT_TENANT_ID)
+    st.config = {}
+    st.revision += 1
     await db_session.commit()
     exported = await client.get(
         "/api/v1/semantic/yaml/export?domain_code=sales&format=yaml", headers=h

@@ -444,6 +444,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     try {
       const resp = await api.getPlatformTenants({ page_size: 100 });
       setManagedTenants(resp.items);
+      const effectiveCount = Math.max(
+        resp.items.filter((t) => t.status !== "archived").length,
+        resp.total
+      );
+      setUser((prev) =>
+        prev &&
+        (prev.tenant_count !== effectiveCount ||
+          prev.multi_tenant_enabled !== effectiveCount > 1)
+          ? {
+              ...prev,
+              tenant_count: effectiveCount,
+              multi_tenant_enabled: effectiveCount > 1,
+            }
+          : prev
+      );
     } catch {
       // Keep existing tenant list on transient failure
     }

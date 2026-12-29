@@ -674,6 +674,9 @@ async def test_index_lifecycle_invalidation_and_profile_isolation(
         username="admin",
         email="admin@example.com",
         roles=["admin"],
+        tier="admin",
+        can_export=True,
+        capabilities=["governance:manage", "semantic:read", "semantic:manage"],
         allowed_domain_ids=[fx["dom_sales"].id, fx["dom_fin"].id],
     )
 

@@ -27,7 +27,7 @@ import {
   MetricQuickPopover,
 } from "@/components/shared/metric-quick-popover";
 import { USE_MOCK } from "@/lib/api";
-import { isAdminUser, isSuperAdminUser } from "@/lib/authz";
+import { isSuperAdminUser } from "@/lib/authz";
 import {
   canAccessRoute,
   getAccessibleNavItems,
@@ -99,7 +99,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }
 
   const isSuperAdmin = isSuperAdminUser(user);
-  const isAdmin = isAdminUser(user);
+  const showTenantUi = user?.multi_tenant_enabled === true;
   const visibleGroups = getVisibleNavGroups(user);
   const accessibleItems = getAccessibleNavItems(user);
   const routeAllowed = canAccessRoute(user, pathname);
@@ -179,8 +179,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
 
         <div className="flex items-center gap-2">
-          {/* Tenant Context Pill / Super-Admin Switcher */}
-          {activeTenant &&
+          {/* Tenant Context Pill / Super-Admin Switcher (hidden in single-tenant mode) */}
+          {showTenantUi &&
+            activeTenant &&
             (isSuperAdmin && managedTenants.length > 0 ? (
               <div
                 className={cn(
@@ -251,7 +252,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               title={
                 canViewDevTrace
                   ? "打开 Langfuse 风格研发排错观测视图（含 LLM 调用瀑布树与检查器）"
-                  : "以当前业务分析师身份查看脱敏执行摘要（研发排错视图仅限 admin/developer/engineer）"
+                  : "以当前业务身份查看脱敏执行摘要（研发排错视图需授权 trace:view_dev）"
               }
             >
               <Zap className="h-3.5 w-3.5" />
@@ -329,13 +330,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   403 Forbidden
                 </div>
                 <h2 className="text-[18px] font-bold text-cb-text">
-                  {isAdmin && (pathname === "/" || pathname === "/dashboards" || pathname === "/explorer")
-                    ? "当前管理账号无业务数据访问权限"
+                  {isSuperAdmin &&
+                  (pathname === "/" ||
+                    pathname === "/dashboards" ||
+                    pathname === "/explorer")
+                    ? "平台超管专职租户管理，不访问业务数据"
                     : "无权访问此页面"}
                 </h2>
                 <p className="mt-2 text-[13px] leading-relaxed text-cb-text-3">
-                  {isAdmin && (pathname === "/" || pathname === "/dashboards" || pathname === "/explorer")
-                    ? "管理身份不自动获得业务数据访问权限，请通过下方已授权入口进入对应模块。"
+                  {isSuperAdmin &&
+                  (pathname === "/" ||
+                    pathname === "/dashboards" ||
+                    pathname === "/explorer")
+                    ? "请通过租户管理入口管理平台租户，或使用企业管理员/分析师账号访问业务数据。"
                     : `当前账号（${user?.display_name ?? "未登录"}，角色：${(user?.roles ?? []).join(", ") || "无"}）没有访问该页面的权限，请在个人菜单查看已授权范围。`}
                 </p>
                 {accessibleItems.length > 0 && (

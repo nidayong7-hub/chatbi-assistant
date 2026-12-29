@@ -6,9 +6,7 @@ import logging
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
-
-from sqlalchemy import select
+from typing import Literal
 
 from app.core.config import Settings
 from app.core.errors import BadRequestError, ForbiddenError, NotFoundError, UnauthorizedError
@@ -21,11 +19,9 @@ from app.core.security import (
     password_needs_rehash,
     verify_password,
 )
-from app.db.models import Domain
 from app.db.models.auth import User
-from app.db.models.governance import CLSPolicy, RLSPolicy
 from app.db.models.tenant import Tenant
-from app.modules.access.engine import build_context, merge_protections, operations, rules_for
+from app.modules.access.engine import build_context, merged_capabilities
 from app.modules.access.models import Config
 from app.modules.auth.repository import AuthRepository
 from app.modules.auth.schemas import (
@@ -36,28 +32,14 @@ from app.modules.auth.schemas import (
     TokenResponse,
     UserProfile,
 )
-from app.modules.query_guard.contracts import CLSRule, UserSecurityContext
+from app.modules.query_guard.contracts import UserSecurityContext
 
 logger = logging.getLogger("app.auth")
 
-_CLS_SEVERITY: dict[str, int] = {
-    "allow": 0,
-    "mask_partial": 1,
-    "mask_hash": 2,
-    "deny": 3,
-}
-
 _CLS_LABELS: dict[str, str] = {
     "mask_partial": "部分掩码脱敏",
-    "mask_hash": "哈希脱敏",
     "deny": "禁访拦截",
 }
-
-
-def _format_attr_value(val: Any) -> str:
-    if isinstance(val, list):
-        return "、".join(str(v) for v in val)
-    return str(val)
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,18 +57,9 @@ def _ensure_utc(dt: datetime) -> datetime:
 
 
 def compute_role_capabilities(roles: list[str] | tuple[str, ...]) -> list[str]:
-    """Derive deterministic UI/API capability codes from canonical role names."""
-    return sorted({op for role in roles for op in operations(Config(), role)})
-
-
-def _bypass_matches(ctx: UserSecurityContext, bypass_roles_raw: list[Any]) -> bool:
-    lower_set = {str(r).lower() for r in bypass_roles_raw if r is not None}
-    if not lower_set:
-        return False
-    lower_roles = [r.lower() for r in ctx.roles]
-    if ctx.is_super_admin and "admin" in lower_set:
-        return True
-    return any(r in lower_set for r in lower_roles)
+    """Derive default capability codes from built-in role names."""
+    _, _, caps = merged_capabilities(Config(), list(roles))
+    return caps
 
 
 class AuthService:
@@ -109,13 +82,11 @@ class AuthService:
     def _to_profile(
         user: User,
         tenant: Tenant,
-        roles: list[str],
+        ctx: UserSecurityContext,
         *,
         acting_tenant: Tenant | None = None,
-        allowed_domain_ids: list[uuid.UUID] | None = None,
         allowed_domain_codes: list[str] | None = None,
     ) -> UserProfile:
-        role_set = {r.lower() for r in roles}
         is_delegated = acting_tenant is not None and acting_tenant.id != tenant.id
         return UserProfile(
             id=user.id,
@@ -126,16 +97,21 @@ class AuthService:
             acting_tenant_id=acting_tenant.id if is_delegated and acting_tenant else None,
             acting_tenant_code=acting_tenant.code if is_delegated and acting_tenant else None,
             acting_tenant_name=acting_tenant.name if is_delegated and acting_tenant else None,
-            is_super_admin="super_admin" in role_set,
+            tenant_count=ctx.tenant_count,
+            multi_tenant_enabled=ctx.multi_tenant_enabled,
+            is_super_admin=ctx.is_super_admin,
             email=user.email,
             username=user.username,
             display_name=user.display_name,
             is_active=user.is_active,
-            roles=roles,
-            attributes_json=dict(user.attributes_json or {}),
-            allowed_domain_ids=list(allowed_domain_ids or []),
+            roles=list(ctx.roles),
+            tier=ctx.tier,
+            can_export=ctx.can_export,
+            allowed_domain_ids=list(ctx.allowed_domain_ids),
             allowed_domain_codes=list(allowed_domain_codes or []),
-            capabilities=compute_role_capabilities(roles),
+            capabilities=list(ctx.capabilities or []),
+            access_revision=ctx.revision,
+            properties=dict(ctx.properties),
             last_login_at=user.last_login_at,
         )
 
@@ -143,7 +119,6 @@ class AuthService:
         self,
         user: User,
         tenant: Tenant,
-        roles: list[str],
         *,
         effective_tenant_id: uuid.UUID | None = None,
     ) -> UserProfile:
@@ -161,22 +136,15 @@ class AuthService:
                 acting_tenant = target
         codes = await self._repo.get_allowed_domain_codes(
             tenant_id=scope_tenant_id,
-            is_admin=False,
             allowed_domain_ids=ctx.allowed_domain_ids,
         )
-        profile = self._to_profile(
+        return self._to_profile(
             user,
             tenant,
-            roles,
+            ctx,
             acting_tenant=acting_tenant,
-            allowed_domain_ids=ctx.allowed_domain_ids,
             allowed_domain_codes=codes,
         )
-        profile.capabilities = ctx.capabilities or []
-        profile.access_revision = ctx.revision
-        profile.organizations = ctx.organizations
-        profile.properties = ctx.properties
-        return profile
 
     async def _issue_session(
         self,
@@ -203,7 +171,7 @@ class AuthService:
             sid=refresh_record.id,
             tenant_id=tenant.id,
         )
-        profile = await self._build_profile(user, tenant, roles)
+        profile = await self._build_profile(user, tenant)
         return AuthSessionResult(
             response=TokenResponse(
                 access_token=access_token,
@@ -250,7 +218,6 @@ class AuthService:
 
         now = datetime.now(tz=UTC)
         if stored.revoked_at is not None:
-            # Reuse detection: revoke all active sessions for this user.
             logger.warning(
                 "Revoked refresh token reused; revoking all sessions",
                 extra={"user_id": str(stored.user_id)},
@@ -345,9 +312,7 @@ class AuthService:
                     code="SESSION_REVOKED",
                 )
         roles = await self._repo.get_user_roles(user.id)
-        role_ids = await self._repo.get_user_role_ids(user.id)
-        role_set = {r.lower() for r in roles}
-        is_super = "super_admin" in role_set
+        is_super = "super_admin" in roles
 
         acting_tenant = tenant
         if requested_tenant_id is not None and requested_tenant_id != tenant.id:
@@ -376,54 +341,15 @@ class AuthService:
                 },
             )
 
-        if is_super:
-            allowed_domains = await self._repo.get_all_active_domain_ids(tenant_id=acting_tenant.id)
-        else:
-            allowed_domains = await self._repo.get_allowed_domain_ids(
-                user.id,
-                role_ids,
-                tenant_id=acting_tenant.id,
-            )
-        ctx = await build_context(
+        tenant_count = await self._repo.count_effective_tenants()
+        return await build_context(
             self._repo.session,
             user,
             roles,
-            allowed_domains,
             home_tenant=tenant,
             acting_tenant=acting_tenant,
+            tenant_count=tenant_count,
         )
-        # Include legacy policy content in the history/cache stamp as well. Old rows
-        # can change independently of V2 (for example during an offline import).
-        scopes = ctx.scopes or {}
-        ids = list(scopes)
-        for r in await self._repo.get_applicable_rls_policies(
-            tenant_id=acting_tenant.id,
-            dataset_ids=ids,
-            user_id=user.id,
-            role_ids=role_ids,
-        ):
-            scope = scopes[r.dataset_id]
-            pred = r.predicate_json or {}
-            scope.setdefault("legacy_rows", {})[str(r.id)] = pred
-            key = pred.get("attr_key")
-            if (
-                key
-                and ctx.attributes_json.get(key) in (None, "", [])
-                and not _bypass_matches(ctx, list(pred.get("bypass_roles") or []))
-            ):
-                scope["missing"] = str(key)
-        for c in await self._repo.get_applicable_cls_policies(
-            tenant_id=acting_tenant.id,
-            dataset_ids=ids,
-            user_id=user.id,
-            role_ids=role_ids,
-        ):
-            scopes[c.dataset_id].setdefault("legacy_cols", {})[str(c.id)] = [
-                c.column_name,
-                c.action,
-                c.mask_config_json,
-            ]
-        return ctx
 
     async def get_profile(
         self,
@@ -435,11 +361,9 @@ class AuthService:
         if user is None or not user.is_active:
             raise UnauthorizedError("User is inactive or missing", code="ACCOUNT_DISABLED")
         tenant = await self._require_active_tenant(user.tenant_id)
-        roles = await self._repo.get_user_roles(user.id)
         return await self._build_profile(
             user,
             tenant,
-            roles,
             effective_tenant_id=effective_tenant_id,
         )
 
@@ -506,146 +430,59 @@ class AuthService:
             if target is not None:
                 scope_tenant = target
 
-        roles = list(ctx.roles)
-        role_ids = await self._repo.get_user_role_ids(user.id)
-        role_set = {r.lower() for r in roles}
-        is_super = "super_admin" in role_set
-        is_admin = "admin" in role_set or is_super
-        attrs = dict(user.attributes_json or {})
-
-        dom_access_pairs = (
-            [
-                (d, "admin" if is_super else "read")
-                for d in await self._repo.session.scalars(
-                    select(Domain)
-                    .where(
-                        Domain.tenant_id == scope_tenant.id,
-                        Domain.id.in_(ctx.allowed_domain_ids),
-                    )
-                    .order_by(Domain.code)
-                )
-            ]
-            if ctx.allowed_domain_ids
-            else []
+        domains = await self._repo.get_domains_by_ids(
+            tenant_id=scope_tenant.id,
+            domain_ids=ctx.allowed_domain_ids,
         )
-        domain_ids = [d.id for d, _ in dom_access_pairs]
         datasets = await self._repo.get_active_datasets_for_domains(
-            domain_ids,
+            [d.id for d in domains],
             tenant_id=scope_tenant.id,
         )
-        dataset_ids = [ds.id for ds in datasets]
-
-        rls_policies = await self._repo.get_applicable_rls_policies(
-            tenant_id=scope_tenant.id,
-            dataset_ids=dataset_ids,
-            user_id=user.id,
-            role_ids=role_ids,
-        )
-        cls_policies = await self._repo.get_applicable_cls_policies(
-            tenant_id=scope_tenant.id,
-            dataset_ids=dataset_ids,
-            user_id=user.id,
-            role_ids=role_ids,
-        )
-
-        rls_by_ds: dict[uuid.UUID, list[RLSPolicy]] = {}
-        for rp in rls_policies:
-            rls_by_ds.setdefault(rp.dataset_id, []).append(rp)
-
-        cls_by_ds: dict[uuid.UUID, list[CLSPolicy]] = {}
-        for cp in cls_policies:
-            cls_by_ds.setdefault(cp.dataset_id, []).append(cp)
 
         datasets_by_domain: dict[uuid.UUID, list[MyDatasetPermissionSummary]] = {}
-        missing_attr_domains: list[str] = []
+        missing_attr_datasets: list[str] = []
 
         for ds in datasets:
             if not ctx.dataset_allowed(ds.id, ds.domain_id):
                 continue
             scope = (ctx.scopes or {}).get(ds.id, {})
-            extra_rls, extra_cls = rules_for(scope)
-            ds_rls = rls_by_ds.get(ds.id, [])
+            row_mode = scope.get("row_mode", "empty")
+            missing_attrs: list[str] = list(scope.get("missing_attrs") or [])
             summaries: list[str] = []
-            has_missing_attr = False
-            any_applied = False
-            any_bypassed = False
 
-            for rp in ds_rls:
-                pred = dict(rp.predicate_json or {})
-                bypass_roles = list(pred.get("bypass_roles") or [])
-                if bypass_roles and _bypass_matches(ctx, bypass_roles):
-                    any_bypassed = True
-                    continue
-
-                attr_key = str(pred.get("attr_key") or "").strip()
-                if attr_key:
-                    raw_val = attrs.get(attr_key)
-                    if raw_val in (None, [], ""):
-                        has_missing_attr = True
-                        summaries.append(
-                            f"受限保护：该数据集启用了行级权限，但当前账号缺少属性「{attr_key}」，查询将被保护拦截（不返回明细）"
-                        )
-                    else:
-                        any_applied = True
-                        summaries.append(
-                            f"按本人属性「{attr_key}」限定数据范围（当前值：{_format_attr_value(raw_val)}）"
-                        )
-                else:
-                    any_applied = True
-                    summaries.append("按预设业务范围受控过滤")
-
-            if extra_rls:
-                any_applied = True
             for g in scope.get("grants", []):
-                summaries.append(g["role"] + " · " + ("按条件授权" if g["groups"] else "全部记录"))
-            for ban in scope.get("bans", []):
-                summaries.append(ban["role"] + " · 显式禁止优先")
-            if has_missing_attr:
+                if g["mode"] == "all_rows":
+                    summaries.append(f"{g['role']} · 全部行")
+                elif g["mode"] == "by_attributes":
+                    desc = " 且 ".join(
+                        f"{t['column']} ∈ {'、'.join(t['values'])}" for t in g["terms"]
+                    )
+                    summaries.append(f"{g['role']} · {desc}")
+                else:
+                    miss = "、".join(g.get("missing_attrs") or [])
+                    summaries.append(f"{g['role']} · 缺少属性「{miss}」（该角色 0 行）")
+
+            if row_mode == "all_rows":
                 row_scope_status: Literal["unrestricted", "filtered", "restricted_missing_attr"] = (
-                    "restricted_missing_attr"
+                    "unrestricted"
                 )
-            elif any_applied:
+            elif row_mode == "filtered":
                 row_scope_status = "filtered"
             else:
-                row_scope_status = "unrestricted"
-                if any_bypassed:
-                    summaries.append("当前角色可查看本数据集授权范围内的全量行数据")
-                else:
-                    summaries.append("未配置额外行级限制，按主题域授权范围访问")
-
-            legacy_cols = cls_by_ds.get(ds.id, [])
-            protections: list[CLSPolicy | CLSRule] = [
-                *merge_protections(
-                    extra_cls,
-                    {c.column_name.casefold() for c in legacy_cols if c.action != "allow"},
-                ),
-                *legacy_cols,
-            ]
-            eff_cls: dict[str, str] = {}
-            for protection in protections:
-                action = str(protection.action)
-                if action not in _CLS_SEVERITY:
-                    action = "mask_partial"
-                col_key = protection.column_name.strip()
-                prev = eff_cls.get(col_key.lower())
-                if prev is None or _CLS_SEVERITY[action] >= _CLS_SEVERITY[prev]:
-                    eff_cls[col_key.lower()] = action
-
-            col_casing: dict[str, str] = {}
-            for protection in protections:
-                col_casing.setdefault(
-                    protection.column_name.strip().lower(), protection.column_name.strip()
-                )
+                row_scope_status = "restricted_missing_attr"
+                missing_attr_datasets.append(ds.name)
 
             masked_columns: list[MyColumnProtectionItem] = []
-            for lower_col, eff_action in eff_cls.items():
-                if eff_action in ("mask_partial", "mask_hash", "deny"):
-                    typed_action: Literal["mask_partial", "mask_hash", "deny"] = eff_action  # type: ignore[assignment]
+            for col_name, level in (scope.get("columns") or {}).items():
+                if level in ("mask_partial", "deny"):
+                    typed_action: Literal["mask_partial", "deny"] = (
+                        "mask_partial" if level == "mask_partial" else "deny"
+                    )
                     masked_columns.append(
                         MyColumnProtectionItem(
-                            column_name=col_casing[lower_col],
+                            column_name=col_name,
                             action=typed_action,
-                            label=_CLS_LABELS[eff_action],
+                            label=_CLS_LABELS[level],
                         )
                     )
 
@@ -655,38 +492,34 @@ class AuthService:
                     dataset_name=ds.name,
                     row_scope_status=row_scope_status,
                     row_scope_summaries=summaries,
-                    has_missing_rls_attr=has_missing_attr,
+                    has_missing_rls_attr=bool(missing_attrs and row_mode == "empty"),
                     masked_columns=masked_columns,
+                    unclassified_columns=list(scope.get("unclassified_columns") or []),
                 )
             )
-            if has_missing_attr:
-                missing_attr_domains.append(ds.name)
 
-        domain_items: list[MyDomainAccessItem] = []
-        for dom, access_level in dom_access_pairs:
-            typed_access: Literal["admin", "manage", "read"] = (
-                "admin"
-                if access_level == "admin"
-                else "manage"
-                if access_level == "manage"
-                else "read"
+        is_admin = ctx.tier == "admin"
+        access_level: Literal["admin", "manage", "read"] = (
+            "admin" if is_admin else "manage" if ctx.permits("semantic:manage") else "read"
+        )
+        domain_items = [
+            MyDomainAccessItem(
+                id=dom.id,
+                code=dom.code,
+                name=dom.name,
+                access=access_level,
+                datasets=datasets_by_domain.get(dom.id, []),
             )
-            domain_items.append(
-                MyDomainAccessItem(
-                    id=dom.id,
-                    code=dom.code,
-                    name=dom.name,
-                    access=typed_access,
-                    datasets=datasets_by_domain.get(dom.id, []),
-                )
-            )
+            for dom in domains
+        ]
 
         summary_warnings: list[str] = sorted(set(ctx.rejected.values()))
-        if not domain_items:
-            summary_warnings.append("当前账号暂未获得任何主题域访问授权，请联系管理员配置。")
-        if missing_attr_domains:
+        if not domain_items and not ctx.is_super_admin:
+            summary_warnings.append("当前账号暂未获得任何数据集访问授权，请联系管理员配置。")
+        if missing_attr_datasets:
+            joined = "、".join(dict.fromkeys(missing_attr_datasets))
             summary_warnings.append(
-                f"部分数据集（{'、'.join(dict.fromkeys(missing_attr_domains))}）因缺少对应行级属性处于受限保护状态，请联系管理员补齐属性。"
+                f"部分数据集（{joined}）因缺少必要行级属性返回 0 行，请联系管理员补齐属性。"
             )
 
         return MyPermissionsResponse(
@@ -694,17 +527,19 @@ class AuthService:
             tenant_id=scope_tenant.id,
             tenant_code=scope_tenant.code,
             tenant_name=scope_tenant.name,
+            tenant_count=ctx.tenant_count,
+            multi_tenant_enabled=ctx.multi_tenant_enabled,
             username=user.username,
             display_name=user.display_name,
             email=user.email,
-            roles=roles,
+            roles=list(ctx.roles),
+            tier=ctx.tier,
+            can_export=ctx.can_export,
             is_admin=is_admin,
-            is_super_admin=is_super,
-            attributes_json=attrs,
-            capabilities=ctx.capabilities or [],
-            organizations=ctx.organizations,
-            properties=ctx.properties,
+            is_super_admin=ctx.is_super_admin,
+            capabilities=list(ctx.capabilities or []),
             access_revision=ctx.revision,
+            properties=dict(ctx.properties),
             domains=domain_items,
             summary_warnings=summary_warnings,
         )

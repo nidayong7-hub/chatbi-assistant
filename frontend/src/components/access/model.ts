@@ -1,53 +1,82 @@
-export const operations: Record<string, string> = {
-  "chat:ask": "对话问数",
-  "explorer:read_registered": "数据浏览",
-  "dashboard:read": "数据看板",
-  "results:export": "导出结果",
-  "semantic:read": "语义层",
-  "trace:read": "执行链路",
-  "trace:view_dev": "研发链路",
-  "files:upload": "文件上传",
+export type Tier = "viewer" | "analyst" | "admin";
+export type Level = "allow" | "mask_partial" | "deny";
+export type RowMode = "all_rows" | "by_attributes";
+
+export const TIER_OPTIONS: { value: Tier; label: string; desc: string }[] = [
+  {
+    value: "viewer",
+    label: "业务用户",
+    desc: "问数、看板、已授权数据集浏览、上传本人文件、本人链路摘要",
+  },
+  {
+    value: "analyst",
+    label: "分析师",
+    desc: "含业务用户全部能力 + 语义层读写与编辑 + 研发链路追踪",
+  },
+  {
+    value: "admin",
+    label: "企业管理员",
+    desc: "本租户全部功能（默认看全量业务数据、原始表浏览、未建模问数，受 CLS 与 DLP 约束）",
+  },
+];
+
+export const TIER_LABELS: Record<Tier, string> = {
+  viewer: "业务用户",
+  analyst: "分析师",
+  admin: "企业管理员",
 };
+
 export const opName = (s: string) =>
-  operations[s] ??
   (
     {
       "platform:manage_tenants": "租户管理",
       "governance:manage": "系统管理",
       "datasources:manage": "数据源管理",
-      "semantic:manage": "语义管理",
-      "semantic:edit_authorized": "授权域编辑",
+      "semantic:manage": "语义编辑",
+      "semantic:read": "语义查看",
+      "chat:ask": "智能问数",
+      "chat:unmodeled_query": "未建模问数",
+      "explorer:read_registered": "数据浏览",
       "explorer:browse_raw": "原始表浏览",
-      "chat:unmodeled_query": "冷启动问数",
+      "dashboard:read": "数据看板",
+      "results:export": "结果导出",
+      "files:upload": "文件上传",
+      "trace:read": "链路摘要",
+      "trace:view_dev": "研发链路",
     } as Record<string, string>
-  )[s] ??
-  s;
+  )[s] ?? s;
+
 export const roleName = (r: string) =>
-  r === "super_admin" ? "平台超管" : r === "admin" ? "租户管理员" : r;
-export const levels = { allow: "明文", mask_partial: "脱敏", deny: "隐藏" };
-export type Level = keyof typeof levels;
-export const sources = {
-  org: "主兼职组织",
-  primary: "主组织",
-  tree: "所属及下级组织",
-  attribute: "用户属性",
-  constant: "固定值",
+  r === "super_admin"
+    ? "平台超管"
+    : r === "admin"
+      ? "企业管理员"
+      : r === "analyst"
+        ? "分析师"
+        : r === "viewer"
+          ? "业务用户"
+          : r;
+
+export const levels: Record<Level, string> = {
+  allow: "可见",
+  mask_partial: "部分脱敏",
+  deny: "不可见",
 };
-export type Condition = {
+
+export type AttributeFilter = {
   column: string;
-  source: keyof typeof sources;
-  key?: string | null;
+  attribute: string;
 };
-export type Groups = Condition[][];
-export type Rule = {
+
+export type Policy = {
   role: string;
-  all_rows: boolean;
-  allow: Groups;
-  deny: Groups;
+  dataset: string;
+  mode: RowMode;
+  filters: AttributeFilter[];
   columns: Record<string, Level>;
+  unclassified_columns?: string[];
 };
-export type Policy = Rule & { dataset: string };
-export type Draft = Rule & { resource: string };
+
 export type Account = {
   id?: string;
   display_name: string;
@@ -55,24 +84,33 @@ export type Account = {
   email: string;
   active: boolean;
   roles: string[];
-  orgs: string[];
-  values: Record<string, string>;
-  legacy?: boolean;
+  values: Record<string, string[]>;
 };
-export type Role = { name: string; operations: string[]; custom?: boolean };
-type Organization = { name: string; code: string|null; parent?: string | null };
-export type Template = {
-  version: 2;
-  organizations: Organization[];
-  attributes: { name: string; options: string[] }[];
-  roles: Role[];
-  drafts: Draft[];
+
+export type RoleItem = {
+  name: string;
+  scope: string;
+  is_system: boolean;
+  custom: boolean;
+  tier: Tier | null;
+  can_export: boolean;
+  operations: string[];
 };
-export type State = Omit<Template, "version"> & {
+
+export type DatasetItem = {
+  id: string;
+  domain: string;
+  name: string;
+  fields: string[];
+};
+
+export type State = {
   revision: number;
   users: Account[];
+  attributes: { name: string; options: string[] }[];
+  roles: RoleItem[];
   policies: Policy[];
-  datasets: { id: string; domain: string; name: string; fields: string[] }[];
+  datasets: DatasetItem[];
   changes: {
     at: string;
     revision: number;
@@ -81,37 +119,48 @@ export type State = Omit<Template, "version"> & {
     actor: string;
   }[];
 };
-type Source = {
+
+type GrantEntry = {
   role: string;
-  groups: { column: string; values: string[] }[][];
-  columns?: Record<string, Level>;
+  mode: "all_rows" | "by_attributes" | "empty";
+  terms: { column: string; attribute: string; values: string[] }[];
+  missing_attrs: string[];
+  default_allow: boolean;
+  columns: Record<string, Level>;
 };
+
 export type Preview = {
+  tier?: Tier | null;
+  can_export?: boolean;
+  row_mode?: "all_rows" | "filtered" | "empty";
   operations: Record<string, string[]>;
-  grants?: Source[];
-  bans?: Source[];
+  grants?: GrantEntry[];
+  unclassified_columns?: string[];
+  missing_attrs?: string[];
   reason?: string;
   warning?: string;
   policies?: string[];
-  protection?: { column: string; action: Level | "mask_hash" }[];
+  protection?: { column: string; action: Level }[];
   columns?: string[];
   rows: {
     index: number;
-    state: "ok" | "deny" | "out";
+    state: "ok" | "out";
     hit: string[];
     blocked: string[];
     values: (string | null)[] | null;
   }[];
 };
+
 export const blank: Account = {
   username: "",
   display_name: "",
   email: "",
   roles: [],
-  orgs: [],
   values: {},
   active: true,
 };
+
 export const changeList = (a: string[], s: string) =>
   a.includes(s) ? a.filter((x) => x !== s) : [...a, s];
+
 export const labels = (a: string[]) => a.map(roleName).join("、") || "未分配";

@@ -22,9 +22,13 @@ class UserSecurityContext(BaseModel):
     acting_tenant_id: uuid.UUID | None = None
     acting_tenant_code: str | None = None
     acting_tenant_name: str | None = None
+    tenant_count: int = 1
+    multi_tenant_enabled: bool = False
     username: str
     email: str
     roles: list[str] = Field(default_factory=list)
+    tier: Literal["viewer", "analyst", "admin"] | None = None
+    can_export: bool = False
     attributes_json: dict[str, Any] = Field(default_factory=dict)
     allowed_domain_ids: list[uuid.UUID] = Field(default_factory=list)
 
@@ -32,8 +36,7 @@ class UserSecurityContext(BaseModel):
     scopes: dict[uuid.UUID, dict[str, Any]] | None = None
     rejected: dict[uuid.UUID, str] = Field(default_factory=dict)
     revision: int = 0
-    organizations: list[str] = Field(default_factory=list)
-    properties: dict[str, str] = Field(default_factory=dict)
+    properties: dict[str, list[str]] = Field(default_factory=dict)
 
     @property
     def effective_tenant_id(self) -> uuid.UUID:

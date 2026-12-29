@@ -9,9 +9,10 @@ import uuid
 from pathlib import Path
 
 from app.core.config import Settings
+from app.db.models import DEFAULT_TENANT_ID
 from app.db.models.audit import LLMEgressAudit, QueryTrace, QueryTraceStep
-from app.db.models.governance import CLSPolicy, RLSPolicy
 from app.db.models.semantic import Dataset, Domain
+from tests.access_helpers import grant_dataset_policy
 from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -69,35 +70,28 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
         name="销售明细沙箱",
         source_schema=schema_name,
         source_table=table_name,
+        columns_json=[
+            {"name": "id"},
+            {"name": "city"},
+            {"name": "region"},
+            {"name": "amount"},
+            {"name": "phone"},
+            {"name": "secret_note"},
+        ],
     )
     db_session.add(dataset)
     await db_session.flush()
 
-    db_session.add_all(
-        [
-            RLSPolicy(
-                dataset_id=dataset.id,
-                name="region_east_rls",
-                subject_type="all",
-                predicate_json={"column": "region", "op": "in", "attr_key": "region"},
-                is_active=True,
-            ),
-            CLSPolicy(
-                dataset_id=dataset.id,
-                column_name="phone",
-                subject_type="all",
-                action="mask_partial",
-                mask_config_json={"prefix": 3, "suffix": 4},
-                is_active=True,
-            ),
-            CLSPolicy(
-                dataset_id=dataset.id,
-                column_name="secret_note",
-                subject_type="all",
-                action="deny",
-                is_active=True,
-            ),
-        ]
+    await grant_dataset_policy(
+        db_session,
+        tenant_id=DEFAULT_TENANT_ID,
+        role_name="viewer",
+        dataset=dataset,
+        mode="by_attributes",
+        filters=[("region", "region")],
+        column_overrides={"phone": "mask_partial", "secret_note": "deny"},
+        attributes={"region": ["east", "west"]},
+        member_values={seeded_users["viewer"]["id"]: {"region": ["east"]}},
     )
     await db_session.commit()
 
@@ -274,10 +268,10 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
     v_forbidden = await client.get(f"/api/v1/audit/traces/{admin_trace.id}", headers=viewer_headers)
     assert v_forbidden.status_code == 403
 
-    # Developers see only their own traces, with SQL diffs and secrets redacted.
+    # Tenant admin (with governance:manage + trace:view_dev) sees all tenant traces with redacted secrets.
     a_list = await client.get("/api/v1/audit/traces", headers=admin_headers)
     assert a_list.status_code == 200
-    assert a_list.json()["total"] == 1
+    assert a_list.json()["total"] == 3
 
     a_detail = await client.get(f"/api/v1/audit/traces/{admin_trace.id}", headers=admin_headers)
     assert a_detail.status_code == 200
@@ -296,9 +290,9 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
     assert body["repair_history"][1]["stage"] == "repair"
     assert body["repair_history"][1]["succeeded"] is True
 
-    # Even developer access cannot cross ownership
+    # Tenant admin with governance:manage + trace:view_dev can audit viewer traces inside same tenant.
     a_prev_detail = await client.get(f"/api/v1/audit/traces/{trace_id}", headers=admin_headers)
-    assert a_prev_detail.status_code == 403
+    assert a_prev_detail.status_code == 200
 
     # Explorer rejects excessive offset instead of silently clamping
     over_off = await client.post(
@@ -438,6 +432,14 @@ async def test_schemaless_dataset_requires_unique_physical_object(
         source_schema=None,
     )
     db_session.add(registration)
+    await db_session.flush()
+    await grant_dataset_policy(
+        db_session,
+        tenant_id=DEFAULT_TENANT_ID,
+        role_name="viewer",
+        dataset=registration,
+        mode="all_rows",
+    )
     await db_session.commit()
 
     explorer = f"/api/v1/datasources/{source.id}/explorer"
@@ -473,7 +475,6 @@ async def test_explorer_rls_preserves_exact_pg_dual_case_column(
     from unittest.mock import AsyncMock, patch
 
     from app.db.models.datasources import DataSource
-    from app.db.models.governance import RLSPolicy
     from app.modules.datasources.connectors.base import ColumnMeta, QueryResult, TableMeta
     from app.modules.datasources.service import encrypt_credentials
 
@@ -499,27 +500,22 @@ async def test_explorer_rls_preserves_exact_pg_dual_case_column(
         name="Dual Case Orders",
         source_schema="public",
         source_table="orders",
+        columns_json=[{"name": "id"}, {"name": "region"}, {"name": "Region"}],
         is_active=True,
     )
     db_session.add_all([ds, dataset])
     await db_session.flush()
-    db_session.add_all(
-        [
-            RLSPolicy(
-                dataset_id=dataset.id,
-                name="unquoted_lower_region",
-                subject_type="all",
-                predicate_json={"column": "region", "op": "eq", "attr_key": "region"},
-                priority=1,
-            ),
-            RLSPolicy(
-                dataset_id=dataset.id,
-                name="quoted_upper_region",
-                subject_type="all",
-                predicate_json={"column": '"Region"', "op": "eq", "value": "west"},
-                priority=2,
-            ),
-        ]
+    await grant_dataset_policy(
+        db_session,
+        tenant_id=DEFAULT_TENANT_ID,
+        role_name="viewer",
+        dataset=dataset,
+        mode="by_attributes",
+        filters=[("region", "region"), ("Region", "region_upper")],
+        attributes={"region": ["east", "west"], "region_upper": ["east", "west"]},
+        member_values={
+            seeded_users["viewer"]["id"]: {"region": ["east"], "region_upper": ["west"]}
+        },
     )
     await db_session.commit()
 
@@ -565,8 +561,8 @@ async def test_explorer_rls_preserves_exact_pg_dual_case_column(
     assert resp.status_code == 200
     assert len(captured_sqls) == 1
     executed = captured_sqls[0]
-    assert "\"orders\".region IN ('east')" in executed
-    assert '"orders"."Region" = \'west\'' in executed
+    assert '"orders"."region" IN (\'east\')' in executed
+    assert '"orders"."Region" IN (\'west\')' in executed
     # Must NOT have expanded unquoted 'region' into quoted "Region"='east'
     assert "\"Region\" IN ('east')" not in executed
     assert "\"Region\" = 'east'" not in executed

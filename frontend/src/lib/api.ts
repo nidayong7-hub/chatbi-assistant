@@ -106,6 +106,7 @@ import type {
   Track1MetricKey,
   Track1RangeKey,
   UpdateTenantPayload,
+  UploadedFileItem,
   UserProfile,
   YamlExportJsonResponse,
   YamlImportSummary,
@@ -2175,7 +2176,46 @@ export const api = {
     };
   },
 
-  // --- File Uploads (/api/v1/files/upload) ---
+  // --- File Uploads (/api/v1/files) ---
+  async listUploadedFiles(signal?: AbortSignal): Promise<UploadedFileItem[]> {
+    if (!USE_MOCK) {
+      const data = await apiFetch<
+        UploadedFileItem[] | { items: UploadedFileItem[] }
+      >("/files", { signal });
+      return Array.isArray(data) ? data : data.items ?? [];
+    }
+    return [
+      {
+        id: "mock-file-q4",
+        original_filename: "upload_q4_sales.csv",
+        file_ext: ".csv",
+        schema_name: "sandbox_u1024",
+        table_name: "upload_q4_sales",
+        datasource_id: "ds5",
+        size_bytes: 184320,
+        row_count: 2348,
+        ttl_hours: 24,
+        expires_at: null,
+        status: "ready",
+        created_at: "2025-12-25T10:00:00+08:00",
+      },
+    ];
+  },
+
+  async deleteUploadedFile(
+    fileId: string,
+    signal?: AbortSignal
+  ): Promise<{ ok: boolean; id: string }> {
+    if (!USE_MOCK) {
+      return apiFetch<{ ok: boolean; id: string }>(
+        `/files/${encodeURIComponent(fileId)}`,
+        { method: "DELETE", signal }
+      );
+    }
+    await delay(200);
+    return { ok: true, id: fileId };
+  },
+
   async uploadDataFile(
     file: File,
     ttlScope: "session" | "team"

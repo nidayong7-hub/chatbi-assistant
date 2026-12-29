@@ -882,6 +882,24 @@ export interface FileUploadResponse {
   columns?: ExcelSchemaColumn[];
   sample_rows?: string[][];
   ttl_hours?: number;
+  expires_at?: string;
+  datasource_id?: string | null;
+  skipped_rows?: number;
+}
+
+export interface UploadedFileItem {
+  id: string;
+  original_filename: string;
+  file_ext: string;
+  schema_name?: string | null;
+  table_name?: string | null;
+  datasource_id?: string | null;
+  size_bytes: number;
+  row_count?: number | null;
+  ttl_hours: number;
+  expires_at?: string | null;
+  status: string;
+  created_at: string;
 }
 
 // --- Semantic Layer v1.3 (4 Tabs) ---

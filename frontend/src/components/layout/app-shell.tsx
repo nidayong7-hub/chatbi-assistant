@@ -9,14 +9,11 @@ import {
   BookOpen,
   Building2,
   Database,
-  FileSpreadsheet,
   LayoutDashboard,
   Loader2,
   Lock,
-  LogIn,
-  LogOut,
   MessageSquare,
-  Shield,
+  ShieldOff,
   Table2,
   Users,
   Zap,
@@ -30,16 +27,31 @@ import {
   MetricQuickPopover,
 } from "@/components/shared/metric-quick-popover";
 import { USE_MOCK } from "@/lib/api";
-import { isAdminUser, isSuperAdminUser, isViewerOnlyUser } from "@/lib/authz";
+import { isAdminUser, isSuperAdminUser } from "@/lib/authz";
+import {
+  canAccessRoute,
+  getAccessibleNavItems,
+  getVisibleNavGroups,
+  type NavIconKey,
+  type NavItemConfig,
+} from "@/lib/navigation";
 import { cn } from "@/lib/utils";
 
-interface NavItem {
-  href: string;
-  label: string;
-  icon: React.ComponentType<{ className?: string }>;
-  badge?: string;
-  count?: number;
-}
+const NAV_ICON_MAP: Record<
+  NavIconKey,
+  React.ComponentType<{ className?: string }>
+> = {
+  chat: MessageSquare,
+  dashboard: LayoutDashboard,
+  explorer: Table2,
+  datasource: Database,
+  semantic: BookOpen,
+  users: Users,
+  audit: Lock,
+  traces: Zap,
+  evaluation: Activity,
+  tenants: Building2,
+};
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -51,7 +63,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     activeTenant,
     managedTenants,
     switchActiveTenant,
-    logout,
     datasources,
     metrics,
     dimensions,
@@ -87,80 +98,30 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     );
   }
 
-  if (pathname==="/users" || pathname==="/governance") return <>{children}</>;
-  const routeOps:Record<string,string>={
-    "/":"chat:ask","/dashboards":"dashboard:read","/explorer":"explorer:read_registered",
-    "/semantic":"semantic:read","/datasources":"datasources:manage","/uploads":"files:upload",
-    "/users":"governance:manage","/governance":"governance:manage","/evaluation":"trace:view_dev",
-    "/tenants":"platform:manage_tenants"
-  };
-  const visible=(path:string)=>USE_MOCK||!!user?.capabilities?.includes(routeOps[path]);
+  const isSuperAdmin = isSuperAdminUser(user);
+  const isAdmin = isAdminUser(user);
+  const visibleGroups = getVisibleNavGroups(user);
+  const accessibleItems = getAccessibleNavItems(user);
+  const routeAllowed = canAccessRoute(user, pathname);
+
   const semanticTotal =
     metrics.length + dimensions.length + rules.length + goldenSqls.length;
   const pendingEvalCount = evalFeedbacks.filter(
     (f) => f.status === "待复核"
   ).length;
 
-  const primaryNav: NavItem[] = [
-    { href: "/", label: "智能问数", icon: MessageSquare },
-    { href: "/dashboards", label: "数据看板", icon: LayoutDashboard },
-    { href: "/explorer", label: "数据浏览", icon: Table2, badge: "NEW" },
-    {
-      href: "/uploads",
-      label: "Excel 上传",
-      icon: FileSpreadsheet,
-      count: USE_MOCK ? 2 : undefined,
-    },
-  ];
+  const getItemCount = (href: string): number | undefined => {
+    if (href === "/datasources") return datasources.length || undefined;
+    if (href === "/semantic") return semanticTotal || undefined;
+    if (href === "/evaluation") return pendingEvalCount || undefined;
+    return undefined;
+  };
 
-  const isSuperAdmin = isSuperAdminUser(user);
-  const isAdmin = isAdminUser(user);
-  const isViewerOnly = isViewerOnlyUser(user);
-
-  const governanceNav: NavItem[] = [
-    ...(!isViewerOnly
-      ? [
-          {
-            href: "/datasources",
-            label: "数据源管理",
-            icon: Database,
-            count: datasources.length || undefined,
-          },
-        ]
-      : []),
-    {
-      href: "/semantic",
-      label: isViewerOnly ? "指标口径" : "语义层管理",
-      icon: BookOpen,
-      count: semanticTotal || undefined,
-      badge: isViewerOnly ? undefined : "v1.3",
-    },
-    ...(isAdmin
-      ? [
-          { href: "/users", label: "用户与权限", icon: Users },
-          { href: "/governance", label: "变更审计", icon: Lock },
-        ]
-      : []),
-    ...(isSuperAdmin
-      ? [{ href: "/tenants", label: "租户管理", icon: Building2, badge: "SAAS" }]
-      : []),
-    ...(!isViewerOnly
-      ? [
-          {
-            href: "/evaluation",
-            label: "评测看板",
-            icon: Activity,
-            count: pendingEvalCount || undefined,
-          },
-        ]
-      : []),
-  ];
-
-  const renderLink = (item: NavItem) => {
-    if (!visible(item.href)) return null;
+  const renderLink = (item: NavItemConfig) => {
     const active =
       item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
-    const Icon = item.icon;
+    const Icon = NAV_ICON_MAP[item.icon];
+    const count = getItemCount(item.href);
     return (
       <Link
         key={item.href}
@@ -175,7 +136,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       >
         <Icon className="h-4 w-4 shrink-0" />
         <span className="hidden truncate md:inline">{item.label}</span>
-        {item.count !== undefined && (
+        {count !== undefined && (
           <span
             className={cn(
               "ml-auto hidden rounded-full px-1.5 text-[10.5px] leading-[18px] tabular md:inline",
@@ -184,39 +145,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 : "bg-cb-surface-2 text-cb-text-3"
             )}
           >
-            {item.count}
-          </span>
-        )}
-        {item.badge && (
-          <span
-            className={cn(
-              "hidden rounded px-1 text-[10px] font-bold leading-4 md:inline",
-              item.count === undefined && "ml-auto",
-              "bg-blue-100 text-cb-primary"
-            )}
-          >
-            {item.badge}
+            {count}
           </span>
         )}
       </Link>
     );
   };
 
-  const handleLogoutOrSwitch = async () => {
-    if (!USE_MOCK) {
-      const shouldRedirect = await logout();
-      // Skip redirect if a newer login superseded this logout
-      if (shouldRedirect) {
-        router.replace("/login");
-      }
-    } else {
-      router.push("/login");
-    }
-  };
-
   return (
     <div className="flex h-screen min-h-[640px] flex-col overflow-hidden bg-cb-bg">
-      {/* Top global security bar (52px) */}
+      {/* Top global bar (52px) */}
       <header className="z-20 flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-cb-border bg-cb-surface px-4">
         <div className="flex min-w-0 items-center gap-2.5">
           <Link
@@ -237,15 +175,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </svg>
             </span>
             <span>智问 BI</span>
-            <span className="rounded border border-cb-primary-border bg-cb-primary-soft px-1.5 py-[1px] text-[11px] font-semibold text-cb-primary">
-              {USE_MOCK ? "v1.4 演示" : "LIVE API"}
-            </span>
           </Link>
-          <div className="hidden h-[18px] w-px bg-cb-border sm:block" />
-          <span className="hidden items-center gap-1.5 whitespace-nowrap rounded-full border border-cb-indigo-border bg-cb-indigo-bg px-2.5 py-[3px] text-[12px] font-medium text-cb-indigo sm:inline-flex">
-            <Shield className="h-3.5 w-3.5" />
-            私有化部署 · 明细不出网 · AST 安全网关
-          </span>
         </div>
 
         <div className="flex items-center gap-2">
@@ -360,41 +290,23 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       )}
 
-      {/* Main body: Left Nav Rail (176px -> 64px) + Workspace */}
+      {/* Main body: Left Nav Rail (184px -> 64px) + Workspace */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <nav
           aria-label="主导航"
-          className="flex w-16 shrink-0 flex-col justify-between border-r border-cb-border bg-cb-surface px-1.5 py-3 md:w-[176px] md:px-2.5"
+          className="flex w-16 shrink-0 flex-col overflow-y-auto border-r border-cb-border bg-cb-surface px-1.5 py-3 md:w-[184px] md:px-2.5"
         >
-          <div>
-            <div className="hidden px-2.5 pb-1 pt-1.5 text-[11px] font-semibold tracking-wider text-cb-text-4 md:block">
-              分析工作台
-            </div>
-            {primaryNav.map(renderLink)}
-
-            <div className="mt-3 hidden px-2.5 pb-1 pt-1.5 text-[11px] font-semibold tracking-wider text-cb-text-4 md:block">
-              数据与治理
-            </div>
-            <div className="mt-2 md:mt-0">{governanceNav.map(renderLink)}</div>
-          </div>
-
-          <div className="border-t border-cb-border pt-2.5">
-            <button
-              type="button"
-              onClick={handleLogoutOrSwitch}
-              title={USE_MOCK ? "切换登录页" : "退出登录"}
-              className="flex w-full items-center justify-center gap-2 rounded-lg px-2 py-2 text-[13px] font-medium text-cb-text-2 hover:bg-cb-surface-2 hover:text-cb-text md:justify-start md:px-2.5"
-            >
-              {USE_MOCK ? (
-                <LogIn className="h-4 w-4 shrink-0" />
-              ) : (
-                <LogOut className="h-4 w-4 shrink-0" />
+          {visibleGroups.map((group, idx) => (
+            <div key={group.id} className={cn(idx > 0 && "mt-3")}>
+              <div className="hidden px-2.5 pb-1 pt-1 text-[11px] font-semibold tracking-wider text-cb-text-4 md:block">
+                {group.label}
+              </div>
+              {idx > 0 && (
+                <div className="mx-2 my-2 border-t border-cb-border md:hidden" />
               )}
-              <span className="hidden md:inline">
-                {USE_MOCK ? "切换登录页" : "退出登录"}
-              </span>
-            </button>
-          </div>
+              {group.items.map(renderLink)}
+            </div>
+          ))}
         </nav>
 
         <main
@@ -405,10 +317,39 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           }
           className="flex min-w-0 flex-1 flex-col overflow-hidden"
         >
-          {visible(pathname)?<React.Fragment key={user?.access_revision}>{children}</React.Fragment>:
-            <div className="m-auto text-center"><h2 className="mb-4 text-xl font-semibold">{isAdmin?"系统管理":"当前账号没有此菜单权限"}</h2>
-            <div className="flex flex-wrap gap-2">{[...primaryNav,...governanceNav].map(renderLink)}</div>
-            <p className="mt-4 text-sm text-slate-500">{isAdmin?"管理身份不自动获得业务数据访问权限。":"请在个人中心查看已授权范围。"}</p></div>}
+          {routeAllowed ? (
+            <React.Fragment key={user?.access_revision}>{children}</React.Fragment>
+          ) : (
+            <div className="flex flex-1 items-center justify-center p-6">
+              <div className="w-full max-w-[460px] rounded-2xl border border-cb-border bg-cb-surface p-8 text-center shadow-cb-sm">
+                <div className="mx-auto mb-3 grid h-12 w-12 place-items-center rounded-full bg-rose-50 text-rose-600">
+                  <ShieldOff className="h-6 w-6" />
+                </div>
+                <div className="mb-1 font-mono text-[12px] font-semibold text-rose-600">
+                  403 Forbidden
+                </div>
+                <h2 className="text-[18px] font-bold text-cb-text">
+                  {isAdmin && (pathname === "/" || pathname === "/dashboards" || pathname === "/explorer")
+                    ? "当前管理账号无业务数据访问权限"
+                    : "无权访问此页面"}
+                </h2>
+                <p className="mt-2 text-[13px] leading-relaxed text-cb-text-3">
+                  {isAdmin && (pathname === "/" || pathname === "/dashboards" || pathname === "/explorer")
+                    ? "管理身份不自动获得业务数据访问权限，请通过下方已授权入口进入对应模块。"
+                    : `当前账号（${user?.display_name ?? "未登录"}，角色：${(user?.roles ?? []).join(", ") || "无"}）没有访问该页面的权限，请在个人菜单查看已授权范围。`}
+                </p>
+                {accessibleItems.length > 0 && (
+                  <div className="mt-5 flex flex-wrap justify-center gap-2">
+                    {accessibleItems.map((item) => (
+                      <Button key={item.href} asChild variant="outline" size="sm">
+                        <Link href={item.href}>{item.label}</Link>
+                      </Button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </main>
       </div>
 

@@ -2,19 +2,23 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   AlertTriangle,
   CheckCircle2,
+  Database,
   ExternalLink,
+  FileSpreadsheet,
   Loader2,
   Lock,
   Plus,
   Shield,
+  Trash2,
   XCircle,
   Zap,
 } from "lucide-react";
 import { useApp } from "@/components/providers/app-provider";
+import { FileUploadPanel } from "@/components/datasources/file-upload-panel";
 import { Button } from "@/components/ui/button";
 import { TrustBadge } from "@/components/shared/trust-badge";
 import {
@@ -31,11 +35,16 @@ import {
   USE_MOCK,
 } from "@/lib/api";
 import { formatSafeErrorForUser, isAdminUser } from "@/lib/authz";
+import {
+  canManageDbDatasources,
+  canUploadFiles,
+} from "@/lib/navigation";
 import { cn } from "@/lib/utils";
 import type {
   DatasourceCategory,
   DatasourceItem,
   DatasourceTestResult,
+  UploadedFileItem,
 } from "@/types/contracts";
 
 const DEFAULT_PORTS: Record<string, string> = {
@@ -45,22 +54,69 @@ const DEFAULT_PORTS: Record<string, string> = {
   StarRocks: "9030",
 };
 
-export default function DatasourcesPage() {
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "—";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function DatasourcesPageContent() {
   const router = useRouter();
-  const { user, canViewDevTrace, datasources, setDatasources, toast } =
-    useApp();
+  const searchParams = useSearchParams();
+  const {
+    user,
+    activeTenant,
+    canViewDevTrace,
+    datasources,
+    setDatasources,
+    toast,
+  } = useApp();
+
+  const canCreateDb = canManageDbDatasources(user);
+  const canUpload = canUploadFiles(user);
+
   const actionAbortRef = React.useRef<AbortController | null>(null);
   const [catFilter, setCatFilter] = React.useState<"all" | DatasourceCategory>(
-    "all"
+    () => (searchParams.get("tab") === "files" ? "file" : "all")
   );
   const [drawerOpen, setDrawerOpen] = React.useState(false);
+  const [createKind, setCreateKind] = React.useState<"db" | "file">(() =>
+    searchParams.get("create") === "file" || (!canCreateDb && canUpload)
+      ? "file"
+      : "db"
+  );
 
-  // LIVE fetch state
+  // Sync URL query params (?tab=files, ?create=file)
+  React.useEffect(() => {
+    const tabParam = searchParams.get("tab");
+    const createParam = searchParams.get("create");
+    if (tabParam === "files") {
+      setCatFilter("file");
+    }
+    if (createParam === "file" && canUpload) {
+      setCreateKind("file");
+      setDrawerOpen(true);
+    }
+  }, [canUpload, searchParams]);
+
+  // LIVE fetch state for datasources
   const [loading, setLoading] = React.useState(!USE_MOCK);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [backendUnavailable, setBackendUnavailable] = React.useState(false);
+  const [reloadTick, setReloadTick] = React.useState(0);
 
-  // New datasource form
+  // Uploaded Excel / CSV files state
+  const [uploadedFiles, setUploadedFiles] = React.useState<UploadedFileItem[]>(
+    []
+  );
+  const [filesLoading, setFilesLoading] = React.useState(false);
+  const [filesError, setFilesError] = React.useState<string | null>(null);
+  const [deletingFileId, setDeletingFileId] = React.useState<string | null>(
+    null
+  );
+
+  // New DB datasource form
   const [dsType, setDsType] = React.useState("PostgreSQL");
   const [dsName, setDsName] = React.useState(
     USE_MOCK ? "华东供应链分析库（只读）" : ""
@@ -101,7 +157,7 @@ export default function DatasourcesPage() {
     testResult?.is_read_only_verified === true &&
     verifiedFingerprint === formFingerprint;
 
-  // Clear stale datasources and abort in-flight actions whenever account identity changes or unmounts
+  // Load datasources & abort in-flight actions whenever identity/tenant changes
   React.useEffect(() => {
     actionAbortRef.current?.abort();
     const controller = new AbortController();
@@ -139,7 +195,6 @@ export default function DatasourcesPage() {
         ) {
           return;
         }
-        // Ensure zero residual datasources from any previous account on 403/error
         setDatasources([]);
         if (isEndpointUnavailable(err)) {
           setBackendUnavailable(true);
@@ -159,7 +214,50 @@ export default function DatasourcesPage() {
       cancelled = true;
       controller.abort();
     };
-  }, [canViewDevTrace, setDatasources, user?.id]);
+  }, [activeTenant?.id, canViewDevTrace, reloadTick, setDatasources, user?.id]);
+
+  // Load uploaded Excel/CSV files when caller holds files:upload
+  React.useEffect(() => {
+    if (!canUpload) {
+      setUploadedFiles([]);
+      setFilesError(null);
+      setFilesLoading(false);
+      return;
+    }
+    let cancelled = false;
+    const reqEpoch = getSessionEpoch();
+    const controller = new AbortController();
+    setFilesLoading(true);
+    setFilesError(null);
+    api
+      .listUploadedFiles(controller.signal)
+      .then((items) => {
+        if (cancelled || reqEpoch !== getSessionEpoch()) return;
+        setUploadedFiles(items);
+      })
+      .catch((err) => {
+        if (cancelled || reqEpoch !== getSessionEpoch() || isAbortError(err)) {
+          return;
+        }
+        setUploadedFiles([]);
+        setFilesError(
+          formatSafeErrorForUser(
+            err,
+            canViewDevTrace,
+            "加载已上传文件列表失败，请稍后重试。"
+          )
+        );
+      })
+      .finally(() => {
+        if (!cancelled && reqEpoch === getSessionEpoch()) {
+          setFilesLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [activeTenant?.id, canUpload, canViewDevTrace, reloadTick, user?.id]);
 
   const invalidateVerification = () => {
     setTestResult(null);
@@ -172,6 +270,8 @@ export default function DatasourcesPage() {
   }, [catFilter, datasources]);
 
   const onlineCount = datasources.filter((d) => d.phase === "一期").length;
+  const showUploadedFilesSection =
+    catFilter === "all" || catFilter === "file";
 
   const buildPayload = () => ({
     name: dsName.trim(),
@@ -258,7 +358,6 @@ export default function DatasourcesPage() {
       ) {
         return;
       }
-      // NEVER fake save success in local state on backend failure
       setFormError(
         isEndpointUnavailable(err)
           ? "后端数据源保存端点 (/api/v1/datasources) 尚未就绪，未写入本地状态"
@@ -278,11 +377,19 @@ export default function DatasourcesPage() {
     try {
       const saved = await api.setUnmodeledQuery(ds, allowed, signal);
       if (epoch !== getSessionEpoch() || signal?.aborted) return;
-      setDatasources((items) => items.map((item) => item.id === ds.id ? saved : item));
+      setDatasources((items) =>
+        items.map((item) => (item.id === ds.id ? saved : item))
+      );
       toast(`已更新「${ds.name}」的问数权限`);
     } catch (error) {
-      if (epoch === getSessionEpoch() && !signal?.aborted && !isAbortError(error)) {
-        toast(formatSafeErrorForUser(error, canViewDevTrace, "更新问数权限失败"));
+      if (
+        epoch === getSessionEpoch() &&
+        !signal?.aborted &&
+        !isAbortError(error)
+      ) {
+        toast(
+          formatSafeErrorForUser(error, canViewDevTrace, "更新问数权限失败")
+        );
       }
     } finally {
       if (epoch === getSessionEpoch() && !signal?.aborted) setUpdatingId(null);
@@ -324,40 +431,69 @@ export default function DatasourcesPage() {
     }
   };
 
+  const handleDeleteFile = async (file: UploadedFileItem) => {
+    if (
+      !window.confirm(
+        `确认删除已上传文件「${file.original_filename}」？删除后对应的沙箱临时表也将同步停用。`
+      )
+    ) {
+      return;
+    }
+    setDeletingFileId(file.id);
+    try {
+      await api.deleteUploadedFile(file.id);
+      toast(`已删除文件「${file.original_filename}」`);
+      setReloadTick((v) => v + 1);
+    } catch (err) {
+      toast(
+        formatSafeErrorForUser(err, canViewDevTrace, "删除文件失败，请稍后重试")
+      );
+    } finally {
+      setDeletingFileId(null);
+    }
+  };
+
+  const openNewDrawer = (kind?: "db" | "file") => {
+    setFormError(null);
+    invalidateVerification();
+    setAllowUnmodeled(true);
+    const defaultKind: "db" | "file" =
+      kind ?? (canCreateDb ? "db" : "file");
+    setCreateKind(defaultKind);
+    setDrawerOpen(true);
+  };
+
   return (
     <div className="flex-1 overflow-y-auto px-5 py-5 sm:px-6">
       <div className="mx-auto max-w-[1280px]">
         <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
           <div>
             <h1 className="text-[19px] font-bold tracking-tight text-cb-text">
-              数据源管理（统一 SPI 连接器）
+              数据源
             </h1>
             <p className="mt-1 text-[13px] text-cb-text-3">
-              已连通的一期数据源支持一键进入「数据浏览」受控预览表结构与脱敏样本；凭据经 AES-256-GCM 加密托管。
+              统一管理关系型/分析型数据库连接与 Excel/CSV 文件沙箱；凭据经 AES-256-GCM 加密托管。
             </p>
           </div>
           <div className="flex gap-2">
             <Button asChild variant="outline" size="sm">
               <Link href="/explorer">进入数据浏览 ↗</Link>
             </Button>
-            <Button
-              size="sm"
-              disabled={!USE_MOCK && backendUnavailable}
-              title={
-                !USE_MOCK && backendUnavailable
-                  ? "后端数据源管理端点尚未就绪"
-                  : undefined
-              }
-              onClick={() => {
-                setFormError(null);
-                invalidateVerification();
-                setAllowUnmodeled(true);
-                setDrawerOpen(true);
-              }}
-            >
-              <Plus className="h-3.5 w-3.5" />
-              新建数据源
-            </Button>
+            {(canCreateDb || canUpload) && (
+              <Button
+                size="sm"
+                disabled={!USE_MOCK && backendUnavailable && !canUpload}
+                title={
+                  !USE_MOCK && backendUnavailable && !canUpload
+                    ? "后端数据源管理端点尚未就绪"
+                    : undefined
+                }
+                onClick={() => openNewDrawer()}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                新建数据源
+              </Button>
+            )}
           </div>
         </div>
 
@@ -384,16 +520,20 @@ export default function DatasourcesPage() {
               {onlineCount}
             </div>
             <div className="mt-0.5 text-[11.5px] font-semibold text-cb-emerald">
-              {USE_MOCK ? "● 演示数据" : onlineCount > 0 ? "● 实时连接" : "暂无接入"}
+              {USE_MOCK
+                ? "● 演示数据"
+                : onlineCount > 0
+                ? "● 实时连接"
+                : "暂无接入"}
             </div>
           </div>
           <div className="rounded-[10px] border border-cb-border bg-cb-surface p-3.5">
-            <div className="text-[12px] text-cb-text-3">二期规划（异步作业）</div>
+            <div className="text-[12px] text-cb-text-3">Excel / CSV 文件</div>
             <div className="tabular mt-1 text-[21px] font-bold text-cb-text">
-              {datasources.filter((d) => d.cat === "phase2").length}
+              {uploadedFiles.length}
             </div>
             <div className="mt-0.5 text-[11.5px] text-cb-text-3">
-              Hive / MaxCompute / Snowflake
+              DuckDB 私有沙箱
             </div>
           </div>
           <div className="rounded-[10px] border border-cb-border bg-cb-surface p-3.5">
@@ -419,9 +559,9 @@ export default function DatasourcesPage() {
         <div className="mb-3.5 inline-flex flex-wrap gap-0.5 rounded-lg border border-cb-border bg-cb-surface-2 p-[3px]">
           {[
             ["all", "全部数据源"],
-            ["oltp", "一期 · 关系型 (PG/MySQL)"],
-            ["olap", "一期 · 分析型 (CH/StarRocks)"],
-            ["file", "一期 · Excel 托管"],
+            ["oltp", "关系型 (PG/MySQL)"],
+            ["olap", "分析型 (CH/StarRocks)"],
+            ["file", "Excel / CSV 文件"],
             ["phase2", "二期 · 数仓异步作业"],
           ].map(([key, label]) => (
             <button
@@ -440,19 +580,42 @@ export default function DatasourcesPage() {
           ))}
         </div>
 
+        {/* Inline Excel/CSV Upload Workbench when on the "Excel / CSV 文件" tab */}
+        {catFilter === "file" && (
+          <div className="mb-5 rounded-[14px] border border-cb-border bg-cb-surface p-4 shadow-cb-xs">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="flex items-center gap-2 text-[15px] font-bold text-cb-text">
+                  <FileSpreadsheet className="h-4 w-4 text-cb-emerald" />
+                  上传 Excel / CSV 文件（DuckDB 沙箱）
+                </h2>
+                <p className="mt-0.5 text-[12px] text-cb-text-3">
+                  上传后自动注册为私有 DuckDB 文件数据源，可在下方列表与数据浏览中直接使用。
+                </p>
+              </div>
+            </div>
+            <FileUploadPanel
+              canUpload={canUpload}
+              onUploaded={() => setReloadTick((v) => v + 1)}
+            />
+          </div>
+        )}
+
         {loading ? (
           <div className="flex items-center justify-center gap-2 py-16 text-[13px] text-cb-text-3">
             <Loader2 className="h-4 w-4 animate-spin text-cb-primary" />
             正在查询 /api/v1/datasources...
           </div>
         ) : filtered.length === 0 ? (
-          <div className="rounded-[12px] border border-dashed border-cb-border-strong bg-cb-surface py-12 text-center text-[13px] text-cb-text-3">
-            {backendUnavailable
-              ? "后端数据源管理端点尚未落地，暂无可展示记录"
-              : loadError
-              ? "当前账号无法获取数据源列表，未展示任何缓存记录"
-              : "暂无匹配的数据源"}
-          </div>
+          catFilter === "file" ? null : (
+            <div className="rounded-[12px] border border-dashed border-cb-border-strong bg-cb-surface py-12 text-center text-[13px] text-cb-text-3">
+              {backendUnavailable
+                ? "后端数据源管理端点尚未落地，暂无可展示记录"
+                : loadError
+                ? "当前账号无法获取数据源列表，未展示任何缓存记录"
+                : "暂无匹配的数据源"}
+            </div>
+          )
         ) : (
           <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
             {filtered.map((ds) => {
@@ -496,16 +659,26 @@ export default function DatasourcesPage() {
                         <input
                           type="checkbox"
                           checked={ds.allow_unmodeled_query ?? true}
-                          disabled={updatingId !== null || (!USE_MOCK && !isAdminUser(user))}
-                          onChange={(event) => void updateAccess(ds, event.target.checked)}
+                          disabled={
+                            updatingId !== null ||
+                            (!USE_MOCK && !isAdminUser(user))
+                          }
+                          onChange={(event) =>
+                            void updateAccess(ds, event.target.checked)
+                          }
                         />
                         允许无语义层单表冷启动问数
                       </label>
-                      {!USE_MOCK && (isAdminUser(user) || user?.roles.includes("analyst")) && (
-                        <Link className="text-cb-primary hover:underline" href={`/?datasource_id=${encodeURIComponent(ds.id)}`}>
-                          去问数 →
-                        </Link>
-                      )}
+                      {!USE_MOCK &&
+                        (isAdminUser(user) ||
+                          user?.roles.includes("analyst")) && (
+                          <Link
+                            className="text-cb-primary hover:underline"
+                            href={`/?datasource_id=${encodeURIComponent(ds.id)}`}
+                          >
+                            去问数 →
+                          </Link>
+                        )}
                     </div>
                   )}
 
@@ -545,9 +718,154 @@ export default function DatasourcesPage() {
             })}
           </div>
         )}
+
+        {/* Uploaded Excel / CSV files listed beneath datasources */}
+        {showUploadedFilesSection && (
+          <section className="mt-6 rounded-[12px] border border-cb-border bg-cb-surface shadow-cb-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cb-border px-4 py-3">
+              <div className="flex items-center gap-2">
+                <FileSpreadsheet className="h-4 w-4 text-cb-emerald" />
+                <h2 className="text-[14.5px] font-bold text-cb-text">
+                  已上传的 Excel / CSV 文件
+                </h2>
+                <TrustBadge variant="slate" className="tabular">
+                  {uploadedFiles.length} 个文件
+                </TrustBadge>
+              </div>
+              {canUpload && catFilter !== "file" && (
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={() => openNewDrawer("file")}
+                >
+                  <Plus className="h-3 w-3" />
+                  上传 Excel / CSV
+                </Button>
+              )}
+            </div>
+
+            {!canUpload ? (
+              <div className="px-4 py-6 text-center text-[12.5px] text-cb-text-3">
+                当前账号缺少 <code className="font-mono">files:upload</code>{" "}
+                权限，未查询个人文件沙箱列表。
+              </div>
+            ) : filesLoading ? (
+              <div className="flex items-center justify-center gap-2 py-8 text-[12.5px] text-cb-text-3">
+                <Loader2 className="h-4 w-4 animate-spin text-cb-primary" />
+                正在加载已上传文件...
+              </div>
+            ) : filesError ? (
+              <div className="px-4 py-4 text-[12.5px] text-rose-900">
+                {filesError}
+              </div>
+            ) : uploadedFiles.length === 0 ? (
+              <div className="px-4 py-8 text-center text-[12.5px] text-cb-text-3">
+                暂无已上传的 Excel / CSV 文件，可点击「新建数据源 → Excel / CSV 文件」或切换上方「Excel / CSV 文件」标签上传。
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[720px] border-collapse text-left text-[12.5px]">
+                  <thead>
+                    <tr className="border-b border-cb-border bg-cb-bg text-cb-text-3">
+                      <th className="px-4 py-2 font-semibold">文件名 / 沙箱表</th>
+                      <th className="px-4 py-2 font-semibold">规模</th>
+                      <th className="px-4 py-2 font-semibold">有效期 (TTL)</th>
+                      <th className="px-4 py-2 font-semibold">上传时间</th>
+                      <th className="px-4 py-2 text-right font-semibold">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {uploadedFiles.map((file) => {
+                      const tableFull = file.table_name
+                        ? file.schema_name
+                          ? `${file.schema_name}.${file.table_name}`
+                          : file.table_name
+                        : "";
+                      return (
+                        <tr key={file.id} className="hover:bg-[#F8FAFF]">
+                          <td className="px-4 py-2.5">
+                            <div className="font-semibold text-cb-text">
+                              {file.original_filename}
+                            </div>
+                            {tableFull && (
+                              <div className="font-mono text-[11px] text-cb-indigo">
+                                {tableFull}
+                              </div>
+                            )}
+                          </td>
+                          <td className="tabular whitespace-nowrap px-4 py-2.5 text-cb-text-2">
+                            {file.row_count !== null &&
+                            file.row_count !== undefined
+                              ? `${file.row_count.toLocaleString("zh-CN")} 行`
+                              : "—"}{" "}
+                            · {formatFileSize(file.size_bytes)}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 text-cb-text-2">
+                            {file.ttl_hours} 小时
+                            {file.expires_at && (
+                              <div className="text-[11px] text-cb-text-4">
+                                至{" "}
+                                {new Date(file.expires_at).toLocaleString(
+                                  "zh-CN"
+                                )}
+                              </div>
+                            )}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 text-[12px] text-cb-text-3">
+                            {new Date(file.created_at).toLocaleString("zh-CN")}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              {file.datasource_id && tableFull && (
+                                <>
+                                  <Button
+                                    variant="outline"
+                                    size="xs"
+                                    onClick={() =>
+                                      router.push(
+                                        `/explorer?datasourceId=${encodeURIComponent(file.datasource_id!)}&table=${encodeURIComponent(tableFull)}`
+                                      )
+                                    }
+                                  >
+                                    浏览数据
+                                  </Button>
+                                  <Button
+                                    variant="outline"
+                                    size="xs"
+                                    onClick={() =>
+                                      router.push(
+                                        `/?domain=excel&datasource_id=${encodeURIComponent(file.datasource_id!)}&table=${encodeURIComponent(tableFull)}&q=${encodeURIComponent(`查看 ${file.original_filename} 的关键指标汇总`)}`
+                                      )
+                                    }
+                                  >
+                                    去问数
+                                  </Button>
+                                </>
+                              )}
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                disabled={deletingFileId === file.id}
+                                onClick={() => void handleDeleteFile(file)}
+                                className="text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                                删除
+                              </Button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        )}
       </div>
 
-      {/* New Datasource Drawer */}
+      {/* New Datasource Drawer (Database OR Excel/CSV File) */}
       <Sheet
         open={drawerOpen}
         onOpenChange={(open) => {
@@ -558,222 +876,294 @@ export default function DatasourcesPage() {
           }
         }}
       >
-        <SheetContent widthClass="w-[460px]" aria-describedby={undefined}>
+        <SheetContent
+          widthClass={createKind === "file" ? "w-[680px]" : "w-[480px]"}
+          aria-describedby={undefined}
+        >
           <SheetHeader>
             <SheetTitle className="text-[15px] font-semibold text-cb-text">
-              新建数据源连接（一期 SPI）
+              新建数据源
             </SheetTitle>
           </SheetHeader>
 
-          <div className="flex-1 overflow-y-auto bg-cb-surface px-[18px] py-4">
-            <div className="mb-2.5 flex items-start gap-2 rounded-lg border border-cb-amber-border bg-cb-amber-bg px-3 py-2 text-[12px] text-amber-900">
-              <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cb-amber" />
-              <div>
-                <strong>只读账号强提醒：</strong>请配置仅含{" "}
-                <code className="font-mono">SELECT</code> 权限的只读账号；保存前必须通过当前配置的连接与只读权限校验。
-              </div>
+          {/* Datasource Kind Selector */}
+          <div className="border-b border-cb-border bg-[#FAFBFD] px-[18px] py-2.5">
+            <div className="inline-flex rounded-lg border border-cb-border bg-cb-surface-2 p-[3px]">
+              <button
+                type="button"
+                disabled={!canCreateDb}
+                title={
+                  !canCreateDb
+                    ? "新建数据库连接仅限租户管理员或平台超管"
+                    : undefined
+                }
+                onClick={() => setCreateKind("db")}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-[12px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50",
+                  createKind === "db"
+                    ? "bg-cb-surface font-semibold text-cb-primary shadow-sm"
+                    : "text-cb-text-3 hover:text-cb-text"
+                )}
+              >
+                <Database className="h-3.5 w-3.5" />
+                数据库连接
+              </button>
+              <button
+                type="button"
+                onClick={() => setCreateKind("file")}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-[12px] font-medium transition",
+                  createKind === "file"
+                    ? "bg-cb-surface font-semibold text-cb-primary shadow-sm"
+                    : "text-cb-text-3 hover:text-cb-text"
+                )}
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+                Excel / CSV 文件
+              </button>
             </div>
-            <div className="mb-4 flex items-start gap-2 rounded-lg border border-cb-indigo-border bg-cb-indigo-bg px-3 py-2 text-[12px] text-indigo-950">
-              <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cb-indigo" />
-              <div>
-                <strong>AES-256-GCM 加密托管：</strong>密码加密入库，保存后前端永不回显明文。
-              </div>
+          </div>
+
+          {createKind === "file" ? (
+            <div className="flex-1 overflow-y-auto bg-cb-surface px-[18px] py-4">
+              <FileUploadPanel
+                compact
+                canUpload={canUpload}
+                onUploaded={() => {
+                  setReloadTick((v) => v + 1);
+                }}
+              />
             </div>
-
-            <div className="flex flex-col gap-3 text-[13px]">
-              <div>
-                <label className="mb-1 block text-[12.5px] font-semibold text-cb-text-2">
-                  引擎类型
-                </label>
-                <select
-                  value={dsType}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    setDsType(next);
-                    setDsPort(DEFAULT_PORTS[next] ?? "5432");
-                    invalidateVerification();
-                  }}
-                  className="w-full rounded-[7px] border border-cb-border-strong bg-cb-surface px-2.5 py-1.5 outline-none focus:border-cb-primary"
-                >
-                  <option value="PostgreSQL">PostgreSQL 14/16（一期）</option>
-                  <option value="MySQL">MySQL 8.0（一期）</option>
-                  <option value="ClickHouse">ClickHouse（一期）</option>
-                  <option value="StarRocks">StarRocks / Doris（一期）</option>
-                </select>
-              </div>
-              <div>
-                <label className="mb-1 block text-[12.5px] font-semibold text-cb-text-2">
-                  连接名称
-                </label>
-                <input
-                  value={dsName}
-                  onChange={(e) => {
-                    setDsName(e.target.value);
-                    invalidateVerification();
-                  }}
-                  className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 outline-none focus:border-cb-primary"
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="mb-1 block text-[12.5px] font-semibold text-cb-text-2">
-                    内网主机
-                  </label>
-                  <input
-                    value={dsHost}
-                    onChange={(e) => {
-                      setDsHost(e.target.value);
-                      invalidateVerification();
-                    }}
-                    className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 font-mono text-[12.5px] outline-none focus:border-cb-primary"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-[12.5px] font-semibold text-cb-text-2">
-                    端口
-                  </label>
-                  <input
-                    value={dsPort}
-                    onChange={(e) => {
-                      setDsPort(e.target.value);
-                      invalidateVerification();
-                    }}
-                    className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 font-mono text-[12.5px] outline-none focus:border-cb-primary"
-                  />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="mb-1 block text-[12.5px] font-semibold text-cb-text-2">
-                    数据库
-                  </label>
-                  <input
-                    value={dsDb}
-                    onChange={(e) => {
-                      setDsDb(e.target.value);
-                      invalidateVerification();
-                    }}
-                    className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 font-mono text-[12.5px] outline-none focus:border-cb-primary"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-[12.5px] font-semibold text-cb-text-2">
-                    只读用户名
-                  </label>
-                  <input
-                    value={dsUser}
-                    onChange={(e) => {
-                      setDsUser(e.target.value);
-                      invalidateVerification();
-                    }}
-                    className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 font-mono text-[12.5px] outline-none focus:border-cb-primary"
-                  />
-                </div>
-              </div>
-              <div>
-                <label className="mb-1 block text-[12.5px] font-semibold text-cb-text-2">
-                  密码（加密托管）
-                </label>
-                <input
-                  type="password"
-                  value={dsPassword}
-                  onChange={(e) => {
-                    setDsPassword(e.target.value);
-                    invalidateVerification();
-                  }}
-                  className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 outline-none focus:border-cb-primary"
-                />
-              </div>
-
-              <label className="flex items-center gap-2 text-[12.5px] text-cb-text-2">
-                <input
-                  type="checkbox"
-                  checked={allowUnmodeled}
-                  onChange={(event) => setAllowUnmodeled(event.target.checked)}
-                />
-                允许无语义层单表冷启动问数
-              </label>
-
-              {formError && (
-                <div className="flex items-start gap-2 rounded-lg border border-cb-rose-border bg-cb-rose-bg px-3 py-2 text-[12px] text-rose-900">
-                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-cb-rose" />
-                  <span>{formError}</span>
-                </div>
-              )}
-
-              {/* Strict 3-state connection & read-only verification display */}
-              {testResult && testResult.ok !== true && (
-                <div className="flex items-start gap-2 rounded-lg border border-cb-rose-border bg-cb-rose-bg px-3 py-2 text-[12px] text-rose-900">
-                  <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-cb-rose" />
+          ) : (
+            <>
+              <div className="flex-1 overflow-y-auto bg-cb-surface px-[18px] py-4">
+                <div className="mb-2.5 flex items-start gap-2 rounded-lg border border-cb-amber-border bg-cb-amber-bg px-3 py-2 text-[12px] text-amber-900">
+                  <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cb-amber" />
                   <div>
-                    <strong>连接失败：</strong>
-                    {canViewDevTrace && testResult.error_message
-                      ? testResult.error_message
-                      : "目标数据源无法连接或认证未通过（已阻止保存）。"}
+                    <strong>只读账号强提醒：</strong>请配置仅含{" "}
+                    <code className="font-mono">SELECT</code>{" "}
+                    权限的只读账号；保存前必须通过当前配置的连接与只读权限校验。
                   </div>
                 </div>
-              )}
+                <div className="mb-4 flex items-start gap-2 rounded-lg border border-cb-indigo-border bg-cb-indigo-bg px-3 py-2 text-[12px] text-indigo-950">
+                  <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cb-indigo" />
+                  <div>
+                    <strong>AES-256-GCM 加密托管：</strong>
+                    密码加密入库，保存后前端永不回显明文。
+                  </div>
+                </div>
 
-              {testResult &&
-                testResult.ok === true &&
-                testResult.is_read_only_verified !== true && (
-                  <div className="flex items-start gap-2 rounded-lg border border-cb-amber-border bg-cb-amber-bg px-3 py-2 text-[12px] text-amber-950">
-                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-cb-amber" />
+                <div className="flex flex-col gap-3 text-[13px]">
+                  <div>
+                    <label className="mb-1 block text-[12.5px] font-semibold text-cb-text-2">
+                      引擎类型
+                    </label>
+                    <select
+                      value={dsType}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setDsType(next);
+                        setDsPort(DEFAULT_PORTS[next] ?? "5432");
+                        invalidateVerification();
+                      }}
+                      className="w-full rounded-[7px] border border-cb-border-strong bg-cb-surface px-2.5 py-1.5 outline-none focus:border-cb-primary"
+                    >
+                      <option value="PostgreSQL">PostgreSQL 14/16</option>
+                      <option value="MySQL">MySQL 8.0</option>
+                      <option value="ClickHouse">ClickHouse</option>
+                      <option value="StarRocks">StarRocks / Doris</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[12.5px] font-semibold text-cb-text-2">
+                      连接名称
+                    </label>
+                    <input
+                      value={dsName}
+                      onChange={(e) => {
+                        setDsName(e.target.value);
+                        invalidateVerification();
+                      }}
+                      className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 outline-none focus:border-cb-primary"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
                     <div>
-                      <strong>已连接但只读未验证：</strong>
-                      {testResult.server_version
-                        ? `${testResult.server_version} · `
-                        : ""}
-                      延迟{" "}
-                      <span className="tabular font-semibold">
-                        {testResult.latency_ms}ms
-                      </span>{" "}
-                      。后端未确认该账号为只读权限，已禁止保存。
+                      <label className="mb-1 block text-[12.5px] font-semibold text-cb-text-2">
+                        内网主机
+                      </label>
+                      <input
+                        value={dsHost}
+                        onChange={(e) => {
+                          setDsHost(e.target.value);
+                          invalidateVerification();
+                        }}
+                        className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 font-mono text-[12.5px] outline-none focus:border-cb-primary"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[12.5px] font-semibold text-cb-text-2">
+                        端口
+                      </label>
+                      <input
+                        value={dsPort}
+                        onChange={(e) => {
+                          setDsPort(e.target.value);
+                          invalidateVerification();
+                        }}
+                        className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 font-mono text-[12.5px] outline-none focus:border-cb-primary"
+                      />
                     </div>
                   </div>
-                )}
-
-              {isCurrentConfigVerified && testResult && (
-                <div className="flex items-start gap-2 rounded-lg border border-cb-emerald-border bg-cb-emerald-bg px-3 py-2 text-[12px] text-emerald-950">
-                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-cb-emerald" />
-                  <div>
-                    <strong>只读校验通过：</strong>
-                    {testResult.server_version
-                      ? `${testResult.server_version} · `
-                      : ""}
-                    延迟{" "}
-                    <span className="tabular font-semibold">
-                      {testResult.latency_ms}ms
-                    </span>{" "}
-                    · 已确认只读权限，可加密保存。
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="mb-1 block text-[12.5px] font-semibold text-cb-text-2">
+                        数据库
+                      </label>
+                      <input
+                        value={dsDb}
+                        onChange={(e) => {
+                          setDsDb(e.target.value);
+                          invalidateVerification();
+                        }}
+                        className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 font-mono text-[12.5px] outline-none focus:border-cb-primary"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[12.5px] font-semibold text-cb-text-2">
+                        只读用户名
+                      </label>
+                      <input
+                        value={dsUser}
+                        onChange={(e) => {
+                          setDsUser(e.target.value);
+                          invalidateVerification();
+                        }}
+                        className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 font-mono text-[12.5px] outline-none focus:border-cb-primary"
+                      />
+                    </div>
                   </div>
-                </div>
-              )}
-            </div>
-          </div>
+                  <div>
+                    <label className="mb-1 block text-[12.5px] font-semibold text-cb-text-2">
+                      密码（加密托管）
+                    </label>
+                    <input
+                      type="password"
+                      value={dsPassword}
+                      onChange={(e) => {
+                        setDsPassword(e.target.value);
+                        invalidateVerification();
+                      }}
+                      className="w-full rounded-[7px] border border-cb-border-strong px-2.5 py-1.5 outline-none focus:border-cb-primary"
+                    />
+                  </div>
 
-          <div className="flex items-center justify-end gap-2 border-t border-cb-border bg-[#FAFBFD] px-[18px] py-3">
-            <Button
-              variant="outline"
-              disabled={testing || saving}
-              onClick={handleTest}
-            >
-              {testing ? "检测中..." : "测试连接与只读权限"}
-            </Button>
-            <Button
-              disabled={saving || testing || !isCurrentConfigVerified}
-              title={
-                !isCurrentConfigVerified
-                  ? "请先测试当前配置并通过只读权限校验后再保存"
-                  : undefined
-              }
-              onClick={handleSave}
-            >
-              {saving ? "保存中..." : "加密并保存"}
-            </Button>
-          </div>
+                  <label className="flex items-center gap-2 text-[12.5px] text-cb-text-2">
+                    <input
+                      type="checkbox"
+                      checked={allowUnmodeled}
+                      onChange={(event) =>
+                        setAllowUnmodeled(event.target.checked)
+                      }
+                    />
+                    允许无语义层单表冷启动问数
+                  </label>
+
+                  {formError && (
+                    <div className="flex items-start gap-2 rounded-lg border border-cb-rose-border bg-cb-rose-bg px-3 py-2 text-[12px] text-rose-900">
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-cb-rose" />
+                      <span>{formError}</span>
+                    </div>
+                  )}
+
+                  {testResult && testResult.ok !== true && (
+                    <div className="flex items-start gap-2 rounded-lg border border-cb-rose-border bg-cb-rose-bg px-3 py-2 text-[12px] text-rose-900">
+                      <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-cb-rose" />
+                      <div>
+                        <strong>连接失败：</strong>
+                        {canViewDevTrace && testResult.error_message
+                          ? testResult.error_message
+                          : "目标数据源无法连接或认证未通过（已阻止保存）。"}
+                      </div>
+                    </div>
+                  )}
+
+                  {testResult &&
+                    testResult.ok === true &&
+                    testResult.is_read_only_verified !== true && (
+                      <div className="flex items-start gap-2 rounded-lg border border-cb-amber-border bg-cb-amber-bg px-3 py-2 text-[12px] text-amber-950">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-cb-amber" />
+                        <div>
+                          <strong>已连接但只读未验证：</strong>
+                          {testResult.server_version
+                            ? `${testResult.server_version} · `
+                            : ""}
+                          延迟{" "}
+                          <span className="tabular font-semibold">
+                            {testResult.latency_ms}ms
+                          </span>{" "}
+                          。后端未确认该账号为只读权限，已禁止保存。
+                        </div>
+                      </div>
+                    )}
+
+                  {isCurrentConfigVerified && testResult && (
+                    <div className="flex items-start gap-2 rounded-lg border border-cb-emerald-border bg-cb-emerald-bg px-3 py-2 text-[12px] text-emerald-950">
+                      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-cb-emerald" />
+                      <div>
+                        <strong>只读校验通过：</strong>
+                        {testResult.server_version
+                          ? `${testResult.server_version} · `
+                          : ""}
+                        延迟{" "}
+                        <span className="tabular font-semibold">
+                          {testResult.latency_ms}ms
+                        </span>{" "}
+                        · 已确认只读权限，可加密保存。
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 border-t border-cb-border bg-[#FAFBFD] px-[18px] py-3">
+                <Button
+                  variant="outline"
+                  disabled={testing || saving}
+                  onClick={handleTest}
+                >
+                  {testing ? "检测中..." : "测试连接与只读权限"}
+                </Button>
+                <Button
+                  disabled={saving || testing || !isCurrentConfigVerified}
+                  title={
+                    !isCurrentConfigVerified
+                      ? "请先测试当前配置并通过只读权限校验后再保存"
+                      : undefined
+                  }
+                  onClick={handleSave}
+                >
+                  {saving ? "保存中..." : "加密并保存"}
+                </Button>
+              </div>
+            </>
+          )}
         </SheetContent>
       </Sheet>
     </div>
+  );
+}
+
+export default function DatasourcesPage() {
+  return (
+    <React.Suspense
+      fallback={
+        <div className="flex flex-1 items-center justify-center text-[13px] text-cb-text-3">
+          正在加载数据源...
+        </div>
+      }
+    >
+      <DatasourcesPageContent />
+    </React.Suspense>
   );
 }

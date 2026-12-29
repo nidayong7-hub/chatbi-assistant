@@ -14,7 +14,6 @@ import { isAdminUser } from "@/lib/authz";
 import { useApp } from "@/components/providers/app-provider";
 import {
   blank,
-  industry,
   labels,
   operations,
   opName,
@@ -22,7 +21,6 @@ import {
   changeList,
   type State,
   type Account,
-  type Template,
 } from "./model";
 import { MemberForm } from "./account";
 import { Editor } from "./policy";
@@ -152,7 +150,6 @@ export function AccessConsole({ initial = 0 }: { initial?: number }) {
   const [value, change] = useState("");
   const [parent, setParent] = useState("");
   const [query, find] = useState("");
-  const [pending, loadTemplate] = useState<Template>();
   const [busy, lock] = useState(false);
   const [error, fail] = useState("");
   const [note, notify] = useState("");
@@ -214,7 +211,6 @@ export function AccessConsole({ initial = 0 }: { initial?: number }) {
     setParent("");
     fail("");
     notify("");
-    loadTemplate(undefined);
     top.current?.scrollTo(0, 0);
   }
   function focus(a: Account, n: number) {
@@ -250,40 +246,6 @@ export function AccessConsole({ initial = 0 }: { initial?: number }) {
       top.current?.scrollTo(0, 0);
     } finally {
       lock(false);
-    }
-  }
-  async function download() {
-    try {
-      const data = await apiFetch<Template>("/access/template", {
-        signal: getSessionSignal(),
-      });
-      const url = URL.createObjectURL(
-        new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }),
-      );
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "用户与权限模板.json";
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch (e) {
-      fail(message(e));
-    }
-  }
-  async function readFile(f?: File) {
-    if (!f) return;
-    try {
-      if (f.size > 1000000) throw Error();
-      const t = JSON.parse(await f.text());
-      if (
-        t?.version !== 2 ||
-        !["roles", "attributes", "organizations", "drafts"].every((k) =>
-          Array.isArray(t[k]),
-        )
-      )
-        throw Error();
-      loadTemplate(t);
-    } catch {
-      fail("请选择小于 1 MB 的二版配置模板。");
     }
   }
   const rolePicker = (
@@ -357,45 +319,6 @@ export function AccessConsole({ initial = 0 }: { initial?: number }) {
           </nav>
         </aside>
         <main>
-          <div className="between" style={{ marginBottom: 14 }}>
-            <div className="row">
-              <small>可选模板</small>
-              <div className="seg">
-                <button
-                  className={!pending ? "on" : ""}
-                  onClick={() => loadTemplate(undefined)}
-                >
-                  空白企业
-                </button>
-                <button onClick={() => loadTemplate(industry(false))}>
-                  公安示例
-                </button>
-                <button onClick={() => loadTemplate(industry(true))}>
-                  医疗示例
-                </button>
-              </div>
-            </div>
-            <div className="row">
-              <button
-                onClick={() =>
-                  document.getElementById("access-template")?.click()
-                }
-              >
-                导入
-              </button>
-              <input
-                id="access-template"
-                hidden
-                type="file"
-                accept=".json"
-                onChange={(e) => {
-                  void readFile(e.target.files?.[0]);
-                  e.target.value = "";
-                }}
-              />
-              <button onClick={download}>导出模板</button>
-            </div>
-          </div>
           {error && (
             <div role="alert" className="notice error">
               {error}{" "}
@@ -408,34 +331,6 @@ export function AccessConsole({ initial = 0 }: { initial?: number }) {
             <div role="status" className="notice">
               {note}
             </div>
-          )}
-          {pending && (
-            <section className="card">
-              <h2>导入前确认</h2>
-              <p>
-                {pending.organizations.length} 个组织 ·{" "}
-                {pending.attributes.length} 个属性 · {pending.roles.length}{" "}
-                个角色 · {pending.drafts.length} 条待映射规则
-              </p>
-              <small>
-                仅添加配置，不导入用户、凭据或业务记录。名称冲突时整批取消，请在导入后逐项核对映射。
-              </small>
-              <div className="row space">
-                <button onClick={() => loadTemplate(undefined)}>取消</button>
-                <button
-                  className="primary"
-                  onClick={() =>
-                    save({ template: pending }, () => {
-                      selectRole(pending.roles[0]?.name ?? "");
-                      go(4);
-                    })
-                  }
-                >
-                  确认导入
-                </button>
-              </div>
-              <hr />
-            </section>
           )}
           <div className="between">
             <h1>

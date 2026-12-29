@@ -102,6 +102,11 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
     assert tree_resp.status_code == 200
     tree = tree_resp.json()
     assert len(tree["tables"]) == 1
+    # High #5: viewer receives business name + opaque dataset UUID, never physical schema/table
+    assert tree["tables"][0]["id"] == str(dataset.id)
+    assert tree["tables"][0]["schema"] == ""
+    assert tree["tables"][0]["goldenSqls"] == []
+    assert table_name not in tree_resp.text
     col_cls = {c["name"]: c["cls"] for c in tree["tables"][0]["columns"]}
     assert col_cls["phone"] == "masked"
     assert "secret_note" not in col_cls
@@ -112,7 +117,9 @@ async def test_explorer_end_to_end_with_rls_cls_and_audit_projection(
         headers=viewer_headers,
     )
     assert schema_resp.status_code == 200
-    assert schema_resp.json()["table"] == f"{schema_name}.{table_name}"
+    schema_body = schema_resp.json()
+    assert schema_body["table"] == "销售明细沙箱"
+    assert table_name not in schema_resp.text
 
     # 4. Non-existent table returns 404
     missing_resp = await client.post(

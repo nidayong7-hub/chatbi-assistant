@@ -53,9 +53,10 @@ def build_dataset_document(
     *,
     domain: Domain | None,
     restricted_cols: set[str] | None = None,
+    source_no_egress: bool = False,
     for_external: bool = False,
 ) -> EmbeddingDocument:
-    no_egress = bool(ds.no_egress or (domain.no_egress if domain else False))
+    no_egress = bool(source_no_egress or ds.no_egress or (domain.no_egress if domain else False))
     restricted = {c.casefold() for c in (restricted_cols or set())}
     if not ds.is_active or (domain is not None and not domain.is_active):
         return EmbeddingDocument(
@@ -111,10 +112,14 @@ def build_metric_document(
     *,
     ds: Dataset | None,
     domain: Domain | None,
+    source_no_egress: bool = False,
     for_external: bool = False,
 ) -> EmbeddingDocument:
     no_egress = bool(
-        m.no_egress or (ds.no_egress if ds else False) or (domain.no_egress if domain else False)
+        source_no_egress
+        or m.no_egress
+        or (ds.no_egress if ds else False)
+        or (domain.no_egress if domain else False)
     )
     domain_id = ds.domain_id if ds else uuid.UUID(int=0)
     if (
@@ -180,11 +185,16 @@ def build_dimension_document(
     *,
     ds: Dataset | None,
     domain: Domain | None,
+    restricted_cols: set[str] | None = None,
+    source_no_egress: bool = False,
     for_external: bool = False,
 ) -> EmbeddingDocument:
-    is_sensitive = bool(dim.is_sensitive)
+    col_key = dim.column_expr.strip().strip('"`').casefold()
+    is_col_restricted = col_key in {c.casefold() for c in (restricted_cols or set())}
+    is_sensitive = bool(dim.is_sensitive or is_col_restricted)
     no_egress = bool(
-        dim.no_egress
+        source_no_egress
+        or dim.no_egress
         or is_sensitive
         or (ds.no_egress if ds else False)
         or (domain.no_egress if domain else False)

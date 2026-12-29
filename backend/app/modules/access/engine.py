@@ -7,7 +7,8 @@ Multi-role merge semantics:
 - Row rules (same dataset): OR across roles; missing/empty attr yields 0 rows for THAT role
   (fail-closed); if all granting roles fail on missing attr -> empty scope (1 = 0).
 - Column rules (same dataset): strictest wins (deny > mask_partial > allow); unclassified
-  or newly added columns default to deny without invalidating existing column rules.
+  or newly added columns default to deny for ALL tiers (including admin) without invalidating
+  existing column rules.
 """
 
 from __future__ import annotations
@@ -15,10 +16,22 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import AccessState, Dataset, DataSource, Domain, Tenant, User
+from app.db.base import utc_now
+from app.db.models import (
+    AccessChange,
+    AccessState,
+    Dataset,
+    DataSource,
+    Domain,
+    RefreshToken,
+    Role,
+    Tenant,
+    User,
+    UserRole,
+)
 from app.modules.access.models import Config, Membership, RoleDef, Tier
 from app.modules.query_guard.contracts import CLSRule, RLSPredicateRule, UserSecurityContext
 
@@ -91,8 +104,15 @@ def merged_capabilities(
     *,
     is_delegated_super_admin: bool = False,
 ) -> tuple[Tier | None, bool, list[str]]:
-    """Merge tier (highest), can_export (OR), and operation list across all roles."""
+    """Merge tier (highest), can_export (OR), and operation list across all roles.
+
+    When a platform super_admin acts in a delegated tenant via X-Tenant-Id, ALL home-tenant
+    business roles are ignored: only platform:manage_tenants + governance:manage are granted.
+    """
     is_super = "super_admin" in roles
+    if is_super and is_delegated_super_admin:
+        return None, False, sorted({*SUPER_ADMIN_OPS, "governance:manage"})
+
     tenant_tiers: list[RoleDef] = []
     for r in roles:
         rdef = role_def(cfg, r)
@@ -101,10 +121,7 @@ def merged_capabilities(
 
     if not tenant_tiers:
         if is_super:
-            caps = list(SUPER_ADMIN_OPS)
-            if is_delegated_super_admin:
-                caps.append("governance:manage")
-            return None, False, sorted(set(caps))
+            return None, False, list(SUPER_ADMIN_OPS)
         return None, False, []
 
     best_tier: Tier = max((rd.tier for rd in tenant_tiers), key=lambda t: TIER_ORDER[t])
@@ -114,8 +131,6 @@ def merged_capabilities(
         ops.add("results:export")
     if is_super:
         ops.update(SUPER_ADMIN_OPS)
-        if is_delegated_super_admin:
-            ops.add("governance:manage")
     return best_tier, can_export, sorted(ops)
 
 
@@ -131,6 +146,22 @@ def _normalize_attr_values(raw: Any) -> list[str]:
     return []
 
 
+def classified_columns_for(ds: Dataset, cfg: Config) -> set[str] | None:
+    """Return casefolded set of explicitly classified columns for ds, or None if uninitialized.
+
+    Once a dataset has an explicit inventory in ``cfg.dataset_classified`` OR has any policy
+    recorded against it, any column NOT in that set is treated as unclassified -> ``deny``
+    across ALL tiers including ``admin``.
+    """
+    key = str(ds.id)
+    if key in cfg.dataset_classified:
+        return {c.casefold() for c in cfg.dataset_classified[key]}
+    policies = [p for p in cfg.policies if p.dataset == ds.id]
+    if policies:
+        return {c.casefold() for p in policies for c in p.columns}
+    return None
+
+
 def decision(
     ds: Dataset,
     cfg: Config,
@@ -144,7 +175,8 @@ def decision(
     policies = [p for p in cfg.policies if p.role in roles and p.dataset == ds.id]
     policy_roles = {p.role for p in policies}
 
-    # Admin-tier roles without an explicit policy on this dataset grant default all_rows + allow.
+    # Admin-tier roles without an explicit policy on this dataset grant default all_rows,
+    # while STILL denying any newly added/unclassified column when an inventory exists.
     admin_default_roles = [
         r
         for r in roles
@@ -156,6 +188,7 @@ def decision(
     if not policies and not admin_default_roles:
         return {"reason": "未获得数据集授权"}
 
+    classified_set = classified_columns_for(ds, cfg)
     grants: list[dict[str, Any]] = []
     valid_groups: list[list[dict[str, Any]]] = []
     unrestricted = False
@@ -163,6 +196,14 @@ def decision(
 
     for r in admin_default_roles:
         unrestricted = True
+        admin_cols = {
+            col: (
+                "allow"
+                if (classified_set is None or col.casefold() in classified_set)
+                else "deny"
+            )
+            for col in ds_fields
+        }
         grants.append(
             {
                 "role": r,
@@ -170,7 +211,7 @@ def decision(
                 "terms": [],
                 "missing_attrs": [],
                 "default_allow": True,
-                "columns": {col: "allow" for col in ds_fields},
+                "columns": admin_cols,
             }
         )
 
@@ -239,17 +280,25 @@ def decision(
         effective_groups = []
 
     # Strictest CLS merge across ALL granting roles (deny > mask_partial > allow).
-    # Columns absent from an explicit policy default to "deny" (unclassified / schema drift).
+    # Columns absent from classified inventory or an explicit policy default to "deny".
     all_cols = list(dict.fromkeys([*ds_fields, *(c for g in grants for c in g["columns"])]))
     effective_columns: dict[str, str] = {}
     unclassified_columns: list[str] = []
     for col in ds_fields:
-        if any(not g["default_allow"] and col not in g["columns"] for g in grants):
+        is_unclassified = (
+            classified_set is not None and col.casefold() not in classified_set
+        ) or any(not g["default_allow"] and col not in g["columns"] for g in grants)
+        if is_unclassified:
             unclassified_columns.append(col)
     for col in all_cols:
-        levels = [
-            "allow" if g["default_allow"] else g["columns"].get(col, "deny") for g in grants
-        ]
+        levels: list[str] = []
+        for g in grants:
+            if classified_set is not None and col.casefold() not in classified_set:
+                levels.append("deny")
+            elif g["default_allow"]:
+                levels.append(g["columns"].get(col, "deny"))
+            else:
+                levels.append(g["columns"].get(col, "deny"))
         effective_columns[col] = max(levels, key=lambda lv: CLS_SEVERITY.get(lv, 2))
 
     return {
@@ -305,11 +354,7 @@ async def restricted_columns_by_dataset(
     tenant_id: UUID | None,
     dataset_ids: list[UUID] | None = None,
 ) -> dict[UUID, set[str]]:
-    """Return lowercase column names restricted (non-allow or unclassified) by any policy.
-
-    Used by table catalog sync, embedding indexer, and LLM table selector so sensitive or
-    unclassified columns are never leaked into external/embedding surfaces.
-    """
+    """Return lowercase column names restricted (non-allow or unclassified) by any policy."""
     state_stmt = select(AccessState)
     ds_stmt = select(Dataset)
     if tenant_id is not None:
@@ -329,12 +374,15 @@ async def restricted_columns_by_dataset(
         if cfg is None:
             continue
         policies = [p for p in cfg.policies if p.dataset == ds.id]
-        if not policies:
+        classified_set = classified_columns_for(ds, cfg)
+        if not policies and classified_set is None:
             continue
-        ds_cols = [
-            str(c["name"]) for c in (ds.columns_json or []) if isinstance(c, dict) and c.get("name")
-        ]
+        ds_cols = fields(ds)
         bad: set[str] = set()
+        if classified_set is not None:
+            for col in ds_cols:
+                if col.casefold() not in classified_set:
+                    bad.add(col.casefold())
         for p in policies:
             for col in ds_cols:
                 if p.columns.get(col, "deny") != "allow":
@@ -345,6 +393,95 @@ async def restricted_columns_by_dataset(
         if bad:
             restricted[ds.id] = bad
     return restricted
+
+
+async def invalidate_dataset_policies(
+    db: AsyncSession,
+    *,
+    tenant_id: UUID,
+    dataset_id: UUID,
+    actor: str,
+    reason: str = "物理绑定变更·重置授权",
+) -> None:
+    """Pause/clear old policies & classified columns when a dataset's physical binding changes."""
+    state = await db.scalar(
+        select(AccessState)
+        .where(AccessState.tenant_id == tenant_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if state is None:
+        state = AccessState(tenant_id=tenant_id, revision=0, config={})
+        db.add(state)
+    cfg = Config.model_validate(state.config or {})
+    affected_roles = {p.role for p in cfg.policies if p.dataset == dataset_id}
+    cfg.policies = [p for p in cfg.policies if p.dataset != dataset_id]
+    # Explicit empty list forces ALL columns (even for admin) to default to "deny" until reviewed.
+    cfg.dataset_classified[str(dataset_id)] = []
+    state.config = cfg.model_dump(mode="json")
+    state.revision += 1
+    db.add(
+        AccessChange(
+            tenant_id=tenant_id,
+            revision=state.revision,
+            actor=actor,
+            action=reason,
+            target=str(dataset_id),
+        )
+    )
+    if affected_roles:
+        role_ids = list(
+            await db.scalars(
+                select(Role.id).where(
+                    Role.tenant_id == tenant_id,
+                    Role.scope == "tenant",
+                    Role.name.in_(affected_roles),
+                )
+            )
+        )
+        if role_ids:
+            user_ids = (
+                select(UserRole.user_id)
+                .join(User, User.id == UserRole.user_id)
+                .where(User.tenant_id == tenant_id, UserRole.role_id.in_(role_ids))
+            )
+            await db.execute(
+                update(RefreshToken)
+                .where(
+                    RefreshToken.tenant_id == tenant_id,
+                    RefreshToken.user_id.in_(user_ids),
+                    RefreshToken.revoked_at.is_(None),
+                )
+                .values(revoked_at=utc_now())
+            )
+    await db.flush()
+
+
+async def register_dataset_classified_columns(
+    db: AsyncSession,
+    *,
+    tenant_id: UUID,
+    dataset_id: UUID,
+    column_names: list[str],
+) -> None:
+    """Initialize baseline classified columns so later schema-drift additions default deny."""
+    state = await db.scalar(
+        select(AccessState)
+        .where(AccessState.tenant_id == tenant_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if state is None:
+        state = AccessState(tenant_id=tenant_id, revision=0, config={})
+        db.add(state)
+    cfg = Config.model_validate(state.config or {})
+    if str(dataset_id) not in cfg.dataset_classified:
+        cfg.dataset_classified[str(dataset_id)] = sorted(
+            {c.strip() for c in column_names if c and c.strip()}
+        )
+        state.config = cfg.model_dump(mode="json")
+        state.revision += 1
+        await db.flush()
 
 
 async def sync_member_attributes(
@@ -377,8 +514,6 @@ async def sync_member_attributes(
     cfg.members[str(user_id)] = Membership(values=cleaned)
     state.config = cfg.model_dump(mode="json")
     state.revision += 1
-    from app.db.models import AccessChange
-
     db.add(
         AccessChange(
             tenant_id=tenant_id,
@@ -412,10 +547,15 @@ async def build_context(
     cfg = Config.model_validate(state.config if state else {})
     member = cfg.members.get(str(user.id)) or Membership()
 
+    # Delegated super_admin is strictly stripped of all home-tenant business roles.
+    effective_roles = (
+        ["super_admin"] if (is_delegated and "super_admin" in roles) else list(roles)
+    )
+
     best_tier, can_export, caps = merged_capabilities(
         cfg,
-        roles,
-        is_delegated_super_admin=("super_admin" in roles and is_delegated),
+        effective_roles,
+        is_delegated_super_admin=("super_admin" in effective_roles and is_delegated),
     )
     has_admin_tier = best_tier == "admin"
 
@@ -424,7 +564,7 @@ async def build_context(
     rejected: dict[UUID, str] = {}
 
     if DATA_OPS.intersection(caps):
-        policy_ds_ids = {p.dataset for p in cfg.policies if p.role in roles}
+        policy_ds_ids = {p.dataset for p in cfg.policies if p.role in effective_roles}
         stmt = (
             select(Dataset, DataSource)
             .join(Domain, Dataset.domain_id == Domain.id)
@@ -449,7 +589,7 @@ async def build_context(
             owner = (source.connection_meta_json or {}).get("owner_id")
             if (owner or source.engine_type.lower() == "duckdb") and str(owner) != str(user.id):
                 continue
-            result = decision(ds, cfg, member, roles, has_admin_tier=has_admin_tier)
+            result = decision(ds, cfg, member, effective_roles, has_admin_tier=has_admin_tier)
             if "reason" in result:
                 rejected[ds.id] = result["reason"]
                 continue
@@ -469,7 +609,7 @@ async def build_context(
         multi_tenant_enabled=tenant_count > 1,
         username=user.username,
         email=user.email,
-        roles=roles,
+        roles=effective_roles,
         tier=best_tier,
         can_export=can_export,
         attributes_json=dict(member.values),

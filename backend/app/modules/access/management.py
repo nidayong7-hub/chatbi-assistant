@@ -47,14 +47,17 @@ def check(ok: bool, message: str) -> None:
 
 
 async def _get_user_roles_map(
-    db: AsyncSession, user_ids: list[UUID]
+    db: AsyncSession, tenant_id: UUID, user_ids: list[UUID]
 ) -> dict[UUID, list[tuple[UUID, str]]]:
     if not user_ids:
         return {}
     stmt = (
         select(UserRole.user_id, Role.id, Role.name)
         .join(Role, Role.id == UserRole.role_id)
-        .where(UserRole.user_id.in_(user_ids))
+        .where(
+            UserRole.user_id.in_(user_ids),
+            (Role.scope == "platform") | (Role.tenant_id == tenant_id),
+        )
         .order_by(Role.name.asc())
     )
     mapping: dict[UUID, list[tuple[UUID, str]]] = {uid: [] for uid in user_ids}
@@ -100,6 +103,8 @@ async def _set_user_roles(db: AsyncSession, user_id: UUID, role_ids: list[UUID])
 
 
 async def _revoke_all_user_sessions(db: AsyncSession, user_id: UUID) -> None:
+    # Serialize with concurrent /auth/refresh via row-level lock on users.
+    await db.execute(select(User.id).where(User.id == user_id).with_for_update())
     await db.execute(
         update(RefreshToken)
         .where(RefreshToken.user_id == user_id, RefreshToken.revoked_at.is_(None))
@@ -129,7 +134,7 @@ async def snapshot(db: AsyncSession, ctx: UserSecurityContext) -> dict[str, Any]
     users = list(
         await db.scalars(select(User).where(User.tenant_id == tenant_id).order_by(User.username))
     )
-    links = await _get_user_roles_map(db, [u.id for u in users])
+    links = await _get_user_roles_map(db, tenant_id, [u.id for u in users])
     allow_platform = (
         ctx.is_super_admin and tenant_id == ctx.tenant_id and tenant_id == DEFAULT_TENANT_ID
     )
@@ -256,7 +261,7 @@ async def save_user(
     )
     check(not item.id or user is not None, "用户不存在")
     if user is not None:
-        current_roles = await _get_user_roles_map(db, [user.id])
+        current_roles = await _get_user_roles_map(db, tenant_id, [user.id])
         current_names = {rn for _, rn in current_roles.get(user.id, [])}
         if "super_admin" in current_names and not ctx.is_super_admin:
             raise ForbiddenError("租户管理员不能修改平台超管账号", code="PLATFORM_ROLE_FORBIDDEN")
@@ -413,6 +418,10 @@ async def apply(db: AsyncSession, ctx: UserSecurityContext, edit: Edit) -> int:
         affected.add(p.role)
         cfg.policies = [q for q in cfg.policies if (q.role, q.dataset) != (p.role, p.dataset)]
         cfg.policies.append(p)
+        # Update explicit per-dataset classified inventory so schema-drift new columns default deny
+        # across ALL tiers (including admin), while keeping existing classified columns intact.
+        prev_cls = set(cfg.dataset_classified.get(str(ds.id), []))
+        cfg.dataset_classified[str(ds.id)] = sorted(prev_cls | set(p.columns.keys()))
     elif edit.delete_policy:
         ref = edit.delete_policy
         check(ref.role in roles and ref.role != "super_admin", "角色不存在")

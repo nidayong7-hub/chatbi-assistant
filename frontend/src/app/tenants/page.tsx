@@ -387,8 +387,8 @@ export default function TenantsPage() {
     }
   };
 
-  const handleEnterTenant = (t: TenantItem) => {
-    switchActiveTenant({ id: t.id, code: t.code, name: t.name });
+  const handleEnterTenant = async (t: TenantItem) => {
+    await switchActiveTenant({ id: t.id, code: t.code, name: t.name });
     toast(`已切换至租户「${t.name}」管理视角`);
     router.push("/users");
   };

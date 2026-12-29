@@ -44,15 +44,53 @@ class AuthRepository:
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 
-    async def get_user_roles(self, user_id: uuid.UUID) -> list[str]:
+    async def get_user_roles(self, user_id: uuid.UUID, *, tenant_id: uuid.UUID) -> list[str]:
+        """Resolve platform role + tenant-scoped roles strictly belonging to user.tenant_id."""
         stmt = (
             select(Role.name)
             .join(UserRole, UserRole.role_id == Role.id)
-            .where(UserRole.user_id == user_id)
+            .where(
+                UserRole.user_id == user_id,
+                or_(
+                    (Role.scope == "platform") & (Role.name == "super_admin"),
+                    (Role.scope == "tenant") & (Role.tenant_id == tenant_id),
+                ),
+            )
             .order_by(Role.name)
         )
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
+
+    async def lock_user(self, user_id: uuid.UUID) -> User | None:
+        """Acquire row-level lock on user to serialize concurrent refresh/password/revoke ops."""
+        stmt = select(User).where(User.id == user_id).with_for_update()
+        return (await self._session.execute(stmt)).scalar_one_or_none()
+
+    async def consume_refresh_token_atomic(
+        self,
+        *,
+        token_id: uuid.UUID,
+        user_id: uuid.UUID,
+        tenant_id: uuid.UUID,
+        replaced_by_hash: str,
+        now: datetime,
+    ) -> bool:
+        """Atomically mark a valid, unrevoked refresh token consumed; False if already raced."""
+        stmt = (
+            update(RefreshToken)
+            .where(
+                RefreshToken.id == token_id,
+                RefreshToken.user_id == user_id,
+                RefreshToken.tenant_id == tenant_id,
+                RefreshToken.revoked_at.is_(None),
+                RefreshToken.expires_at > now,
+            )
+            .values(revoked_at=now, replaced_by_hash=replaced_by_hash)
+            .execution_options(synchronize_session=False)
+        )
+        result = await self._session.execute(stmt)
+        await self._session.flush()
+        return int(getattr(result, "rowcount", 0) or 0) == 1
 
     async def get_allowed_domain_codes(
         self,

@@ -94,6 +94,10 @@ class Config(Strict):
     members: dict[str, Membership] = Field(default_factory=dict)
     role_defs: dict[str, RoleDef] = Field(default_factory=dict)
     policies: list[Policy] = Field(default_factory=list)
+    # Explicit per-dataset classified column inventory (keyed by str(dataset_id)).
+    # Any column absent from this list (e.g. schema drift or after physical rebind)
+    # defaults to "deny" for ALL tiers, including admin.
+    dataset_classified: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class Edit(Strict):

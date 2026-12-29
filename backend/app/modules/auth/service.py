@@ -197,7 +197,7 @@ class AuthService:
             user.password_hash = hash_password(password)
 
         await self._repo.update_last_login(user, datetime.now(tz=UTC))
-        roles = await self._repo.get_user_roles(user.id)
+        roles = await self._repo.get_user_roles(user.id, tenant_id=tenant.id)
         session_result = await self._issue_session(user, tenant, roles)
         await self._repo.commit()
 
@@ -217,6 +217,15 @@ class AuthService:
             raise UnauthorizedError("Invalid refresh token", code="INVALID_REFRESH_TOKEN")
 
         now = datetime.now(tz=UTC)
+        # Lock the user row to serialize concurrent refresh / password-change / revocation.
+        user = await self._repo.lock_user(stored.user_id)
+        if user is None or not user.is_active:
+            await self._repo.revoke_refresh_token(stored)
+            await self._repo.commit()
+            raise UnauthorizedError("User is inactive or missing", code="ACCOUNT_DISABLED")
+
+        # Re-read token state under the user lock.
+        stored = await self._repo.get_refresh_token_by_hash(token_hash) or stored
         if stored.revoked_at is not None:
             logger.warning(
                 "Revoked refresh token reused; revoking all sessions",
@@ -226,16 +235,15 @@ class AuthService:
             await self._repo.commit()
             raise UnauthorizedError("Refresh token has been revoked", code="REFRESH_TOKEN_REUSED")
 
+        if stored.tenant_id != user.tenant_id:
+            await self._repo.revoke_all_user_refresh_tokens(user.id)
+            await self._repo.commit()
+            raise UnauthorizedError("Refresh token tenant mismatch", code="INVALID_REFRESH_TOKEN")
+
         if _ensure_utc(stored.expires_at) <= now:
             await self._repo.revoke_refresh_token(stored)
             await self._repo.commit()
             raise UnauthorizedError("Refresh token has expired", code="REFRESH_TOKEN_EXPIRED")
-
-        user = await self._repo.get_user_by_id(stored.user_id)
-        if user is None or not user.is_active:
-            await self._repo.revoke_refresh_token(stored)
-            await self._repo.commit()
-            raise UnauthorizedError("User is inactive or missing", code="ACCOUNT_DISABLED")
 
         tenant = await self._repo.get_tenant_by_id(user.tenant_id)
         if tenant is None or tenant.status != "active":
@@ -243,14 +251,47 @@ class AuthService:
             await self._repo.commit()
             raise ForbiddenError("Tenant is suspended or inactive", code="TENANT_SUSPENDED")
 
-        roles = await self._repo.get_user_roles(user.id)
-        new_session = await self._issue_session(user, tenant, roles)
-        await self._repo.revoke_refresh_token(
-            stored,
-            replaced_by_hash=hash_refresh_token(new_session.refresh_token),
+        new_raw_refresh = generate_refresh_token()
+        new_refresh_hash = hash_refresh_token(new_raw_refresh)
+        consumed = await self._repo.consume_refresh_token_atomic(
+            token_id=stored.id,
+            user_id=user.id,
+            tenant_id=user.tenant_id,
+            replaced_by_hash=new_refresh_hash,
+            now=now,
         )
+        if not consumed:
+            await self._repo.revoke_all_user_refresh_tokens(user.id)
+            await self._repo.commit()
+            raise UnauthorizedError("Refresh token has been revoked", code="REFRESH_TOKEN_REUSED")
+
+        roles = await self._repo.get_user_roles(user.id, tenant_id=tenant.id)
+        refresh_expires_at = now + timedelta(days=self._settings.refresh_token_expire_days)
+        refresh_record = await self._repo.save_refresh_token(
+            tenant_id=tenant.id,
+            user_id=user.id,
+            token_hash=new_refresh_hash,
+            expires_at=refresh_expires_at,
+        )
+        access_token, expires_in = create_access_token(
+            user_id=user.id,
+            roles=roles,
+            secret_key=self._settings.jwt_secret_key,
+            algorithm=self._settings.jwt_algorithm,
+            expires_minutes=self._settings.access_token_expire_minutes,
+            sid=refresh_record.id,
+            tenant_id=tenant.id,
+        )
+        profile = await self._build_profile(user, tenant)
         await self._repo.commit()
-        return new_session
+        return AuthSessionResult(
+            response=TokenResponse(
+                access_token=access_token,
+                expires_in=expires_in,
+                user=profile,
+            ),
+            refresh_token=new_raw_refresh,
+        )
 
     async def logout(self, *, raw_refresh_token: str | None) -> None:
         if not raw_refresh_token:
@@ -311,7 +352,7 @@ class AuthService:
                     "Session has been revoked; please sign in again",
                     code="SESSION_REVOKED",
                 )
-        roles = await self._repo.get_user_roles(user.id)
+        roles = await self._repo.get_user_roles(user.id, tenant_id=tenant.id)
         is_super = "super_admin" in roles
 
         acting_tenant = tenant
@@ -374,7 +415,7 @@ class AuthService:
         current_password: str,
         new_password: str,
     ) -> AuthSessionResult:
-        user = await self._repo.get_user_by_id(user_id)
+        user = await self._repo.lock_user(user_id)
         if user is None or not user.is_active:
             raise UnauthorizedError("User is inactive or missing", code="ACCOUNT_DISABLED")
         tenant = await self._require_active_tenant(user.tenant_id)
@@ -397,7 +438,7 @@ class AuthService:
 
         user.password_hash = hash_password(new_password)
         revoked_count = await self._repo.revoke_all_user_refresh_tokens(user.id)
-        roles = await self._repo.get_user_roles(user.id)
+        roles = await self._repo.get_user_roles(user.id, tenant_id=tenant.id)
         new_session = await self._issue_session(user, tenant, roles)
         await self._repo.commit()
 

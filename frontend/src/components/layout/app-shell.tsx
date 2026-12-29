@@ -195,7 +195,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <select
                   aria-label="切换管理租户"
                   value={activeTenant.id}
-                  onChange={(e) => {
+                  onChange={async (e) => {
                     const next = managedTenants.find(
                       (t) => t.id === e.target.value
                     );
@@ -206,7 +206,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       ) {
                         router.replace(pathname);
                       }
-                      switchActiveTenant({
+                      await switchActiveTenant({
                         id: next.id,
                         code: next.code,
                         name: next.name,
@@ -216,7 +216,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   }}
                   className="max-w-[160px] cursor-pointer truncate bg-transparent text-[12px] font-semibold outline-none"
                 >
-                  {managedTenants.map((t) => (
+                  {managedTenants
+                    .filter((t) => t.status !== "archived")
+                    .map((t) => (
                     <option
                       key={t.id}
                       value={t.id}
@@ -280,9 +282,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
           <button
             type="button"
-            onClick={() => {
-              switchActiveTenant(null);
+            onClick={async () => {
+              await switchActiveTenant(null);
               toast("已返回默认平台租户");
+              router.push("/tenants");
             }}
             className="shrink-0 rounded border border-amber-300 bg-white px-2 py-0.5 text-[11.5px] font-semibold text-amber-900 transition hover:bg-amber-100"
           >

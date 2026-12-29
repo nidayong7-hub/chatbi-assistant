@@ -42,6 +42,10 @@ class TenantRepository:
         if status and status.strip():
             stmt = stmt.where(Tenant.status == status.strip())
             count_stmt = count_stmt.where(Tenant.status == status.strip())
+        else:
+            # Exclude archived tenants by default so effective counts stay consistent.
+            stmt = stmt.where(Tenant.status != "archived")
+            count_stmt = count_stmt.where(Tenant.status != "archived")
 
         total = int((await self._session.execute(count_stmt)).scalar_one() or 0)
         stmt = (

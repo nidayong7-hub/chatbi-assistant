@@ -66,7 +66,7 @@ interface AppContextValue {
   refreshManagedTenants: () => Promise<void>;
   switchActiveTenant: (
     target: { id: string; code: string; name: string } | null
-  ) => void;
+  ) => Promise<UserProfile | null>;
   resetUserScopedState: () => void;
   switchUser: (
     nextUser: UserProfile | null,
@@ -443,22 +443,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     try {
       const resp = await api.getPlatformTenants({ page_size: 100 });
-      setManagedTenants(resp.items);
-      const effectiveCount = Math.max(
-        resp.items.filter((t) => t.status !== "archived").length,
-        resp.total
-      );
-      setUser((prev) =>
-        prev &&
-        (prev.tenant_count !== effectiveCount ||
-          prev.multi_tenant_enabled !== effectiveCount > 1)
-          ? {
-              ...prev,
-              tenant_count: effectiveCount,
-              multi_tenant_enabled: effectiveCount > 1,
-            }
-          : prev
-      );
+      // Strictly exclude archived tenants; trust backend /auth/me effective counts (never Math.max with total).
+      const effectiveTenants = resp.items.filter((t) => t.status !== "archived");
+      setManagedTenants(effectiveTenants);
     } catch {
       // Keep existing tenant list on transient failure
     }
@@ -473,22 +460,37 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [authStatus, refreshManagedTenants, user]);
 
   const switchActiveTenant = React.useCallback(
-    (target: { id: string; code: string; name: string } | null) => {
-      if (!isSuperAdminUser(user)) return;
-      advanceSessionEpoch();
+    async (
+      target: { id: string; code: string; name: string } | null
+    ): Promise<UserProfile | null> => {
+      if (!isSuperAdminUser(user)) return null;
+      const nextEpoch = advanceSessionEpoch();
       resetUserScopedState();
       if (!target || target.id === user?.tenant_id) {
         setActiveTenantId(null);
         setDelegatedTenant(null);
-        return;
+      } else {
+        setActiveTenantId(target.id);
+        setDelegatedTenant({
+          id: target.id,
+          code: target.code,
+          name: target.name,
+          isDelegated: true,
+        });
       }
-      setActiveTenantId(target.id);
-      setDelegatedTenant({
-        id: target.id,
-        code: target.code,
-        name: target.name,
-        isDelegated: true,
-      });
+      if (USE_MOCK) return user;
+      try {
+        // Refresh /auth/me with the target X-Tenant-Id header so capabilities (e.g. governance:manage)
+        // are updated BEFORE navigating to /users or exiting delegation.
+        const refreshed = await api.getMe();
+        if (getSessionEpoch() === nextEpoch) {
+          setUser(refreshed);
+          return refreshed;
+        }
+      } catch {
+        // Leave existing state if transient error occurs
+      }
+      return null;
     },
     [resetUserScopedState, user]
   );

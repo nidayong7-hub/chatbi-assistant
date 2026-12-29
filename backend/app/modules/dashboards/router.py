@@ -105,11 +105,51 @@ async def detail(view: View, metric_id: UUID) -> Json:
     return obj
 
 
+async def _audit_dashboard_op(
+    view: Board,
+    action: str,
+    start: float,
+    rows: int,
+    error_code: str | None = None,
+) -> None:
+    """Record dashboard metadata/export audit trace without raw filter values or row data."""
+    trace = QueryTrace(
+        tenant_id=view.ctx.effective_tenant_id,
+        request_id=uuid4().hex,
+        user_id=view.ctx.user_id,
+        access_stamp=view.ctx.stamp,
+        question=f"看板{action}",
+        caliber_badge="看板",
+        track="dashboard",
+        guard_status="blocked" if error_code else "passed",
+        execution_status="blocked" if error_code else "completed",
+        row_count=rows,
+        duration_ms=int((time.monotonic() - start) * 1000),
+        error_code=error_code,
+    )
+    view.db.add(trace)
+    await view.db.flush()
+    view.db.add(
+        QueryTraceStep(
+            query_trace_id=trace.id,
+            step_order=1,
+            span_kind="CHAIN",
+            name=f"看板{action}",
+            stage="dashboard",
+            status="blocked" if error_code else "ok",
+            attributes_json={"domain_id": str(view.domain.id), "action": action, "rows": rows},
+        )
+    )
+    await view.db.commit()
+
+
 @router.post("/filter-options")
 async def choices(view: View, payload: Choices, resolver: Source) -> Json:
+    start = time.monotonic()
     selected = view.selection(payload.layout_token, payload.dataset_ids)
     members = view.groups.get(payload.key)
     if not members or not any(b.dataset.id in members for b in selected):
+        await _audit_dashboard_op(view, "筛选选项", start, 0, "INVALID_CARD")
         raise invalid()
     visible_values: set[str] = set()
     for bundle in selected:
@@ -131,11 +171,13 @@ async def choices(view: View, payload: Choices, resolver: Source) -> Json:
         ref = uuid4().hex
         options.put(digest(view.token, payload.key, ref, tenant_id=tid), value, tenant_id=tid)
         items.append(dict(ref=ref, label=value))
+    await _audit_dashboard_op(view, "筛选选项", start, len(items))
     return dict(items=items, next_cursor=end if len(values) > end else None)
 
 
 @router.post("/profile")
 async def profile(view: View, payload: Run, resolver: Source) -> Json:
+    start = time.monotonic()
     bundles = view.selection(payload.layout_token, payload.filters.dataset_ids)
     tables = {
         (
@@ -158,6 +200,7 @@ async def profile(view: View, payload: Run, resolver: Source) -> Json:
                     spans.append(span)
             except AppError:
                 warnings.append("部分数据集日期暂不可用")
+    await _audit_dashboard_op(view, "时间概览", start, len(spans))
     return dict(
         dataset_count=len(bundles),
         table_count=len(tables),
@@ -257,10 +300,14 @@ def cell(value: Any) -> Any:
 
 @router.post("/cards/{card_key}/export")
 async def export(view: View, card_key: str, payload: Snapshot) -> Response:
-    view.ctx.require("results:export")
     start = time.monotonic()
-    c = find(view, payload, card_key)
-    data = await read(view, c, payload, payload.result_ref)
+    try:
+        view.ctx.require("results:export")
+        c = find(view, payload, card_key)
+        data = await read(view, c, payload, payload.result_ref)
+    except AppError as exc:
+        await _audit_dashboard_op(view, "导出", start, 0, exc.code)
+        raise
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
     for row in [data["columns"], *data["rows"]]:

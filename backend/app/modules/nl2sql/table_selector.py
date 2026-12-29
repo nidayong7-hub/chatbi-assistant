@@ -1199,6 +1199,10 @@ async def select_candidate_table(
                     dlp_candidates.append(ds_obj.egress_dlp_level or "L1")
                     if dom_obj is not None and dom_obj.egress_dlp_level:
                         dlp_candidates.append(dom_obj.egress_dlp_level)
+                    if src_obj is not None:
+                        src_lv = (src_obj.connection_meta_json or {}).get("egress_dlp_level")
+                        if isinstance(src_lv, str) and src_lv in _LEVEL_ORDER:
+                            dlp_candidates.append(src_lv)
                 if any_no_egress:
                     llm_assist.skipped_reason = "no_egress_candidate"
                 else:

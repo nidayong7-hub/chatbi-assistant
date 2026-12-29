@@ -139,6 +139,14 @@ async def _ensure_user(
         await session.execute(select(User).where(User.username == spec.username))
     ).scalar_one_or_none()
     if existing is None:
+        email_owner = (
+            await session.execute(select(User).where(User.email == spec.email.lower()))
+        ).scalar_one_or_none()
+        if email_owner is not None:
+            raise RuntimeError(
+                f"Refusing to seed '{spec.username}': email '{spec.email}' is already used "
+                f"by user '{email_owner.username}' (tenant={email_owner.tenant_id})."
+            )
         user = User(
             tenant_id=tenant_id,
             username=spec.username,
@@ -151,8 +159,12 @@ async def _ensure_user(
         await session.flush()
         status = "created"
     else:
+        if existing.tenant_id != tenant_id:
+            raise RuntimeError(
+                f"Refusing to migrate existing user '{spec.username}' from tenant "
+                f"{existing.tenant_id} to {tenant_id}."
+            )
         user = existing
-        user.tenant_id = tenant_id
         user.display_name = spec.display_name
         user.is_active = True
         if reset_existing_passwords and not spec.preserve_existing_password:
@@ -326,6 +338,9 @@ async def seed_rbac_demo(
             ]
         )
 
+    dataset_classified: dict[str, list[str]] = {}
+    if sales_ds is not None:
+        dataset_classified[str(sales_ds.id)] = sorted(fields(sales_ds))
     cfg = Config(
         attributes={
             "region": Attribute(name="region", options=["华东", "华南", "华北", "西南"]),
@@ -337,6 +352,7 @@ async def seed_rbac_demo(
             "财务查看": RoleDef(tier="viewer", can_export=False),
         },
         policies=policies,
+        dataset_classified=dataset_classified,
     )
     state = await session.get(AccessState, tenant.id)
     if state is None:

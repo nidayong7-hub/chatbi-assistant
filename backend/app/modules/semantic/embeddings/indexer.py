@@ -112,6 +112,19 @@ async def load_embedding_documents(
     domains = {d.id: d for d in (await session.execute(dom_stmt)).scalars().all()}
     datasets = {d.id: d for d in (await session.execute(ds_stmt)).scalars().all()}
 
+    from app.db.models.datasources import DataSource
+
+    src_stmt = select(DataSource)
+    if tenant_id is not None:
+        src_stmt = src_stmt.where(DataSource.tenant_id == tenant_id)
+    sources = {s.id: s for s in (await session.execute(src_stmt)).scalars().all()}
+
+    def _src_no_egress(ds_obj: Dataset | None) -> bool:
+        if ds_obj is None:
+            return False
+        src = sources.get(ds_obj.datasource_id)
+        return bool(src is not None and (src.connection_meta_json or {}).get("no_egress"))
+
     restricted_by_ds = await restricted_columns_by_dataset(session, tenant_id=tenant_id)
 
     docs: list[EmbeddingDocument] = []
@@ -124,6 +137,7 @@ async def load_embedding_documents(
                 ds,
                 domain=domains.get(ds.domain_id),
                 restricted_cols=restricted_by_ds.get(ds.id),
+                source_no_egress=_src_no_egress(ds),
                 for_external=for_external,
             )
         )
@@ -137,6 +151,7 @@ async def load_embedding_documents(
                 m,
                 ds=m_ds,
                 domain=domains.get(m_ds.domain_id) if m_ds else None,
+                source_no_egress=_src_no_egress(m_ds),
                 for_external=for_external,
             )
         )
@@ -150,6 +165,8 @@ async def load_embedding_documents(
                 dim,
                 ds=d_ds,
                 domain=domains.get(d_ds.domain_id) if d_ds else None,
+                restricted_cols=restricted_by_ds.get(dim.dataset_id),
+                source_no_egress=_src_no_egress(d_ds),
                 for_external=for_external,
             )
         )

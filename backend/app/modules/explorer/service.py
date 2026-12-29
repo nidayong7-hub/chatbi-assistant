@@ -279,7 +279,24 @@ class ExplorerService:
                 code="TABLE_NOT_REGISTERED",
             )
 
-    def _match_table(self, tables: list[TableMeta], table_ref: str) -> TableMeta:
+    def _match_table(
+        self, tables: list[TableMeta], by_name: dict[str, list[Dataset]], table_ref: str
+    ) -> TableMeta:
+        # Support opaque dataset UUID lookup for redacted viewer responses.
+        try:
+            ds_uuid = uuid.UUID(table_ref.strip())
+        except ValueError:
+            ds_uuid = None
+        if ds_uuid is not None:
+            for candidates in by_name.values():
+                for ds_obj in candidates:
+                    if ds_obj.id == ds_uuid:
+                        target_ref = (
+                            f"{ds_obj.source_schema}.{ds_obj.source_table}"
+                            if ds_obj.source_schema and ds_obj.source_schema.strip()
+                            else ds_obj.source_table
+                        )
+                        return self._match_table(tables, {}, target_ref)
         req_schema, req_table = _split_table_ref(table_ref)
         matches = [
             t
@@ -338,6 +355,11 @@ class ExplorerService:
                 if cls_map.get(col.name.lower()) != "deny"
             ]
 
+            is_privileged = (
+                user_ctx.permits("trace:view_dev")
+                or user_ctx.permits("explorer:browse_raw")
+                or user_ctx.permits("semantic:manage")
+            )
             metrics: list[ExplorerMetricRefSchema] = []
             golden_sqls: list[ExplorerGoldenSqlRefSchema] = []
             if dataset is not None:
@@ -353,23 +375,29 @@ class ExplorerService:
                     .all()
                 )
                 metrics = [
-                    ExplorerMetricRefSchema(code=m.code, name=m.name, expr=m.expression_sql)
+                    ExplorerMetricRefSchema(
+                        code=m.code,
+                        name=m.name,
+                        expr=m.expression_sql if is_privileged else "",
+                    )
                     for m in m_rows
                 ]
-                g_rows = (
-                    (
-                        await self._session.execute(
-                            select(GoldenSQL).where(
-                                GoldenSQL.dataset_id == dataset.id, GoldenSQL.is_verified.is_(True)
+                if is_privileged:
+                    g_rows = (
+                        (
+                            await self._session.execute(
+                                select(GoldenSQL).where(
+                                    GoldenSQL.dataset_id == dataset.id,
+                                    GoldenSQL.is_verified.is_(True),
+                                )
                             )
                         )
+                        .scalars()
+                        .all()
                     )
-                    .scalars()
-                    .all()
-                )
-                golden_sqls = [
-                    ExplorerGoldenSqlRefSchema(q=g.question, sql=g.sql_text) for g in g_rows
-                ]
+                    golden_sqls = [
+                        ExplorerGoldenSqlRefSchema(q=g.question, sql=g.sql_text) for g in g_rows
+                    ]
 
             cls_count = sum(1 for v in cls_map.values() if v != "allow")
             guardrail_desc = (
@@ -384,12 +412,16 @@ class ExplorerService:
                 if t.table_type == "view"
                 else "TABLE"
             )
+            opaque_id = (
+                str(dataset.id) if (dataset is not None and not is_privileged) else t.table_name
+            )
+            display_schema = (t.schema_name or "main") if is_privileged else ""
             result_tables.append(
                 ExplorerTableSchema(
-                    id=t.table_name,
+                    id=opaque_id,
                     dsId=str(ds.id),
                     dsName=ds.name,
-                    schema_name=t.schema_name or "main",
+                    schema_name=display_schema,
                     type=table_type,
                     cnName=dataset.name if dataset else (t.comment or t.table_name),
                     rowsEst=_format_rows_est(t.row_estimate),
@@ -424,12 +456,17 @@ class ExplorerService:
         connector = self._ds_service.build_connector_for(ds)
         tables = await connector.list_tables()
         by_name = await self._datasets_by_table(ds, tables)
-        table = self._match_table(tables, table_ref)
+        table = self._match_table(tables, by_name, table_ref)
 
         dataset, _, rls_rules, _, cls_map, is_inactive = await self._find_dataset_and_policies(
             table, by_name, user_ctx
         )
         self._assert_table_authorized(ds, dataset, is_inactive, user_ctx)
+        is_privileged = (
+            user_ctx.permits("trace:view_dev")
+            or user_ctx.permits("explorer:browse_raw")
+            or user_ctx.permits("semantic:manage")
+        )
         columns = [
             ExplorerColumnSchema(
                 name=col.name,
@@ -445,6 +482,7 @@ class ExplorerService:
         qualified = (
             f"{table.schema_name}.{table.table_name}" if table.schema_name else table.table_name
         )
+        display_table = qualified if is_privileged else (dataset.name if dataset else "数据表")
         cls_count = sum(1 for v in cls_map.values() if v != "allow")
         guardrail_desc = (
             f"AST 只读 · RLS {len(rls_rules)} 条 · CLS {cls_count} 列"
@@ -453,7 +491,7 @@ class ExplorerService:
         )
         return ExplorerTableSchemaResponse(
             datasource_id=str(ds.id),
-            table=qualified,
+            table=display_table,
             columns=columns,
             rows_est=_format_rows_est(table.row_estimate),
             guardrail=guardrail_desc,
@@ -472,7 +510,7 @@ class ExplorerService:
         connector = self._ds_service.build_connector_for(ds)
         tables = await connector.list_tables()
         by_name = await self._datasets_by_table(ds, tables)
-        table = self._match_table(tables, table_ref)
+        table = self._match_table(tables, by_name, table_ref)
 
         (
             dataset,

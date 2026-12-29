@@ -404,7 +404,6 @@ async def test_full_saas_isolation_idor_search_roles_and_h1_super_admin_audit(
     seeded_users: dict[str, dict[str, object]],
 ) -> None:
     meta = await _seed_platform_roles_and_super_admin(db_session)
-    roles: dict[str, Role] = meta["roles"]
 
     tenant_b = Tenant(
         id=uuid.uuid4(),
@@ -444,12 +443,22 @@ async def test_full_saas_isolation_idor_search_roles_and_h1_super_admin_audit(
         is_active=True,
     )
     db_session.add_all([beta_admin, beta_analyst, beta_viewer])
+    tenant_b_roles: dict[str, Role] = {}
+    for role_name in ("admin", "analyst", "viewer"):
+        r = Role(
+            tenant_id=tenant_b.id,
+            name=role_name,
+            scope="tenant",
+            description=f"Beta tenant {role_name}",
+        )
+        db_session.add(r)
+        tenant_b_roles[role_name] = r
     await db_session.flush()
     db_session.add_all(
         [
-            UserRole(user_id=beta_admin.id, role_id=roles["admin"].id),
-            UserRole(user_id=beta_analyst.id, role_id=roles["analyst"].id),
-            UserRole(user_id=beta_viewer.id, role_id=roles["viewer"].id),
+            UserRole(user_id=beta_admin.id, role_id=tenant_b_roles["admin"].id),
+            UserRole(user_id=beta_analyst.id, role_id=tenant_b_roles["analyst"].id),
+            UserRole(user_id=beta_viewer.id, role_id=tenant_b_roles["viewer"].id),
         ]
     )
 

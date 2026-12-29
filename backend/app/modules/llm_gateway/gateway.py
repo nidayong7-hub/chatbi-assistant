@@ -156,16 +156,25 @@ class LLMGateway:
         db_domain_level: DlpLevel | None = None
         db_dataset_level: DlpLevel | None = None
 
+        from app.db.models.datasources import DataSource
+
         dom_stmt = select(Domain)
         ds_stmt = select(Dataset)
+        src_stmt = select(DataSource)
         if tenant_id is not None:
             dom_stmt = dom_stmt.where(Domain.tenant_id == tenant_id)
             ds_stmt = ds_stmt.where(Dataset.tenant_id == tenant_id)
+            src_stmt = src_stmt.where(DataSource.tenant_id == tenant_id)
         domains = list((await session.execute(dom_stmt)).scalars().all())
         datasets = list((await session.execute(ds_stmt)).scalars().all())
+        sources_by_id = {s.id: s for s in (await session.execute(src_stmt)).scalars().all()}
         domains_by_id = {d.id: d for d in domains}
         domains_by_code = {d.code.lower(): d for d in domains}
         datasets_by_id = {ds.id: ds for ds in datasets}
+
+        def _src_meta(ds_obj: Dataset) -> dict[str, Any]:
+            src = sources_by_id.get(ds_obj.datasource_id)
+            return dict(src.connection_meta_json or {}) if src is not None else {}
 
         no_egress_tables: set[str] = {
             _normalize_table_name(str(t))
@@ -174,7 +183,8 @@ class LLMGateway:
         }
         for ds in datasets:
             parent = domains_by_id.get(ds.domain_id)
-            if ds.no_egress or (parent is not None and parent.no_egress):
+            src_no_egress = bool(_src_meta(ds).get("no_egress"))
+            if src_no_egress or ds.no_egress or (parent is not None and parent.no_egress):
                 tbl = _normalize_table_name(ds.source_table)
                 if tbl:
                     no_egress_tables.add(tbl)
@@ -211,6 +221,15 @@ class LLMGateway:
 
         if target_dataset is not None:
             db_dataset_level = _as_dlp_level(target_dataset.egress_dlp_level)
+            s_meta = _src_meta(target_dataset)
+            s_lv = _as_dlp_level(s_meta.get("egress_dlp_level"))
+            if s_lv is not None and (
+                db_dataset_level is None
+                or _LEVEL_ORDER[s_lv] < _LEVEL_ORDER[db_dataset_level]
+            ):
+                db_dataset_level = s_lv
+            if s_meta.get("no_egress"):
+                merged["dataset_no_egress"] = True
             parent = domains_by_id.get(target_dataset.domain_id)
             if parent is not None:
                 p_level = _as_dlp_level(parent.egress_dlp_level)
@@ -245,6 +264,15 @@ class LLMGateway:
                         or _LEVEL_ORDER[ds_lv] < _LEVEL_ORDER[db_dataset_level]
                     ):
                         db_dataset_level = ds_lv
+                    s_meta = _src_meta(ds)
+                    s_lv = _as_dlp_level(s_meta.get("egress_dlp_level"))
+                    if s_lv is not None and (
+                        db_dataset_level is None
+                        or _LEVEL_ORDER[s_lv] < _LEVEL_ORDER[db_dataset_level]
+                    ):
+                        db_dataset_level = s_lv
+                    if s_meta.get("no_egress"):
+                        merged["dataset_no_egress"] = True
                     parent = domains_by_id.get(ds.domain_id)
                     if parent is not None:
                         p_lv = _as_dlp_level(parent.egress_dlp_level)

@@ -48,21 +48,28 @@ def check(ok: bool, message: str) -> None:
 
 async def _get_user_roles_map(
     db: AsyncSession, tenant_id: UUID, user_ids: list[UUID]
-) -> dict[UUID, list[tuple[UUID, str]]]:
+) -> dict[UUID, list[tuple[UUID, str, str]]]:
     if not user_ids:
         return {}
+    platform_clause = (
+        (Role.scope == "platform")
+        & (Role.name == "super_admin")
+        & ((Role.tenant_id.is_(None)) | (Role.tenant_id == DEFAULT_TENANT_ID))
+    )
+    tenant_clause = (
+        (Role.scope == "tenant")
+        & (Role.tenant_id == tenant_id)
+        & (Role.name != "super_admin")
+    )
     stmt = (
-        select(UserRole.user_id, Role.id, Role.name)
+        select(UserRole.user_id, Role.id, Role.name, Role.scope)
         .join(Role, Role.id == UserRole.role_id)
-        .where(
-            UserRole.user_id.in_(user_ids),
-            (Role.scope == "platform") | (Role.tenant_id == tenant_id),
-        )
+        .where(UserRole.user_id.in_(user_ids), platform_clause | tenant_clause)
         .order_by(Role.name.asc())
     )
-    mapping: dict[UUID, list[tuple[UUID, str]]] = {uid: [] for uid in user_ids}
-    for uid, rid, rname in (await db.execute(stmt)).all():
-        mapping.setdefault(uid, []).append((rid, rname))
+    mapping: dict[UUID, list[tuple[UUID, str, str]]] = {uid: [] for uid in user_ids}
+    for uid, rid, rname, rscope in (await db.execute(stmt)).all():
+        mapping.setdefault(uid, []).append((rid, rname, rscope))
     return mapping
 
 
@@ -204,7 +211,7 @@ async def snapshot(db: AsyncSession, ctx: UserSecurityContext) -> dict[str, Any]
                 "display_name": u.display_name,
                 "email": u.email,
                 "active": u.is_active,
-                "roles": [k for _, k in links[u.id]],
+                "roles": [k for _, k, _ in links[u.id]],
                 "values": dict(cfg.members.get(str(u.id), Membership()).values),
             }
             for u in users
@@ -268,8 +275,10 @@ async def save_user(
     check(not item.id or user is not None, "用户不存在")
     if user is not None:
         current_roles = await _get_user_roles_map(db, tenant_id, [user.id])
-        current_names = {rn for _, rn in current_roles.get(user.id, [])}
-        if "super_admin" in current_names and not ctx.is_super_admin:
+        has_platform_sa = any(
+            rs == "platform" and rn == "super_admin" for _, rn, rs in current_roles.get(user.id, [])
+        )
+        if has_platform_sa and not ctx.is_super_admin:
             raise ForbiddenError("租户管理员不能修改平台超管账号", code="PLATFORM_ROLE_FORBIDDEN")
 
     email = item.email.strip().lower() or f"{item.username.lower()}@local.invalid"

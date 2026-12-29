@@ -1140,7 +1140,9 @@ async def hybrid_search(
             eligible_ids_by_type.setdefault("table_catalog", set()).add(ce.id)
 
     total_eligible = sum(len(v) for v in eligible_ids_by_type.values())
-    if records and all(h.no_egress for h, _, _, _ in records):
+    # Fail-closed: if ANY authorized candidate in a mixed scope forbids egress,
+    # never send the raw user question to an external embedding endpoint.
+    if records and any(h.no_egress for h, _, _, _ in records):
         scope_has_no_egress = True
     prep_ms = max(0, int((time.perf_counter() - t_prep) * 1000))
 

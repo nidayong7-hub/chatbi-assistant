@@ -489,6 +489,15 @@ async def resolve_entities(
             chosen = hits[0]
             if chosen.value_mode != "open_entity":
                 continue
+        if hide_candidates(bundle, chosen):
+            from app.modules.access.engine import extract_column_names
+
+            cols = extract_column_names(chosen.column_expr)
+            cls_denied = cols is None or any(
+                r.action == "deny" and r.column_name.casefold() in cols for r in bundle.cls_rules
+            )
+            if cls_denied:
+                continue
         value = hit_map[chosen]
         pred = SemanticFilter(field=chosen.code, op="eq", value=value)
         if chosen.value_mode == "open_entity":
@@ -524,13 +533,15 @@ async def resolve_entities(
 
 
 def hide_candidates(bundle: ResolvedDatasetBundle, dim: Dimension) -> bool:
-    return (
-        dim.is_sensitive
-        or bool(bundle.rls_rules)
-        or any(
-            r.action != "allow" and r.column_name.casefold() == dim.column_expr.casefold()
-            for r in bundle.cls_rules
-        )
+    from app.modules.access.engine import extract_column_names
+
+    if dim.is_sensitive or bool(bundle.rls_rules):
+        return True
+    cols = extract_column_names(dim.column_expr)
+    if cols is None:
+        return True
+    return any(
+        r.action != "allow" and r.column_name.casefold() in cols for r in bundle.cls_rules
     )
 
 

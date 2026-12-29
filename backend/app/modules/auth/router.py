@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import uuid
+
 from fastapi import APIRouter, Depends, Request, Response
 
 from app.core.config import Settings, get_settings
@@ -77,7 +79,22 @@ async def logout(
     settings: Settings = Depends(get_settings),
 ) -> LogoutResponse:
     raw_cookie = request.cookies.get(settings.refresh_cookie_name)
-    await service.logout(raw_refresh_token=raw_cookie)
+    sid: uuid.UUID | None = None
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        token_str = auth_header[7:].strip()
+        try:
+            from app.core.security import decode_access_token
+
+            claims = decode_access_token(
+                token_str,
+                secret_key=settings.jwt_secret_key,
+                algorithm=settings.jwt_algorithm,
+            )
+            sid = claims.sid
+        except Exception:
+            sid = None
+    await service.logout(raw_refresh_token=raw_cookie, sid=sid)
     _clear_refresh_cookie(response, settings)
     return LogoutResponse(ok=True)
 

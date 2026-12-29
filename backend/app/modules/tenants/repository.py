@@ -106,11 +106,33 @@ class TenantRepository:
         ).scalar_one_or_none()
 
     async def revoke_all_tenant_refresh_tokens(self, tenant_id: uuid.UUID) -> int:
+        from app.db.models.auth import User
+
+        user_ids = sorted(
+            set(
+                (
+                    await self._session.execute(
+                        select(User.id).where(User.tenant_id == tenant_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        )
+        if user_ids:
+            # Lock tenant users in ascending ID order to serialize with concurrent /auth/refresh.
+            await self._session.execute(
+                select(User.id)
+                .where(User.id.in_(user_ids))
+                .order_by(User.id.asc())
+                .with_for_update()
+            )
         now = datetime.now(tz=UTC)
         stmt = (
             update(RefreshToken)
             .where(RefreshToken.tenant_id == tenant_id, RefreshToken.revoked_at.is_(None))
             .values(revoked_at=now)
+            .execution_options(synchronize_session=False)
         )
         res = await self._session.execute(stmt)
         await self._session.flush()

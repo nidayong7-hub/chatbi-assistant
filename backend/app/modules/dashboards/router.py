@@ -112,8 +112,8 @@ _DENIED_CODES = frozenset(
         "DATASET_FORBIDDEN",
         "DATASOURCE_FORBIDDEN",
         "INVALID_CARD",
-        "STALE_LAYOUT",
-        "STALE_RESULT",
+        "LAYOUT_STALE",
+        "RESULT_EXPIRED",
         "DASHBOARD_RESOURCE_NOT_FOUND",
         "FORBIDDEN",
     }

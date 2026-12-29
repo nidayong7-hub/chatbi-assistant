@@ -181,6 +181,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const prevUserIdRef = React.useRef<string | null>(
     USE_MOCK ? DEMO_USER.id : null
   );
+  // Tracks the last server-confirmed tenant/user baseline so consecutive failed switches
+  // always roll back to the confirmed state rather than an unconfirmed intermediate tenant.
+  const confirmedTenantRef = React.useRef<{
+    user: UserProfile | null;
+    delegated: ActiveTenantContext | null;
+    activeTenantId: string | null;
+  }>({ user: null, delegated: null, activeTenantId: null });
+  const switchSeqRef = React.useRef(0);
 
   const canViewDevTrace = React.useMemo(() => canAccessDevTrace(user), [user]);
 
@@ -214,6 +222,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setActiveTenantId(null);
         setDelegatedTenant(null);
         setManagedTenants([]);
+        confirmedTenantRef.current = {
+          user: nextUser,
+          delegated: null,
+          activeTenantId: null,
+        };
+      } else {
+        confirmedTenantRef.current = {
+          user: nextUser,
+          delegated: confirmedTenantRef.current.delegated,
+          activeTenantId: confirmedTenantRef.current.activeTenantId,
+        };
       }
       resetUserScopedState();
       prevUserIdRef.current = nextUser?.id ?? null;
@@ -241,20 +260,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   // Refresh after a role change or revocation in another tab/device.
+  // Capture session epoch per check (not at mount) so a rolled-back tenant switch
+  // never kills the polling or focus refresh listener.
   React.useEffect(()=>{
     if (USE_MOCK || !user) return;
-    const epoch=getSessionEpoch()
     const abort=new AbortController()
     async function check(){
-      if(document.hidden || epoch!==getSessionEpoch())return
+      if(document.hidden)return
+      const reqEpoch=getSessionEpoch()
       try{
         const profile=await api.getMe(abort.signal);
-        if (!abort.signal.aborted && epoch===getSessionEpoch() && profile.access_revision!==user?.access_revision) {
+        if (!abort.signal.aborted && reqEpoch===getSessionEpoch() && profile.access_revision!==user?.access_revision) {
           switchUser(profile, { preserveDelegation: true });
         }
       }catch(e){
-        if(!abort.signal.aborted && epoch===getSessionEpoch() && e instanceof ApiError && e.status===401){
-          setAccessToken(null,epoch)
+        if(!abort.signal.aborted && reqEpoch===getSessionEpoch() && e instanceof ApiError && e.status===401){
+          setAccessToken(null,reqEpoch)
           switchUser(null)
         }
       }
@@ -489,39 +510,58 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       target: { id: string; code: string; name: string } | null
     ): Promise<UserProfile | null> => {
       if (!isSuperAdminUser(user)) return null;
-      const prevUser = user;
-      const prevDelegated = delegatedTenant;
-      const prevTenantId = prevDelegated?.isDelegated ? prevDelegated.id : null;
+      // Snapshot the last confirmed baseline on entry (never an unconfirmed in-flight target).
+      if (!confirmedTenantRef.current.user && user) {
+        confirmedTenantRef.current = {
+          user,
+          delegated: delegatedTenant,
+          activeTenantId: delegatedTenant?.isDelegated ? delegatedTenant.id : null,
+        };
+      }
+      const seq = ++switchSeqRef.current;
       const nextEpoch = advanceSessionEpoch();
       resetUserScopedState();
-      if (!target || target.id === user?.tenant_id) {
-        setActiveTenantId(null);
-        setDelegatedTenant(null);
-      } else {
-        setActiveTenantId(target.id);
-        setDelegatedTenant({
-          id: target.id,
-          code: target.code,
-          name: target.name,
-          isDelegated: true,
-        });
+      const nextDelegated: ActiveTenantContext | null =
+        !target || target.id === user?.tenant_id
+          ? null
+          : {
+              id: target.id,
+              code: target.code,
+              name: target.name,
+              isDelegated: true,
+            };
+      const nextTenantId = nextDelegated ? nextDelegated.id : null;
+      setActiveTenantId(nextTenantId);
+      setDelegatedTenant(nextDelegated);
+      if (USE_MOCK) {
+        confirmedTenantRef.current = {
+          user,
+          delegated: nextDelegated,
+          activeTenantId: nextTenantId,
+        };
+        return user;
       }
-      if (USE_MOCK) return user;
       try {
         // Refresh /auth/me with the target X-Tenant-Id header so capabilities (e.g. governance:manage)
         // are updated BEFORE navigating to /users or exiting delegation.
         const refreshed = await api.getMe();
-        if (getSessionEpoch() !== nextEpoch) {
+        if (switchSeqRef.current !== seq || getSessionEpoch() !== nextEpoch) {
           throw new Error("租户切换已被新操作取消");
         }
+        confirmedTenantRef.current = {
+          user: refreshed,
+          delegated: nextDelegated,
+          activeTenantId: nextTenantId,
+        };
         setUser(refreshed);
         return refreshed;
       } catch (err) {
-        // Roll back header, delegated tenant, and user state on failure (never report fake success).
-        if (getSessionEpoch() === nextEpoch) {
-          setActiveTenantId(prevTenantId);
-          setDelegatedTenant(prevDelegated);
-          setUser(prevUser);
+        // Roll back header, delegated tenant, and user state to the last confirmed baseline.
+        if (switchSeqRef.current === seq) {
+          const baseline = confirmedTenantRef.current;
+          setActiveTenantId(baseline.activeTenantId);
+          setDelegatedTenant(baseline.delegated);
+          setUser(baseline.user);
         }
         throw err;
       }

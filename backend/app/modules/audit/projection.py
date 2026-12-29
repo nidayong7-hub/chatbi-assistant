@@ -18,13 +18,32 @@ from app.modules.audit.schemas import (
 from app.modules.query_guard.contracts import UserSecurityContext
 
 _PHYS_REF_RE = re.compile(
-    r'(?<![@/\w])"?[a-zA-Z_][a-zA-Z0-9_]*"?\."?[a-zA-Z_][a-zA-Z0-9_]*"?(?![@\w.])'
+    r'(?<![@/\w])'
+    r'(?:"[^"\r\n]+\"\."[^"\r\n]+"|`[^`\r\n]+`\.`[^`\r\n]+`|\[[^\]\r\n]+\]\.\[[^\]\r\n]+\]'
+    r'|[\w\u4e00-\u9fff-]+\.[\w\u4e00-\u9fff-]+)'
+    r'(?![@\w.])'
 )
+_SQL_TABLE_CTX_RE = re.compile(
+    r'(\b(?:FROM|JOIN|INTO|TABLE|UPDATE)\s+)(?:"[^"\r\n]+"|`[^`\r\n]+`|\[[^\]\r\n]+\]|[\w\u4e00-\u9fff.-]+)',
+    re.IGNORECASE,
+)
+_PREVIEW_HEADER_RE = re.compile(r'(\[数据浏览预览\]\s+)([^\s(]+)')
 
 
 def _redact_physical_refs(text: str) -> str:
-    """Mask schema.table physical identifiers for non-privileged viewers."""
-    return _PHYS_REF_RE.sub("[数据表]", text)
+    """Mask schema.table, quoted/CJK/hyphenated identifiers, and bare table names for viewers."""
+
+    def _mask_dotted(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        # Preserve plain decimals (1.5) and version tags (v2.0)
+        if re.fullmatch(r"\d+\.\d+", tok) or re.fullmatch(r"v\d+\.\d+", tok, re.IGNORECASE):
+            return tok
+        return "[数据表]"
+
+    masked = _PHYS_REF_RE.sub(_mask_dotted, text)
+    masked = _SQL_TABLE_CTX_RE.sub(r"\1[数据表]", masked)
+    masked = _PREVIEW_HEADER_RE.sub(r"\1[数据表]", masked)
+    return masked
 
 
 _SAFE_SPAN_SUMMARY: dict[str, str] = {

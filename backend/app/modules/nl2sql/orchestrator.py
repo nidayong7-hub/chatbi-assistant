@@ -889,8 +889,9 @@ class NL2SQLOrchestrator:
             )
             can_user_unmodeled = user_ctx.permits("chat:unmodeled_query")
             allow_unmodeled_fallback = False
-            if can_user_unmodeled and not (domain_obj and domain_obj.no_egress) and allowed_ds_ids:
-                ds_unmod_rows = list(
+            scope_no_egress = bool(domain_obj and domain_obj.no_egress)
+            if allowed_ds_ids:
+                ds_scope_rows = list(
                     (
                         await self._session.execute(
                             select(DataSource).where(
@@ -902,12 +903,47 @@ class NL2SQLOrchestrator:
                     .scalars()
                     .all()
                 )
-                allow_unmodeled_fallback = any(
-                    d.allow_unmodeled_query
-                    and d.engine_type.lower() != "duckdb"
-                    and not (d.connection_meta_json or {}).get("no_egress")
-                    for d in ds_unmod_rows
+                if any((d.connection_meta_json or {}).get("no_egress") for d in ds_scope_rows):
+                    scope_no_egress = True
+                if can_user_unmodeled and not (domain_obj and domain_obj.no_egress):
+                    allow_unmodeled_fallback = any(
+                        d.allow_unmodeled_query
+                        and d.engine_type.lower() != "duckdb"
+                        and not (d.connection_meta_json or {}).get("no_egress")
+                        for d in ds_scope_rows
+                    )
+            if not scope_no_egress:
+                # Check candidate domains/datasets for any no_egress flag before calling embeddings.
+                dom_filter = allowed_domain_filter(user_ctx)
+                dom_ne_stmt = select(Domain.id).where(
+                    Domain.tenant_id == user_ctx.effective_tenant_id,
+                    Domain.is_active.is_(True),
+                    Domain.no_egress.is_(True),
                 )
+                ds_ne_stmt = select(Dataset.id).where(
+                    Dataset.tenant_id == user_ctx.effective_tenant_id,
+                    Dataset.is_active.is_(True),
+                    Dataset.no_egress.is_(True),
+                )
+                if domain_obj is not None:
+                    dom_ne_stmt = dom_ne_stmt.where(Domain.id == domain_obj.id)
+                    ds_ne_stmt = ds_ne_stmt.where(Dataset.domain_id == domain_obj.id)
+                elif dom_filter is not None:
+                    if not dom_filter:
+                        dom_ne_stmt = dom_ne_stmt.where(Domain.id.in_([]))
+                        ds_ne_stmt = ds_ne_stmt.where(Dataset.domain_id.in_([]))
+                    else:
+                        dom_ne_stmt = dom_ne_stmt.where(Domain.id.in_(dom_filter))
+                        ds_ne_stmt = ds_ne_stmt.where(Dataset.domain_id.in_(dom_filter))
+                if dataset_id is not None:
+                    ds_ne_stmt = ds_ne_stmt.where(Dataset.id == dataset_id)
+                elif user_ctx.scopes is not None:
+                    ds_ne_stmt = ds_ne_stmt.where(Dataset.id.in_(list(user_ctx.scopes) or []))
+                if (
+                    (await self._session.execute(dom_ne_stmt.limit(1))).first() is not None
+                    or (await self._session.execute(ds_ne_stmt.limit(1))).first() is not None
+                ):
+                    scope_no_egress = True
 
             core_terms = extract_core_business_terms(rewritten_question)
             stage1_res = Stage1CatalogResult(core_terms=core_terms)
@@ -926,6 +962,7 @@ class NL2SQLOrchestrator:
                     allowed_datasource_ids=allowed_ds_ids,
                     settings=self._settings,
                     embedding_provider=self._embedding_provider,
+                    query_no_egress=scope_no_egress,
                 )
 
             stage2_allowed_dataset_ids = (
@@ -987,7 +1024,7 @@ class NL2SQLOrchestrator:
                     filter_stats=search_filter_stats,
                     settings=self._settings,
                     embedding_provider=self._embedding_provider,
-                    query_no_egress=bool(domain_obj and domain_obj.no_egress),
+                    query_no_egress=scope_no_egress,
                     core_terms=core_terms,
                 )
                 if stage1_res.catalog_available:

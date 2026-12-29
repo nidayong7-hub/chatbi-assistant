@@ -575,15 +575,14 @@ async def build_context(
     cfg = Config.model_validate(state.config if state else {})
     member = cfg.members.get(str(user.id)) or Membership()
 
-    # Delegated super_admin is strictly stripped of all home-tenant business roles.
-    effective_roles = (
-        ["super_admin"] if (is_delegated and "super_admin" in roles) else list(roles)
-    )
+    # Delegated context is unconditionally restricted to platform governance identity,
+    # stripping ALL home-tenant business roles regardless of caller-supplied role list.
+    effective_roles = ["super_admin"] if is_delegated else list(roles)
 
     best_tier, can_export, caps = merged_capabilities(
         cfg,
         effective_roles,
-        is_delegated_super_admin=("super_admin" in effective_roles and is_delegated),
+        is_delegated_super_admin=is_delegated,
     )
     has_admin_tier = best_tier == "admin"
 

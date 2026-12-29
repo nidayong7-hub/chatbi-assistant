@@ -1080,7 +1080,8 @@ async def test_r2_11_dashboard_audit_records_denied_and_error_outcomes(
         domain=SimpleNamespace(id=seeded_users["viewer"]["domain_id"]),
         db=db_session,
     )
-    await _audit_dashboard_op(view, "筛选选项", 0.0, 0, "STALE_LAYOUT")
+    await _audit_dashboard_op(view, "筛选选项", 0.0, 0, "LAYOUT_STALE")
+    await _audit_dashboard_op(view, "导出", 0.0, 0, "RESULT_EXPIRED")
     await _audit_dashboard_op(view, "查询", 0.0, 0, "RuntimeError")
     await _audit_dashboard_op(view, "查询", 0.0, 3, None)
 
@@ -1092,6 +1093,379 @@ async def test_r2_11_dashboard_audit_records_denied_and_error_outcomes(
         )
     )
     statuses = {t.error_code: t.execution_status for t in traces}
-    assert statuses["STALE_LAYOUT"] == "denied"
+    assert statuses["LAYOUT_STALE"] == "denied"
+    assert statuses["RESULT_EXPIRED"] == "denied"
     assert statuses["RuntimeError"] == "error"
     assert statuses[None] == "success"
+
+
+async def test_r3_1_single_role_snapshot_and_forced_delegation_strip(
+    db_session: AsyncSession, seeded_users: dict[str, dict[str, object]]
+) -> None:
+    """R3 Item 1: Single role snapshot + unconditional delegation strip + mgmt consistency."""
+    from app.db.models import Role, UserRole
+    from app.modules.access.engine import build_context
+    from app.modules.access.management import _get_user_roles_map
+
+    repo = AuthRepository(db_session)
+    t2 = Tenant(code="r3_deleg", name="R3 Deleg", status="active")
+    db_session.add(t2)
+    await db_session.flush()
+    fake_sa = Role(tenant_id=t2.id, name="super_admin", scope="tenant", is_system=False)
+    db_session.add(fake_sa)
+    await db_session.flush()
+    user = await db_session.get(User, seeded_users["admin"]["id"])
+    home_t = await db_session.get(Tenant, DEFAULT_TENANT_ID)
+
+    # Single-query snapshot
+    names, is_super = await repo.get_role_snapshot(user.id, tenant_id=DEFAULT_TENANT_ID)
+    assert "admin" in names
+    assert is_super is False
+
+    # Unconditional delegation strip even when roles does NOT contain super_admin
+    ctx = await build_context(
+        db_session, user, ["admin", "analyst"], home_tenant=home_t, acting_tenant=t2
+    )
+    assert ctx.roles == ["super_admin"]
+    assert ctx.capabilities == ["governance:manage", "platform:manage_tenants"]
+    assert ctx.scopes == {}
+
+    # Management role map excludes tenant-scoped fake super_admin identically to AuthRepository
+    u2 = User(
+        tenant_id=t2.id,
+        username="r3_u2",
+        email="r3_u2@t2.local",
+        display_name="R3 U2",
+        password_hash=hash_password("Pass!2026"),
+        is_active=True,
+    )
+    db_session.add(u2)
+    await db_session.flush()
+    db_session.add(UserRole(user_id=u2.id, role_id=fake_sa.id))
+    await db_session.commit()
+    role_map = await _get_user_roles_map(db_session, t2.id, [u2.id])
+    assert role_map[u2.id] == []
+
+
+def test_r3_2_audit_projection_redacts_quoted_cjk_hyphen_and_bare_tables() -> None:
+    """R3 Item 2: _redact_physical_refs covers quoted, CJK, hyphenated, and bare tables."""
+    from app.modules.audit.projection import _redact_physical_refs
+
+    sample = (
+        '[数据浏览预览] raw_sandbox_tbl '
+        'SELECT * FROM "业务-库"."销售_明细" JOIN `sec-db`.`订单表` '
+        'JOIN [dbo].[客户-信息] WHERE rate = 1.5 AND ver = v2.0'
+    )
+    out = _redact_physical_refs(sample)
+    assert "raw_sandbox_tbl" not in out
+    assert "销售_明细" not in out
+    assert "订单表" not in out
+    assert "客户-信息" not in out
+    assert "1.5" in out
+    assert "v2.0" in out
+
+
+async def test_r3_3_missing_scope_fail_closed_expr_change_and_entities_cls(
+    db_session: AsyncSession, seeded_users: dict[str, dict[str, object]]
+) -> None:
+    """R3 Item 3: Missing scope strips examples; expr change clears enums; entities AST CLS."""
+    from app.modules.nl2sql.entities import hide_candidates
+    from app.modules.nl2sql.policy_loader import ResolvedDatasetBundle
+    from app.modules.query_guard.contracts import CLSRule
+    from app.modules.semantic.repository import SemanticRepository
+    from app.modules.semantic.schemas import DimensionUpdate
+    from app.modules.semantic.service import SemanticService
+
+    ds_id = uuid.uuid4()
+    dim = Dimension(
+        id=uuid.uuid4(),
+        dataset_id=ds_id,
+        code="p",
+        name="P",
+        column_expr="UPPER(t.phone_num)",
+        value_mode="enum",
+        enum_values_json=["13800001111"],
+        synonyms_json=["vip=13800001111", "电话"],
+        metadata_json={"sample": "13800001111"},
+    )
+    empty_scope_ctx = UserSecurityContext(
+        user_id=uuid.uuid4(),
+        username="u",
+        email="u@example.com",
+        roles=["viewer"],
+        scopes={},
+    )
+    scrubbed = scrub_examples(dim, empty_scope_ctx)
+    assert scrubbed.enum_values_json == []
+    assert scrubbed.metadata_json == {}
+    assert scrubbed.is_sensitive is True
+    assert scrubbed.synonyms_json == ["电话"]
+
+    dom = await db_session.get(Domain, seeded_users["viewer"]["domain_id"])
+    src = DataSource(
+        tenant_id=DEFAULT_TENANT_ID,
+        name="ent_dw",
+        engine_type="postgres",
+        credentials_encrypted="x",
+        encryption_key_version=1,
+        is_read_only=True,
+        is_active=True,
+        last_test_status="ok_readonly",
+    )
+    db_session.add(src)
+    await db_session.flush()
+    ds = Dataset(
+        tenant_id=DEFAULT_TENANT_ID,
+        domain_id=dom.id,
+        datasource_id=src.id,
+        code="ent_ds",
+        name="Ent DS",
+        source_schema="public",
+        source_table="ent_tbl",
+        columns_json=[{"name": "phone_num"}, {"name": "city"}],
+        is_active=True,
+    )
+    db_session.add(ds)
+    await db_session.flush()
+    bundle = ResolvedDatasetBundle(
+        domain=dom,
+        dataset=ds,
+        datasource=src,
+        dialect="postgres",
+        rls_rules=[],
+        cls_rules=[CLSRule(column_name="phone_num", action="mask_partial")],
+        mapped=True,
+    )
+    assert hide_candidates(bundle, dim) is True
+
+    # Updating column_expr clears stale enum cache
+    db_dim = Dimension(
+        tenant_id=DEFAULT_TENANT_ID,
+        dataset_id=ds.id,
+        code="dim_expr_upd",
+        name="Dim Upd",
+        column_expr="city",
+        value_mode="enum",
+        enum_values_json=["Shanghai"],
+        metadata_json={"enum_items": [{"code": "Shanghai", "label": "上海"}]},
+        is_active=True,
+    )
+    db_session.add(db_dim)
+    await db_session.commit()
+    admin_ctx = UserSecurityContext(
+        user_id=seeded_users["admin"]["id"],
+        tenant_id=DEFAULT_TENANT_ID,
+        username="admin",
+        email="admin@example.com",
+        roles=["admin"],
+        capabilities=["governance:manage", "semantic:manage"],
+        allowed_domain_ids=[dom.id],
+    )
+    updated = await SemanticService(SemanticRepository(db_session)).update_dimension(
+        db_dim.id, DimensionUpdate(column_expr="region"), admin_ctx
+    )
+    assert updated.enum_values_json == []
+    assert "enum_items" not in (updated.metadata_json or {})
+
+
+async def test_r3_4_mixed_scope_with_no_egress_never_calls_external_embedding(
+    db_session: AsyncSession, seeded_users: dict[str, dict[str, object]]
+) -> None:
+    """R3 Item 4: Mixed candidates with any no_egress target call external embedder 0 times."""
+    from unittest.mock import AsyncMock
+
+    from app.db.models.semantic import SemanticEmbedding
+    from app.modules.semantic.embeddings.config import EmbeddingProfile
+    from app.modules.semantic.retrieval import hybrid_search
+    from app.modules.semantic.schemas import SemanticSearchRequest
+
+    dom = await db_session.get(Domain, seeded_users["viewer"]["domain_id"])
+    src = DataSource(
+        tenant_id=DEFAULT_TENANT_ID,
+        name="mix_dw",
+        engine_type="postgres",
+        credentials_encrypted="x",
+        encryption_key_version=1,
+        is_read_only=True,
+        is_active=True,
+        last_test_status="ok_readonly",
+    )
+    db_session.add(src)
+    await db_session.flush()
+    ds_open = Dataset(
+        tenant_id=DEFAULT_TENANT_ID,
+        domain_id=dom.id,
+        datasource_id=src.id,
+        code="mix_open",
+        name="Open DS",
+        source_schema="public",
+        source_table="open_tbl",
+        no_egress=False,
+        is_active=True,
+    )
+    ds_locked = Dataset(
+        tenant_id=DEFAULT_TENANT_ID,
+        domain_id=dom.id,
+        datasource_id=src.id,
+        code="mix_locked",
+        name="Locked DS",
+        source_schema="public",
+        source_table="locked_tbl",
+        no_egress=True,
+        is_active=True,
+    )
+    db_session.add_all([ds_open, ds_locked])
+    await db_session.flush()
+    db_session.add(
+        SemanticEmbedding(
+            tenant_id=DEFAULT_TENANT_ID,
+            entity_type="dataset",
+            entity_id=ds_open.id,
+            domain_id=dom.id,
+            dataset_id=ds_open.id,
+            provider="openai_compatible",
+            model_name="bge-ext",
+            model_version="v1",
+            dimension=3,
+            content_hash="abc",
+            status="ready",
+            no_egress=False,
+            is_sensitive=False,
+            embedding=[0.1, 0.2, 0.3],
+        )
+    )
+    await db_session.commit()
+
+    ext_provider = MagicMock()
+    ext_provider.profile = EmbeddingProfile(
+        provider="siliconflow",
+        endpoint_url="https://api.example.com/v1/embeddings",
+        model_name="bge-ext",
+        model_version="v1",
+        dimension=3,
+        send_dimensions_param=False,
+        allow_external=True,
+        is_external_endpoint=True,
+        timeout_seconds=10.0,
+        batch_size=16,
+        max_retries=0,
+        api_key_source="EMBEDDING_API_KEY",
+    )
+    ext_provider.embed_texts = AsyncMock(return_value=[[0.1, 0.2, 0.3]])
+
+    resp = await hybrid_search(
+        db_session,
+        SemanticSearchRequest(query="敏感问题", entity_types=["dataset"], top_k=5),
+        tenant_id=DEFAULT_TENANT_ID,
+        allowed_domain_ids={dom.id},
+        allowed_datasource_ids={src.id},
+        embedding_provider=ext_provider,
+    )
+    assert resp.degradation_reason == "NO_EGRESS_POLICY"
+    assert ext_provider.embed_texts.await_count == 0
+
+
+async def test_r3_6_logout_revokes_entire_rotation_chain_and_suspend_locks_users(
+    db_session: AsyncSession,
+    seeded_users: dict[str, dict[str, object]],
+    test_settings: Settings,
+) -> None:
+    """R3 Item 6: Logout with old token + sid revokes rotated child; suspend locks users."""
+    from app.modules.auth.service import AuthService
+    from app.modules.tenants.repository import TenantRepository
+
+    repo = AuthRepository(db_session)
+    now = datetime.now(tz=UTC)
+    uid = seeded_users["viewer"]["id"]
+    h1 = hash_refresh_token("tok-v1")
+    h2 = hash_refresh_token("tok-v2")
+    t1 = RefreshToken(
+        tenant_id=DEFAULT_TENANT_ID,
+        user_id=uid,
+        token_hash=h1,
+        replaced_by_hash=h2,
+        expires_at=now + timedelta(days=1),
+        revoked_at=now,
+    )
+    t2 = RefreshToken(
+        tenant_id=DEFAULT_TENANT_ID,
+        user_id=uid,
+        token_hash=h2,
+        expires_at=now + timedelta(days=1),
+    )
+    db_session.add_all([t1, t2])
+    await db_session.commit()
+
+    await AuthService(repo, test_settings).logout(raw_refresh_token="tok-v1", sid=t1.id)
+    await db_session.refresh(t2)
+    assert t2.revoked_at is not None
+
+    # Tenant suspend bulk revoke executes user locking + revokes remaining active tokens
+    t3 = RefreshToken(
+        tenant_id=DEFAULT_TENANT_ID,
+        user_id=uid,
+        token_hash=hash_refresh_token("tok-v3"),
+        expires_at=now + timedelta(days=1),
+    )
+    db_session.add(t3)
+    await db_session.commit()
+    revoked_count = await TenantRepository(db_session).revoke_all_tenant_refresh_tokens(
+        DEFAULT_TENANT_ID
+    )
+    await db_session.commit()
+    assert revoked_count >= 1
+    await db_session.refresh(t3)
+    assert t3.revoked_at is not None
+
+
+async def test_r3_7_chat_export_does_not_record_success_on_serialization_error(
+    db_session: AsyncSession,
+    seeded_users: dict[str, dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 Item 7: Chat export records outcome=error (never success) when serialization fails."""
+    import app.modules.chat.service as chat_svc_mod
+
+    sess = ChatSession(
+        tenant_id=DEFAULT_TENANT_ID,
+        user_id=seeded_users["admin"]["id"],
+        title="ser_err",
+    )
+    db_session.add(sess)
+    await db_session.flush()
+    admin_ctx = UserSecurityContext(
+        user_id=seeded_users["admin"]["id"],
+        username="admin",
+        email="admin@example.com",
+        roles=["admin"],
+        tier="admin",
+        can_export=True,
+        capabilities=["chat:ask", "results:export"],
+    )
+    msg = ChatMessage(
+        session_id=sess.id,
+        role="assistant",
+        content="ok",
+        metadata_json={
+            "access_stamp": admin_ctx.stamp,
+            "columns": ["c1"],
+            "rows": [["v1"]],
+        },
+    )
+    db_session.add(msg)
+    await db_session.commit()
+
+    def _boom(*args: object, **kwargs: object) -> str:
+        raise RuntimeError("boom serialization")
+
+    monkeypatch.setattr(chat_svc_mod, "_safe_csv_cell", _boom)
+    svc = ChatService(repo=ChatRepository(db_session), connector_resolver=MagicMock())
+    with pytest.raises(RuntimeError, match="boom serialization"):
+        await svc.export_message_result(msg.id, admin_ctx, output_format="csv")
+
+    traces = list(
+        await db_session.scalars(select(QueryTrace).where(QueryTrace.track == "export"))
+    )
+    assert len(traces) == 1
+    assert traces[0].execution_status == "error"
+    assert traces[0].error_code == "RuntimeError"

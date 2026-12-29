@@ -795,30 +795,44 @@ class ChatService:
         if isinstance(expected_row_count, int) and expected_row_count > len(rows):
             meta_truncated = True
 
+        try:
+            if output_format == "json":
+                records = [dict(zip(columns, r, strict=False)) for r in rows]
+                content = json.dumps(
+                    {
+                        "message_id": str(msg.id),
+                        "columns": columns,
+                        "row_count": len(records),
+                        "truncated": meta_truncated,
+                        "rows": records,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                media_type = "application/json"
+                filename = f"chatbi-export-{msg.id}.json"
+            else:
+                buf = io.StringIO()
+                writer = csv.writer(buf)
+                writer.writerow([_safe_csv_cell(c) for c in columns])
+                for row in rows:
+                    writer.writerow([_safe_csv_cell(v) for v in row])
+                content = "\ufeff" + buf.getvalue()
+                media_type = "text/csv; charset=utf-8"
+                filename = f"chatbi-export-{msg.id}.csv"
+        except Exception as exc:
+            await self._audit_export(
+                user_ctx,
+                message_id,
+                output_format=output_format,
+                error_code=type(exc).__name__,
+            )
+            raise
+
         await self._audit_export(
             user_ctx,
             message_id,
             output_format=output_format,
             row_count=len(rows),
         )
-        if output_format == "json":
-            records = [dict(zip(columns, r, strict=False)) for r in rows]
-            content = json.dumps(
-                {
-                    "message_id": str(msg.id),
-                    "columns": columns,
-                    "row_count": len(records),
-                    "truncated": meta_truncated,
-                    "rows": records,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-            return content, "application/json", f"chatbi-export-{msg.id}.json"
-
-        buf = io.StringIO()
-        writer = csv.writer(buf)
-        writer.writerow([_safe_csv_cell(c) for c in columns])
-        for row in rows:
-            writer.writerow([_safe_csv_cell(v) for v in row])
-        return "\ufeff" + buf.getvalue(), "text/csv; charset=utf-8", f"chatbi-export-{msg.id}.csv"
+        return content, media_type, filename

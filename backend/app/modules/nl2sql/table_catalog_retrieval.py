@@ -415,6 +415,7 @@ async def run_stage1_catalog_retrieval(
     allowed_dataset_ids: set[uuid.UUID] | None = None,
     settings: Settings | None = None,
     embedding_provider: EmbeddingProvider | None = None,
+    query_no_egress: bool = False,
 ) -> Stage1CatalogResult:
     """Stage 1: Three-channel RRF recall over table_catalog_entries + core-term coverage gate."""
     cfg = settings or get_settings()
@@ -509,7 +510,7 @@ async def run_stage1_catalog_retrieval(
         allowed_dataset_ids=allowed_dataset_ids,
         settings=cfg,
         embedding_provider=embedding_provider,
-        query_no_egress=bool(domain_obj and domain_obj.no_egress),
+        query_no_egress=bool(query_no_egress or (domain_obj and domain_obj.no_egress)),
         core_terms=core_terms,
     )
     res.catalog_hits = search_resp.hits

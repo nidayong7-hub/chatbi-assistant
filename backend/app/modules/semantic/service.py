@@ -134,10 +134,23 @@ def _dimension_cls_level(dim: Dimension, scope: dict[str, Any]) -> str:
 
 
 def scrub_examples(row: T, ctx: UserSecurityContext) -> T:  # noqa: UP047 - Python 3.11
-    """Enforce row-level example scrubbing AND independent column-level CLS protection."""
-    scope = (ctx.scopes or {}).get(row.dataset_id, {})
+    """Enforce row-level example scrubbing AND independent column-level CLS (fail-closed)."""
+    scope = (ctx.scopes or {}).get(row.dataset_id)
     if not scope:
-        return row
+        # Missing dataset scope -> fail closed: strip all examples and sensitive metadata.
+        from sqlalchemy import inspect
+
+        projected = type(row)(
+            **{c.key: getattr(row, c.key) for c in inspect(type(row)).column_attrs}
+        )
+        projected.metadata_json = {}
+        if isinstance(projected, Dimension):
+            projected.enum_values_json = []
+            projected.is_sensitive = True
+            projected.synonyms_json = [
+                s for s in (projected.synonyms_json or []) if "=" not in str(s)
+            ]
+        return projected
     row_restricted = scope.get("row_mode") != "all_rows"
     col_cls = _dimension_cls_level(row, scope) if isinstance(row, Dimension) else "allow"
     col_restricted = col_cls in ("deny", "mask_partial")
@@ -778,6 +791,7 @@ class SemanticService:
             and (payload.is_time_dimension or dim.value_mode == "time")
         ):
             updates["value_mode"] = "time" if payload.is_time_dimension else "enum"
+        expr_changed = "column_expr" in updates and updates["column_expr"] != dim.column_expr
         if any(
             k in updates and updates[k] != getattr(dim, k)
             for k in (
@@ -797,7 +811,7 @@ class SemanticService:
             }:
                 setattr(dim, field, val)
         dim.is_time_dimension = dim.value_mode == "time"
-        if dim.value_mode != "enum":
+        if dim.value_mode != "enum" or expr_changed:
             dim.enum_values_json = []
             dim.metadata_json = {k: v for k, v in dim.metadata_json.items() if k != "enum_items"}
         validate_options(DimensionOptions.model_validate(dim, from_attributes=True).model_dump())

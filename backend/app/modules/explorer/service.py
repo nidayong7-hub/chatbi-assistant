@@ -297,6 +297,9 @@ class ExplorerService:
                             else ds_obj.source_table
                         )
                         return self._match_table(tables, {}, target_ref)
+            # Support opaque datasource UUID for unregistered single-table DuckDB sandboxes.
+            if len(tables) == 1:
+                return tables[0]
         req_schema, req_table = _split_table_ref(table_ref)
         matches = [
             t
@@ -413,9 +416,24 @@ class ExplorerService:
                 else "TABLE"
             )
             opaque_id = (
-                str(dataset.id) if (dataset is not None and not is_privileged) else t.table_name
+                str(dataset.id)
+                if (dataset is not None and not is_privileged)
+                else (
+                    str(ds.id)
+                    if (not is_privileged and ds.engine_type.lower() == "duckdb")
+                    else t.table_name
+                )
             )
             display_schema = (t.schema_name or "main") if is_privileged else ""
+            safe_cn_name = (
+                dataset.name
+                if dataset
+                else (
+                    ds.name
+                    if (not is_privileged and ds.engine_type.lower() == "duckdb")
+                    else (t.comment or t.table_name)
+                )
+            )
             result_tables.append(
                 ExplorerTableSchema(
                     id=opaque_id,
@@ -423,7 +441,7 @@ class ExplorerService:
                     dsName=ds.name,
                     schema_name=display_schema,
                     type=table_type,
-                    cnName=dataset.name if dataset else (t.comment or t.table_name),
+                    cnName=safe_cn_name,
                     rowsEst=_format_rows_est(t.row_estimate),
                     domain=domain.name
                     if domain
@@ -866,7 +884,13 @@ class ExplorerService:
         await self._audit_repo.commit()
 
         opaque_table_id = (
-            str(dataset.id) if (dataset is not None and not is_privileged) else table.table_name
+            str(dataset.id)
+            if (dataset is not None and not is_privileged)
+            else (
+                str(ds.id)
+                if (not is_privileged and ds.engine_type.lower() == "duckdb")
+                else table.table_name
+            )
         )
         return ExplorerPreviewResponse(
             tableId=opaque_table_id,

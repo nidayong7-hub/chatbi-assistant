@@ -190,9 +190,13 @@ describe("Tenant delegation rollback, refresh preservation & menu count sync (H8
       path.resolve(process.cwd(), "src/components/layout/app-shell.tsx"),
       "utf8"
     );
-    assert.match(providerSrc, /setActiveTenantId\(prevTenantId\)/);
-    assert.match(providerSrc, /setDelegatedTenant\(prevDelegated\)/);
-    assert.match(providerSrc, /setUser\(prevUser\)/);
+    assert.match(providerSrc, /confirmedTenantRef/);
+    assert.match(providerSrc, /switchSeqRef/);
+    assert.match(providerSrc, /const baseline = confirmedTenantRef\.current;/);
+    assert.match(providerSrc, /setActiveTenantId\(baseline\.activeTenantId\)/);
+    assert.match(providerSrc, /setDelegatedTenant\(baseline\.delegated\)/);
+    assert.match(providerSrc, /setUser\(baseline\.user\)/);
+    assert.match(providerSrc, /const reqEpoch=getSessionEpoch\(\)/);
     assert.match(providerSrc, /throw err;/);
     assert.match(providerSrc, /switchUser\(profile,\s*\{\s*preserveDelegation:\s*true\s*\}\)/);
     assert.match(tenantsSrc, /try\s*\{\s*await switchActiveTenant\(/);

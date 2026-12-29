@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
+from sqlalchemy import select
+
 from app.core.config import Settings
 from app.core.errors import BadRequestError, ForbiddenError, NotFoundError, UnauthorizedError
 from app.core.security import (
@@ -19,7 +21,7 @@ from app.core.security import (
     password_needs_rehash,
     verify_password,
 )
-from app.db.models.auth import User
+from app.db.models.auth import RefreshToken, User
 from app.db.models.tenant import Tenant
 from app.modules.access.engine import build_context, merged_capabilities
 from app.modules.access.models import Config
@@ -293,18 +295,33 @@ class AuthService:
             refresh_token=new_raw_refresh,
         )
 
-    async def logout(self, *, raw_refresh_token: str | None) -> None:
-        if not raw_refresh_token:
+    async def logout(
+        self,
+        *,
+        raw_refresh_token: str | None,
+        sid: uuid.UUID | None = None,
+    ) -> None:
+        token_hash = hash_refresh_token(raw_refresh_token) if raw_refresh_token else None
+        stored = await self._repo.get_refresh_token_by_hash(token_hash) if token_hash else None
+        target_user_id: uuid.UUID | None = stored.user_id if stored is not None else None
+        if target_user_id is None and sid is not None:
+            sid_tok = (
+                await self._repo.session.execute(
+                    select(RefreshToken.user_id).where(RefreshToken.id == sid)
+                )
+            ).scalar_one_or_none()
+            target_user_id = sid_tok
+        if target_user_id is None:
             return
-        token_hash = hash_refresh_token(raw_refresh_token)
-        stored = await self._repo.get_refresh_token_by_hash(token_hash)
-        if stored is None:
-            return
-        # Serialize logout revocation with concurrent /auth/refresh via user row lock.
-        await self._repo.lock_user(stored.user_id)
-        stored = await self._repo.get_refresh_token_by_hash(token_hash)
-        if stored is not None and stored.revoked_at is None:
-            await self._repo.revoke_refresh_token(stored)
+        # Serialize logout revocation with concurrent /auth/refresh via user row lock,
+        # and revoke the ENTIRE rotation chain (covering both old token & newly rotated tokens).
+        await self._repo.lock_user(target_user_id)
+        revoked = await self._repo.revoke_refresh_token_chain(
+            user_id=target_user_id,
+            seed_token_id=sid,
+            seed_token_hash=token_hash,
+        )
+        if revoked or (stored is not None and stored.revoked_at is None):
             await self._repo.commit()
 
     async def authenticate_access_token(
@@ -357,8 +374,7 @@ class AuthService:
                     "Session has been revoked; please sign in again",
                     code="SESSION_REVOKED",
                 )
-        roles = await self._repo.get_user_roles(user.id, tenant_id=tenant.id)
-        is_super = await self._repo.has_platform_super_admin_role(user.id)
+        roles, is_super = await self._repo.get_role_snapshot(user.id, tenant_id=tenant.id)
 
         acting_tenant = tenant
         if requested_tenant_id is not None and requested_tenant_id != tenant.id:

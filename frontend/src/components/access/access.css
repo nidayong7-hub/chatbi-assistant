@@ -495,10 +495,12 @@
 
 .access-v2 {
   overflow: auto;
-  height: 100dvh;
+  height: 100%;
+  flex: 1;
+  min-height: 0;
 }
 .access-v2 .layout {
-  min-height: calc(100dvh - 65px);
+  min-height: 100%;
 }
 .access-v2 h1,
 .access-v2 h2,

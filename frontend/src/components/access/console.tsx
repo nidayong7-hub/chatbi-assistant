@@ -1,6 +1,5 @@
 "use client";
 import { useState, useEffect, useRef } from "react";
-import Link from "next/link";
 import {
   Users,
   Network,
@@ -9,12 +8,10 @@ import {
   SlidersHorizontal,
   Eye,
   History,
-  ChartNoAxesColumn,
 } from "lucide-react";
 import { apiFetch, ApiError, getSessionSignal, USE_MOCK } from "@/lib/api";
 import { isAdminUser } from "@/lib/authz";
 import { useApp } from "@/components/providers/app-provider";
-import { UserMenu } from "@/components/layout/user-menu";
 import {
   blank,
   industry,
@@ -39,7 +36,7 @@ const pages = [
   "用户属性",
   "数据权限",
   "权限预览",
-  "变更审计",
+  "审计日志",
 ];
 const icons = [
   Users,
@@ -161,6 +158,12 @@ export function AccessConsole({ initial = 0 }: { initial?: number }) {
   const [note, notify] = useState("");
   const top = useRef<HTMLDivElement>(null);
   const admin = isAdminUser(user);
+  useEffect(() => {
+    selectPage(initial);
+    edit(undefined);
+    fail("");
+    notify("");
+  }, [initial]);
   useEffect(() => {
     if (!admin || USE_MOCK) return;
     let alive = true;
@@ -334,54 +337,9 @@ export function AccessConsole({ initial = 0 }: { initial?: number }) {
   }
   return (
     <div className="access-v2" ref={top}>
-      <header>
-        <div className="row">
-          <Link className="brand" href="/">
-            <span className="logo">
-              <ChartNoAxesColumn />
-            </span>
-            智能问数
-          </Link>
-          <span className="hide muted"> / 系统管理</span>
-        </div>
-        <div className="row">
-          <small>可选模板</small>
-          <div className="seg">
-            <button
-              className={!pending ? "on" : ""}
-              onClick={() => loadTemplate(undefined)}
-            >
-              空白企业
-            </button>
-            <button onClick={() => loadTemplate(industry(false))}>
-              公安示例
-            </button>
-            <button onClick={() => loadTemplate(industry(true))}>
-              医疗示例
-            </button>
-          </div>
-          <button
-            onClick={() => document.getElementById("access-template")?.click()}
-          >
-            导入
-          </button>
-          <input
-            id="access-template"
-            hidden
-            type="file"
-            accept=".json"
-            onChange={(e) => {
-              void readFile(e.target.files?.[0]);
-              e.target.value = "";
-            }}
-          />
-          <button onClick={download}>导出模板</button>
-          <UserMenu />
-        </div>
-      </header>
       <div className="layout">
         <aside>
-          <div className="eyebrow">我的企业</div>
+          <div className="eyebrow">系统管理</div>
           <nav>
             {pages.map((p, i) => {
               const Icon = icons[i];
@@ -397,12 +355,47 @@ export function AccessConsole({ initial = 0 }: { initial?: number }) {
               );
             })}
           </nav>
-          <hr />
-          <Link href="/" className="link">
-            ← 返回工作台
-          </Link>
         </aside>
         <main>
+          <div className="between" style={{ marginBottom: 14 }}>
+            <div className="row">
+              <small>可选模板</small>
+              <div className="seg">
+                <button
+                  className={!pending ? "on" : ""}
+                  onClick={() => loadTemplate(undefined)}
+                >
+                  空白企业
+                </button>
+                <button onClick={() => loadTemplate(industry(false))}>
+                  公安示例
+                </button>
+                <button onClick={() => loadTemplate(industry(true))}>
+                  医疗示例
+                </button>
+              </div>
+            </div>
+            <div className="row">
+              <button
+                onClick={() =>
+                  document.getElementById("access-template")?.click()
+                }
+              >
+                导入
+              </button>
+              <input
+                id="access-template"
+                hidden
+                type="file"
+                accept=".json"
+                onChange={(e) => {
+                  void readFile(e.target.files?.[0]);
+                  e.target.value = "";
+                }}
+              />
+              <button onClick={download}>导出模板</button>
+            </div>
+          </div>
           {error && (
             <div role="alert" className="notice error">
               {error}{" "}

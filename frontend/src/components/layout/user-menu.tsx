@@ -1,7 +1,6 @@
 "use client";
 
 import * as React from "react";
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
 import {
@@ -19,7 +18,6 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
-  Users,
 } from "lucide-react";
 import { opName } from "@/components/access/model";
 import { useApp } from "@/components/providers/app-provider";
@@ -384,41 +382,6 @@ export function UserMenu() {
                 <KeyRound className="h-4 w-4 shrink-0 text-cb-text-2" />
                 <span>修改密码</span>
               </button>
-
-              {isAdmin && (
-                <>
-                  <div className="my-1 border-t border-cb-border" />
-                  <div className="px-2.5 pb-0.5 pt-1 text-[10.5px] font-semibold text-cb-text-4">
-                    管理员快捷入口
-                  </div>
-                  <Link
-                    href="/users"
-                    onClick={() => setMenuOpen(false)}
-                    className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-[12.5px] font-medium text-cb-text transition hover:bg-cb-surface-2"
-                  >
-                    <Users className="h-4 w-4 shrink-0 text-cb-primary" />
-                    <span>用户与权限</span>
-                  </Link>
-                  <Link
-                    href="/governance"
-                    onClick={() => setMenuOpen(false)}
-                    className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-[12.5px] font-medium text-cb-text transition hover:bg-cb-surface-2"
-                  >
-                    <Lock className="h-4 w-4 shrink-0 text-cb-indigo" />
-                    <span>权限与审计</span>
-                  </Link>
-                  {isSuperAdmin && (
-                    <Link
-                      href="/tenants"
-                      onClick={() => setMenuOpen(false)}
-                      className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-[12.5px] font-medium text-cb-text transition hover:bg-cb-surface-2"
-                    >
-                      <Building2 className="h-4 w-4 shrink-0 text-purple-700" />
-                      <span>平台租户管理</span>
-                    </Link>
-                  )}
-                </>
-              )}
 
               <div className="my-1 border-t border-cb-border" />
               <button

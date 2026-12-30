@@ -29,6 +29,7 @@ class ColumnMeta(BaseModel):
     data_type: str
     nullable: bool = True
     is_primary_key: bool = False
+    is_partition_key: bool = False
     comment: str | None = None
 
 

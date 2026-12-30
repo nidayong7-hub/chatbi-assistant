@@ -708,25 +708,68 @@ export function DataExplorer() {
                                 {col.type}
                               </td>
                               <td className="px-3.5 py-2.5">
-                                {col.key === "—" ? (
+                                {!col.key || col.key === "—" ? (
                                   <span className="text-cb-text-4">—</span>
                                 ) : (
-                                  <TrustBadge
-                                    variant={
-                                      col.key.includes("RLS")
-                                        ? "indigo"
-                                        : "blue"
-                                    }
-                                  >
-                                    {col.key}
-                                  </TrustBadge>
+                                  <div className="flex flex-wrap gap-1">
+                                    {col.key
+                                      .split(" · ")
+                                      .filter((part) => part.trim() && part !== "—")
+                                      .map((role) => (
+                                        <TrustBadge
+                                          key={role}
+                                          variant={
+                                            role.includes("RLS") ||
+                                            role.includes("分区")
+                                              ? "indigo"
+                                              : role.includes("时间")
+                                                ? "slate"
+                                                : "blue"
+                                          }
+                                        >
+                                          {role}
+                                        </TrustBadge>
+                                      ))}
+                                  </div>
                                 )}
                               </td>
                               <td className="px-3.5 py-2.5">
                                 <ClsBadge status={col.cls} />
                               </td>
                               <td className="px-3.5 py-2.5 text-cb-text-2">
-                                {col.semantic}
+                                {col.semantic_mappings &&
+                                col.semantic_mappings.length > 0 ? (
+                                  <div className="flex flex-wrap gap-1">
+                                    {col.semantic_mappings.map((label) => (
+                                      <span
+                                        key={label}
+                                        className={cn(
+                                          "inline-flex items-center rounded border px-1.5 py-[1px] text-[11px] font-medium",
+                                          label.includes("高敏") ||
+                                            label.includes("禁出网")
+                                            ? "border-cb-amber-border bg-cb-amber-bg text-cb-amber"
+                                            : label.includes("指标")
+                                              ? "border-cb-primary-border bg-cb-primary-soft text-cb-primary"
+                                              : "border-cb-border bg-cb-surface-2 text-cb-text-2"
+                                        )}
+                                      >
+                                        {label}
+                                      </span>
+                                    ))}
+                                  </div>
+                                ) : col.semantic ? (
+                                  <span
+                                    className={cn(
+                                      col.cls === "denied"
+                                        ? "text-cb-rose"
+                                        : "text-cb-text-2"
+                                    )}
+                                  >
+                                    {col.semantic}
+                                  </span>
+                                ) : (
+                                  <span className="text-cb-text-4">—</span>
+                                )}
                               </td>
                             </tr>
                           ))}

@@ -353,6 +353,7 @@ export interface ExplorerColumn {
   key: string;
   cls: ClsStatus;
   semantic: string;
+  semantic_mappings?: string[];
 }
 
 export interface ExplorerMetricRef {

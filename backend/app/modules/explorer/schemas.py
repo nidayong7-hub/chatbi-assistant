@@ -16,6 +16,7 @@ class ExplorerColumnSchema(BaseModel):
     key: str = ""
     cls: ClsStatus = "normal"
     semantic: str = ""
+    semantic_mappings: list[str] = Field(default_factory=list)
 
 
 class ExplorerMetricRefSchema(BaseModel):

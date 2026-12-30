@@ -448,7 +448,6 @@ export function UserMenu() {
                   </div>
                   <div className="mt-3 border-t border-cb-border pt-2.5">
                     <div className="mb-1.5 text-[11.5px] font-semibold text-cb-text-3">
-                      <p>主组织　{permData.organizations?.[0]??"未分配"}　兼职　{permData.organizations?.slice(1).join("、")||"无"}</p>
                       <p>可用操作　{permData.capabilities.map(opName).join("、")||"无"}</p>
                       <p className="mt-2">本人属性</p>
                     </div>

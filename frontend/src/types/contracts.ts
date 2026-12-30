@@ -17,19 +17,22 @@ export interface UserProfile {
   acting_tenant_id?: string | null;
   acting_tenant_code?: string | null;
   acting_tenant_name?: string | null;
+  tenant_count?: number;
+  multi_tenant_enabled?: boolean;
   is_super_admin?: boolean;
   email: string;
   username: string;
   display_name: string;
   is_active: boolean;
   roles: string[];
-  attributes_json: Record<string, unknown>;
+  tier?: "viewer" | "analyst" | "admin" | null;
+  can_export?: boolean;
+  attributes_json?: Record<string, unknown>;
   allowed_domain_ids?: string[];
   allowed_domain_codes?: string[];
   capabilities?: string[];
   access_revision?: number;
-  organizations?: string[];
-  properties?: Record<string,string>;
+  properties?: Record<string, string[] | string>;
   last_login_at: string | null;
 }
 
@@ -1422,16 +1425,19 @@ export interface MyPermissionsResponse {
   tenant_id?: string;
   tenant_code?: string;
   tenant_name?: string;
+  tenant_count?: number;
+  multi_tenant_enabled?: boolean;
   username: string;
   display_name: string;
   email: string;
   roles: string[];
+  tier?: "viewer" | "analyst" | "admin" | null;
+  can_export?: boolean;
   is_admin: boolean;
   is_super_admin?: boolean;
-  attributes_json: Record<string, unknown>;
+  attributes_json?: Record<string, unknown>;
   capabilities: string[];
-  organizations?: string[];
-  properties?: Record<string,string>;
+  properties?: Record<string, string[] | string>;
   domains: MyDomainAccessItem[];
   summary_warnings: string[];
 }

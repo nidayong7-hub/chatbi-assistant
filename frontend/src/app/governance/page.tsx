@@ -1,4 +1,5 @@
-import { AccessConsole } from "@/components/access/console";
-export default function Audit() {
-  return <AccessConsole initial={6} />;
+import { redirect } from "next/navigation";
+
+export default function GovernanceRedirectPage() {
+  redirect("/users?tab=audit");
 }

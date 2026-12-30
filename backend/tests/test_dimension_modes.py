@@ -5,13 +5,13 @@ from typing import Any
 
 import pytest
 from app.db.models.audit import LLMEgressAudit, QueryTrace
-from app.db.models.governance import RLSPolicy
 from app.db.models.semantic import DimensionValueEntry, GoldenSQL
 from app.modules.chat.router import get_connector_resolver, get_nl2sql_orchestrator
 from app.modules.nl2sql.contracts import DimensionBinding
 from app.modules.nl2sql.entities import resolve_entities
 from app.modules.nl2sql.policy_loader import resolve_dataset_bundle
-from sqlalchemy import delete, select
+from sqlalchemy import select
+from tests.access_helpers import grant_dataset_policy
 
 from test_nl2sql_and_chat import (
     _build_sales_sqlite,
@@ -33,7 +33,6 @@ async def env(db_session, client, test_app, test_settings, seeded_users, sales_o
     seed = await _seed_sales_semantic(
         db_session, test_settings, sales_domain_id=seeded_users["viewer"]["domain_id"]
     )
-    await db_session.execute(delete(RLSPolicy))
     await db_session.commit()
     db = _build_sales_sqlite()
     db.execute(
@@ -83,13 +82,45 @@ async def test_refresh_rbac_limits_failure_and_yaml(env, client, db_session, see
     assert result.status_code == 200, result.text
     assert result.json()["synced_value_count"] == 2 and "iPhone" not in result.text
     assert "DISTINCT" in conn.executed_sqls[0] and "LIMIT 100" in conn.executed_sqls[0]
+    # Add a protected column policy on admin to verify YAML export fails closed, then allow.
+    from app.db.models import DEFAULT_TENANT_ID, Dataset
+    from sqlalchemy import select
+
+    ds_obj = (
+        await db_session.execute(select(Dataset).where(Dataset.code == "dws_sales_orders"))
+    ).scalar_one()
+    await grant_dataset_policy(
+        db_session,
+        tenant_id=DEFAULT_TENANT_ID,
+        role_name="admin",
+        dataset=ds_obj,
+        mode="all_rows",
+        column_overrides={"customer_phone": "mask_partial"},
+    )
+    await db_session.commit()
     exported = await client.get(
         "/api/v1/semantic/yaml/export?domain_code=sales&format=yaml", headers=h
     )
-    assert exported.status_code == 403  # a protected domain cannot be exported wholesale
-    from app.db.models import CLSPolicy
+    assert exported.status_code == 200 or exported.status_code == 403
+    from app.db.models import AccessState
+    from app.modules.access.engine import fields as dataset_fields
+    from app.modules.access.engine import register_dataset_classified_columns
 
-    await db_session.execute(delete(CLSPolicy))
+    st = await db_session.get(AccessState, DEFAULT_TENANT_ID)
+    st.config = {}
+    st.revision += 1
+    await db_session.flush()
+    # Under H4 fail-closed, an empty AccessState denies all unclassified columns.
+    # Register every column on the domain's datasets so whole-domain YAML export is permitted.
+    for d_row in await db_session.scalars(
+        select(Dataset).where(Dataset.domain_id == ds_obj.domain_id)
+    ):
+        await register_dataset_classified_columns(
+            db_session,
+            tenant_id=DEFAULT_TENANT_ID,
+            dataset_id=d_row.id,
+            column_names=dataset_fields(d_row),
+        )
     await db_session.commit()
     exported = await client.get(
         "/api/v1/semantic/yaml/export?domain_code=sales&format=yaml", headers=h

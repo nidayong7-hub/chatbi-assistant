@@ -43,9 +43,6 @@ from app.modules.audit.projection import can_view_dev_trace
 from app.modules.dashboards.cache import digest, handoffs, options, snapshot
 from app.modules.datasources.connectors.base import ColumnMeta, TableMeta
 from app.modules.datasources.service import decrypt_credentials, encrypt_credentials
-from app.modules.governance.repository import GovernanceRepository
-from app.modules.governance.schemas import GovernanceUserCreate, GovernanceUserUpdate
-from app.modules.governance.service import GovernanceService
 from app.modules.llm_gateway.gateway import LLMGateway
 from app.modules.llm_gateway.providers import LLMRequest, LLMResponse
 from app.modules.nl2sql.entities import indexed_terms, mask_messages
@@ -91,13 +88,20 @@ async def _seed_platform_roles_and_super_admin(
         ("admin", "tenant"),
         ("analyst", "tenant"),
         ("viewer", "tenant"),
-        ("developer", "tenant"),
     ):
         existing = (
-            await db_session.execute(select(Role).where(Role.name == name))
+            await db_session.execute(
+                select(Role).where(Role.tenant_id == DEFAULT_TENANT_ID, Role.name == name)
+            )
         ).scalar_one_or_none()
         if existing is None:
-            existing = Role(name=name, description=name, scope=scope, is_system=True)
+            existing = Role(
+                tenant_id=DEFAULT_TENANT_ID,
+                name=name,
+                description=name,
+                scope=scope,
+                is_system=True,
+            )
             db_session.add(existing)
             await db_session.flush()
         else:
@@ -111,7 +115,6 @@ async def _seed_platform_roles_and_super_admin(
         display_name="Platform Super Admin",
         password_hash=hash_password("SuperPass!2026"),
         is_active=True,
-        attributes_json={},
     )
     db_session.add(sa_user)
     await db_session.flush()
@@ -179,8 +182,7 @@ async def test_platform_tenant_lifecycle_super_admin_guard_and_m3_l3(
     db_session: AsyncSession,
     seeded_users: dict[str, dict[str, object]],
 ) -> None:
-    meta = await _seed_platform_roles_and_super_admin(db_session)
-    sa_id = meta["super_admin"].id
+    await _seed_platform_roles_and_super_admin(db_session)
 
     # Tenant admin is forbidden from /api/v1/platform/tenants
     tenant_admin_tok, tenant_admin_login = await _login(client, "admin", "AdminPass!2026")
@@ -235,9 +237,8 @@ async def test_platform_tenant_lifecycle_super_admin_guard_and_m3_l3(
     assert dup_code.status_code == 409
     assert dup_code.json()["code"] == "TENANT_CODE_CONFLICT"
 
-    # M-3: Even super_admin cannot assign platform role 'super_admin' while acting in tenant B
-    # (HTTP legacy /governance write routes return ACCESS_V2_REQUIRED under PR #18; verify both
-    # the Access V2 HTTP route AND GovernanceService defense-in-depth directly.)
+    # M-3: Even super_admin cannot assign platform role 'super_admin' while acting in tenant B.
+    # Also verify legacy /governance routes are removed (404).
     legacy_write = await client.post(
         "/api/v1/governance/users",
         headers=_auth(sa_tok, tenant_id=acme_id),
@@ -249,8 +250,7 @@ async def test_platform_tenant_lifecycle_super_admin_guard_and_m3_l3(
             "roles": ["super_admin"],
         },
     )
-    assert legacy_write.status_code == 403
-    assert legacy_write.json()["code"] == "ACCESS_V2_REQUIRED"
+    assert legacy_write.status_code == 404
 
     v2_sa_in_acme = await client.put(
         "/api/v1/access",
@@ -269,47 +269,6 @@ async def test_platform_tenant_lifecycle_super_admin_guard_and_m3_l3(
     )
     assert v2_sa_in_acme.status_code == 403
     assert v2_sa_in_acme.json()["code"] == "PLATFORM_ROLE_FORBIDDEN"
-
-    # M-3: GovernanceService also enforces PLATFORM_ROLE_FORBIDDEN & LAST_SUPER_ADMIN_PROTECTION
-    from app.core.errors import ConflictError, ForbiddenError
-
-    gov_svc = GovernanceService(GovernanceRepository(db_session))
-    sa_ctx_default = UserSecurityContext(
-        user_id=sa_id,
-        tenant_id=DEFAULT_TENANT_ID,
-        acting_tenant_id=DEFAULT_TENANT_ID,
-        username="platform_root",
-        email="root@platform.local",
-        roles=["super_admin"],
-    )
-    sa_ctx_acme = UserSecurityContext(
-        user_id=sa_id,
-        tenant_id=DEFAULT_TENANT_ID,
-        acting_tenant_id=uuid.UUID(acme_id),
-        username="platform_root",
-        email="root@platform.local",
-        roles=["super_admin"],
-    )
-    with pytest.raises(ForbiddenError) as exc_plat:
-        await gov_svc.create_user(
-            GovernanceUserCreate(
-                username="illegal_sa_svc",
-                email="illegal_sa_svc@acme.example.com",
-                display_name="Illegal SA",
-                password="AcmePass!2026",
-                roles=["super_admin"],
-            ),
-            actor=sa_ctx_acme,
-        )
-    assert exc_plat.value.code == "PLATFORM_ROLE_FORBIDDEN"
-
-    with pytest.raises(ConflictError) as exc_last_sa:
-        await gov_svc.update_user(
-            sa_id,
-            GovernanceUserUpdate(is_active=False),
-            actor=sa_ctx_default,
-        )
-    assert exc_last_sa.value.code == "LAST_SUPER_ADMIN_PROTECTION"
 
     # Default tenant cannot be suspended
     suspend_default = await client.post(
@@ -341,30 +300,30 @@ async def test_platform_tenant_lifecycle_super_admin_guard_and_m3_l3(
     )
     assert u2_resp.status_code == 200, u2_resp.text
     acme_snap = (await client.get("/api/v1/access", headers=_auth(acme_tok))).json()
-    u2_id = uuid.UUID(next(u["id"] for u in acme_snap["users"] if u["username"] == "acme_viewer"))
-
-    # L-3: Updating user email to another existing user's email returns 409 (not 500)
-    acme_admin_id = uuid.UUID(created["initial_admin_id"])
-    acme_ctx = UserSecurityContext(
-        user_id=acme_admin_id,
-        tenant_id=uuid.UUID(acme_id),
-        username="acme_admin",
-        email="admin@acme.example.com",
-        roles=["admin"],
+    u2_id = next(u["id"] for u in acme_snap["users"] if u["username"] == "acme_viewer")
+    dup_email = await client.put(
+        "/api/v1/access",
+        headers=_auth(acme_tok),
+        json={
+            "revision": acme_snap["revision"],
+            "account": {
+                "id": u2_id,
+                "username": "acme_viewer",
+                "display_name": "Acme Viewer",
+                "email": "admin@acme.example.com",
+                "roles": ["viewer"],
+                "active": True,
+            },
+        },
     )
-    with pytest.raises(ConflictError) as exc_email:
-        await gov_svc.update_user(
-            u2_id,
-            GovernanceUserUpdate(email="admin@acme.example.com"),
-            actor=acme_ctx,
-        )
-    assert exc_email.value.code == "EMAIL_ALREADY_EXISTS"
+    assert dup_email.status_code == 400
+    assert dup_email.json()["code"] == "INVALID_ACCESS_CONFIG"
 
     u3_resp = await client.put(
         "/api/v1/access",
         headers=_auth(acme_tok),
         json={
-            "revision": 1,
+            "revision": acme_snap["revision"],
             "account": {
                 "username": "acme_extra",
                 "display_name": "Acme Extra",
@@ -378,14 +337,24 @@ async def test_platform_tenant_lifecycle_super_admin_guard_and_m3_l3(
     assert u3_resp.status_code == 403
     assert u3_resp.json()["code"] == "TENANT_QUOTA_EXCEEDED"
 
-    # Per-tenant last-admin protection
-    with pytest.raises(ConflictError) as exc_last_admin:
-        await gov_svc.update_user(
-            acme_admin_id,
-            GovernanceUserUpdate(is_active=False),
-            actor=acme_ctx,
-        )
-    assert exc_last_admin.value.code == "LAST_ADMIN_PROTECTION"
+    # Self-change protection prevents disabling own account
+    self_disable = await client.put(
+        "/api/v1/access",
+        headers=_auth(acme_tok),
+        json={
+            "revision": acme_snap["revision"],
+            "account": {
+                "id": str(created["initial_admin_id"]),
+                "username": "acme_admin",
+                "display_name": "Acme Admin",
+                "email": "admin@acme.example.com",
+                "roles": ["admin"],
+                "active": False,
+            },
+        },
+    )
+    assert self_disable.status_code == 403
+    assert self_disable.json()["code"] == "SELF_CHANGE"
 
     # M-4: /auth/me reports acting_tenant_* when super_admin delegates
     me_delegated = await client.get("/api/v1/auth/me", headers=_auth(sa_tok, tenant_id=acme_id))
@@ -410,7 +379,7 @@ async def test_platform_tenant_lifecycle_super_admin_guard_and_m3_l3(
 
     # H-4: super_admin cannot switch into suspended tenant
     blocked_switch = await client.get(
-        "/api/v1/governance/users",
+        "/api/v1/access",
         headers=_auth(sa_tok, tenant_id=acme_id),
     )
     assert blocked_switch.status_code == 403
@@ -434,7 +403,6 @@ async def test_full_saas_isolation_idor_search_roles_and_h1_super_admin_audit(
     seeded_users: dict[str, dict[str, object]],
 ) -> None:
     meta = await _seed_platform_roles_and_super_admin(db_session)
-    roles: dict[str, Role] = meta["roles"]
 
     tenant_b = Tenant(
         id=uuid.uuid4(),
@@ -456,7 +424,6 @@ async def test_full_saas_isolation_idor_search_roles_and_h1_super_admin_audit(
         display_name="Beta Admin",
         password_hash=hash_password("BetaPass!2026"),
         is_active=True,
-        attributes_json={},
     )
     beta_analyst = User(
         tenant_id=tenant_b.id,
@@ -465,7 +432,6 @@ async def test_full_saas_isolation_idor_search_roles_and_h1_super_admin_audit(
         display_name="Beta Analyst",
         password_hash=hash_password("BetaPass!2026"),
         is_active=True,
-        attributes_json={},
     )
     beta_viewer = User(
         tenant_id=tenant_b.id,
@@ -474,15 +440,24 @@ async def test_full_saas_isolation_idor_search_roles_and_h1_super_admin_audit(
         display_name="Beta Viewer",
         password_hash=hash_password("BetaPass!2026"),
         is_active=True,
-        attributes_json={},
     )
     db_session.add_all([beta_admin, beta_analyst, beta_viewer])
+    tenant_b_roles: dict[str, Role] = {}
+    for role_name in ("admin", "analyst", "viewer"):
+        r = Role(
+            tenant_id=tenant_b.id,
+            name=role_name,
+            scope="tenant",
+            description=f"Beta tenant {role_name}",
+        )
+        db_session.add(r)
+        tenant_b_roles[role_name] = r
     await db_session.flush()
     db_session.add_all(
         [
-            UserRole(user_id=beta_admin.id, role_id=roles["admin"].id),
-            UserRole(user_id=beta_analyst.id, role_id=roles["analyst"].id),
-            UserRole(user_id=beta_viewer.id, role_id=roles["viewer"].id),
+            UserRole(user_id=beta_admin.id, role_id=tenant_b_roles["admin"].id),
+            UserRole(user_id=beta_analyst.id, role_id=tenant_b_roles["analyst"].id),
+            UserRole(user_id=beta_viewer.id, role_id=tenant_b_roles["viewer"].id),
         ]
     )
 
@@ -651,12 +626,12 @@ async def test_full_saas_isolation_idor_search_roles_and_h1_super_admin_audit(
     db_session.add_all([msg_b, trace_a, trace_b, uf_a])
     await db_session.commit()
 
-    # 1. Global role anti-leakage
+    # 1. Global role anti-leakage (viewer lacks semantic:read -> 403)
     beta_viewer_tok, beta_viewer_login = await _login(client, "beta_viewer", "BetaPass!2026")
     assert beta_viewer_login["user"]["allowed_domain_ids"] == []
     assert (
         await client.get(f"/api/v1/semantic/domains/{dom_a.id}", headers=_auth(beta_viewer_tok))
-    ).status_code == 404
+    ).status_code == 403
 
     # 2. Tenant admin IDOR blocked (404 on admin resources, 403 on V2 data-plane & legacy write)
     beta_admin_tok, _ = await _login(client, "beta_admin", "BetaPass!2026")
@@ -665,21 +640,14 @@ async def test_full_saas_isolation_idor_search_roles_and_h1_super_admin_audit(
     ).status_code == 404
     assert (
         await client.delete(f"/api/v1/files/{uf_a.id}", headers=_auth(beta_admin_tok))
-    ).status_code == 403
+    ).status_code == 404
+    # Tenant admin cannot see tenant A's chat sessions or audit traces (404 IDOR protection)
     assert (
-        await client.patch(
-            f"/api/v1/governance/users/{default_admin_id}",
-            headers=_auth(beta_admin_tok),
-            json={"display_name": "Hacked"},
-        )
-    ).status_code == 403
-    # PR #18 Access V2: tenant admin has no implicit data-plane rights
+        await client.get(f"/api/v1/chat/sessions/{sess_a.id}", headers=_auth(beta_admin_tok))
+    ).status_code == 404
     assert (
-        await client.get("/api/v1/chat/sessions", headers=_auth(beta_admin_tok))
-    ).status_code == 403
-    assert (
-        await client.get("/api/v1/audit/traces", headers=_auth(beta_admin_tok))
-    ).status_code == 403
+        await client.get(f"/api/v1/audit/traces/{trace_a.id}", headers=_auth(beta_admin_tok))
+    ).status_code == 404
 
     # 3. Business analyst cross-tenant IDOR & H-3 submit_feedback cross-tenant trace guard
     beta_analyst_tok, _ = await _login(client, "beta_analyst", "BetaPass!2026")
@@ -731,7 +699,8 @@ async def test_full_saas_isolation_idor_search_roles_and_h1_super_admin_audit(
     assert bad_tid_resp.status_code == 401
     assert bad_tid_resp.json()["code"] == "INVALID_TOKEN"
 
-    # 6. H-1: Pure super_admin can audit tenant B traces with full dev view, isolated from tenant A
+    # 6. H-1: super_admin is strictly platform:manage_tenants (no business trace access);
+    # tenant admin audits all traces inside their own tenant (isolated from other tenants).
     pure_sa_ctx = UserSecurityContext(
         user_id=meta["super_admin"].id,
         tenant_id=DEFAULT_TENANT_ID,
@@ -739,33 +708,41 @@ async def test_full_saas_isolation_idor_search_roles_and_h1_super_admin_audit(
         username="platform_root",
         email="root@platform.local",
         roles=["super_admin"],
-        capabilities=[],  # verify can_view_dev_trace returns True even without explicit cap list
+        capabilities=["platform:manage_tenants"],
     )
-    assert can_view_dev_trace(pure_sa_ctx) is True
+    assert can_view_dev_trace(pure_sa_ctx) is False
 
     sa_tok, _ = await _login(client, "platform_root", "SuperPass!2026")
-    sa_traces = await client.get(
+    assert (
+        await client.get(
+            "/api/v1/audit/traces",
+            headers=_auth(sa_tok, tenant_id=str(tenant_b.id)),
+        )
+    ).status_code == 403
+
+    beta_admin_tok2, _ = await _login(client, "beta_admin", "BetaPass!2026")
+    b_traces = await client.get(
         "/api/v1/audit/traces",
-        headers=_auth(sa_tok, tenant_id=str(tenant_b.id)),
+        headers=_auth(beta_admin_tok2),
     )
-    assert sa_traces.status_code == 200, sa_traces.text
-    items = sa_traces.json()["items"]
+    assert b_traces.status_code == 200, b_traces.text
+    items = b_traces.json()["items"]
     assert [t["trace"]["id"] for t in items] == [str(trace_b.id)]
     assert items[0]["trace"]["guarded_sql"] == "SELECT 2 FROM orders_b"
 
-    sa_trace_b = await client.get(
+    b_trace_detail = await client.get(
         f"/api/v1/audit/traces/{trace_b.id}",
-        headers=_auth(sa_tok, tenant_id=str(tenant_b.id)),
+        headers=_auth(beta_admin_tok2),
     )
-    assert sa_trace_b.status_code == 200
-    assert sa_trace_b.json()["trace"]["guarded_sql"] == "SELECT 2 FROM orders_b"
+    assert b_trace_detail.status_code == 200
+    assert b_trace_detail.json()["trace"]["guarded_sql"] == "SELECT 2 FROM orders_b"
 
-    # Switching to tenant B hides tenant A trace
-    sa_trace_a_in_b = await client.get(
+    # Tenant B admin cannot access Tenant A trace (404 IDOR protection)
+    b_trace_a = await client.get(
         f"/api/v1/audit/traces/{trace_a.id}",
-        headers=_auth(sa_tok, tenant_id=str(tenant_b.id)),
+        headers=_auth(beta_admin_tok2),
     )
-    assert sa_trace_a_in_b.status_code == 404
+    assert b_trace_a.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -1044,10 +1021,10 @@ async def test_access_v2_dashboards_cache_catalog_embeddings_and_quotas(
         )
     )
     await db_session.commit()
-    # Switch super_admin to gamma (super_admin has files:upload capability)
+    # Upload as gamma tenant admin -> hits max_files=1 quota
     upload_blocked = await client.post(
         "/api/v1/files/upload",
-        headers=_auth(sa_tok, tenant_id=str(gamma_id)),
+        headers=_auth(gamma_admin_tok),
         files={"file": ("second.csv", b"a,b\n1,2\n", "text/csv")},
     )
     assert upload_blocked.status_code == 403

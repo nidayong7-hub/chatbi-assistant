@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import uuid
-from typing import Literal, TypeVar
+from typing import Any, Literal, TypeVar
 
 from pydantic import ValidationError
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 
 from app.core.config import Settings
-from app.core.errors import BadRequestError, ConflictError, NotFoundError
+from app.core.errors import BadRequestError, ConflictError, ForbiddenError, NotFoundError
 from app.db.models.dashboards import Dashboard, DashboardCard
 from app.db.models.datasources import DataSource
 from app.db.models.semantic import BusinessRule, Dataset, Dimension, Domain, GoldenSQL, Metric
+from app.modules.access.engine import extract_column_names
 from app.modules.datasources.service import can_access_datasource
 from app.modules.python_metrics.config import PythonConfig
 from app.modules.python_metrics.governance import (
@@ -112,18 +113,62 @@ def check_dataset(ctx: UserSecurityContext, ds: Dataset) -> None:
 T = TypeVar("T", Dimension, Metric)
 
 
+def _dimension_cls_level(dim: Dimension, scope: dict[str, Any]) -> str:
+    """Resolve strictest CLS level for all columns referenced by dim.column_expr (fail-closed)."""
+    referenced = extract_column_names(dim.column_expr)
+    if referenced is None:
+        return "deny"
+    unclassified = {str(c).casefold() for c in (scope.get("unclassified_columns") or ())}
+    if referenced.intersection(unclassified):
+        return "deny"
+    cols = {str(k).casefold(): str(v) for k, v in (scope.get("columns") or {}).items()}
+    if not cols:
+        return "allow" if not unclassified else "deny"
+    severity = {"allow": 0, "mask_partial": 1, "deny": 2}
+    worst = "allow"
+    for col_key in referenced:
+        lv = cols.get(col_key, "deny")
+        if severity.get(lv, 2) > severity[worst]:
+            worst = lv
+    return worst
+
+
 def scrub_examples(row: T, ctx: UserSecurityContext) -> T:  # noqa: UP047 - Python 3.11
-    """Never serve stored enum/sample values as if they passed per-row filtering."""
-    scope = (ctx.scopes or {}).get(row.dataset_id, {})
-    if not scope or scope.get("legacy"):
+    """Enforce row-level example scrubbing AND independent column-level CLS (fail-closed)."""
+    scope = (ctx.scopes or {}).get(row.dataset_id)
+    if not scope:
+        # Missing dataset scope -> fail closed: strip all examples and sensitive metadata.
+        from sqlalchemy import inspect
+
+        projected = type(row)(
+            **{c.key: getattr(row, c.key) for c in inspect(type(row)).column_attrs}
+        )
+        projected.metadata_json = {}
+        if isinstance(projected, Dimension):
+            projected.enum_values_json = []
+            projected.is_sensitive = True
+            projected.synonyms_json = [
+                s for s in (projected.synonyms_json or []) if "=" not in str(s)
+            ]
+        return projected
+    row_restricted = scope.get("row_mode") != "all_rows"
+    col_cls = _dimension_cls_level(row, scope) if isinstance(row, Dimension) else "allow"
+    col_restricted = col_cls in ("deny", "mask_partial")
+    if not row_restricted and not col_restricted:
         return row
     # Return a separate, unmapped-to-this-session instance for response serialization.
     from sqlalchemy import inspect
 
     projected = type(row)(**{c.key: getattr(row, c.key) for c in inspect(type(row)).column_attrs})
-    projected.metadata_json = {}
+    if col_restricted or row_restricted:
+        projected.metadata_json = {}
     if isinstance(projected, Dimension):
         projected.enum_values_json = []
+        if col_restricted:
+            projected.is_sensitive = True
+            projected.synonyms_json = [
+                s for s in (projected.synonyms_json or []) if "=" not in str(s)
+            ]
     return projected
 
 
@@ -320,6 +365,21 @@ class SemanticService:
         )
         self._repo.add(ds)
         try:
+            await self._repo.flush()
+            from app.modules.access.engine import register_dataset_classified_columns
+
+            init_cols = [
+                str(c["name"])
+                for c in (ds.columns_json or [])
+                if isinstance(c, dict) and c.get("name")
+            ]
+            if init_cols:
+                await register_dataset_classified_columns(
+                    self._repo.session,
+                    tenant_id=tenant_id,
+                    dataset_id=ds.id,
+                    column_names=init_cols,
+                )
             await self._repo.commit()
         except IntegrityError as exc:
             raise ConflictError(
@@ -336,10 +396,13 @@ class SemanticService:
         await assert_domain_manage(self._repo.session, ctx, ds.domain_id)
         if payload.no_egress is False and ds.no_egress is True:
             assert_admin(ctx, "disable no_egress protection on a dataset")
-        if any(
+        binding_changed = any(
             getattr(payload, field) is not None and getattr(payload, field) != getattr(ds, field)
-            for field in ("datasource_id", "source_table", "source_schema")
-        ):
+            for field in ("datasource_id", "source_table", "source_schema", "base_sql")
+        )
+        if binding_changed:
+            # Changing physical binding requires governance:manage (admin) and resets old grants.
+            assert_admin(ctx, "change a dataset's physical binding")
             for bound in await self._repo.list_dimensions(tenant_id=tenant_id, dataset_id=ds.id):
                 if bound.value_mode == "open_entity":
                     await reset_index(self._repo.session, bound)
@@ -379,6 +442,15 @@ class SemanticService:
             val = getattr(payload, field)
             if val is not None:
                 setattr(ds, field, val)
+        if binding_changed:
+            from app.modules.access.engine import invalidate_dataset_policies
+
+            await invalidate_dataset_policies(
+                self._repo.session,
+                tenant_id=tenant_id,
+                dataset_id=ds.id,
+                actor=ctx.username,
+            )
         if payload.is_active is False or payload.no_egress is True:
             await invalidate_dataset_embeddings(
                 self._repo.session, dataset_id=ds.id, tenant_id=tenant_id
@@ -641,7 +713,12 @@ class SemanticService:
             domain_id=domain_id,
             dataset_id=dataset_id,
         )
-        return [scrub_examples(v, ctx) for v in items if v.dataset_id in (ctx.scopes or {})]
+        return [
+            scrub_examples(v, ctx)
+            for v in items
+            if v.dataset_id in (ctx.scopes or {})
+            and _dimension_cls_level(v, (ctx.scopes or {})[v.dataset_id]) != "deny"
+        ]
 
     async def get_dimension(self, dimension_id: uuid.UUID, ctx: UserSecurityContext) -> Dimension:
         tenant_id = ctx.effective_tenant_id
@@ -650,6 +727,9 @@ class SemanticService:
             raise NotFoundError("Dimension not found", code="DIMENSION_NOT_FOUND")
         ds = await self._require_dataset(dim.dataset_id, tenant_id=tenant_id)
         check_dataset(ctx, ds)
+        scope = (ctx.scopes or {}).get(dim.dataset_id, {})
+        if _dimension_cls_level(dim, scope) == "deny":
+            raise ForbiddenError("该维度关联列已被列级策略隐藏", code="CLS_COLUMN_DENIED")
         return scrub_examples(dim, ctx)
 
     async def create_dimension(
@@ -711,6 +791,7 @@ class SemanticService:
             and (payload.is_time_dimension or dim.value_mode == "time")
         ):
             updates["value_mode"] = "time" if payload.is_time_dimension else "enum"
+        expr_changed = "column_expr" in updates and updates["column_expr"] != dim.column_expr
         if any(
             k in updates and updates[k] != getattr(dim, k)
             for k in (
@@ -730,7 +811,7 @@ class SemanticService:
             }:
                 setattr(dim, field, val)
         dim.is_time_dimension = dim.value_mode == "time"
-        if dim.value_mode != "enum":
+        if dim.value_mode != "enum" or expr_changed:
             dim.enum_values_json = []
             dim.metadata_json = {k: v for k, v in dim.metadata_json.items() if k != "enum_items"}
         validate_options(DimensionOptions.model_validate(dim, from_attributes=True).model_dump())
@@ -752,12 +833,24 @@ class SemanticService:
         await self._repo.refresh(dim)
         return dim
 
-    async def dimension_response(self, dim: Dimension) -> DimensionResponse:
+    async def dimension_response(
+        self, dim: Dimension, ctx: UserSecurityContext | None = None
+    ) -> DimensionResponse:
         ds = await self._require_dataset(dim.dataset_id, tenant_id=dim.tenant_id)
-        response = DimensionResponse.model_validate(dim)
-        response.value_conflicts = conflicts(
-            await self._repo.list_dimensions(tenant_id=dim.tenant_id, domain_id=ds.domain_id)
+        safe_dim = scrub_examples(dim, ctx) if ctx is not None else dim
+        response = DimensionResponse.model_validate(safe_dim)
+        domain_dims = await self._repo.list_dimensions(
+            tenant_id=dim.tenant_id, domain_id=ds.domain_id
         )
+        if ctx is not None:
+            scopes = ctx.scopes or {}
+            domain_dims = [
+                d
+                for d in domain_dims
+                if _dimension_cls_level(d, scopes.get(d.dataset_id, {})) == "allow"
+                and scopes.get(d.dataset_id, {}).get("row_mode") == "all_rows"
+            ]
+        response.value_conflicts = conflicts(domain_dims)
         return response
 
     async def delete_dimension(self, dimension_id: uuid.UUID, ctx: UserSecurityContext) -> None:
@@ -1098,6 +1191,7 @@ class SemanticService:
             owner_id=ctx.user_id,
             default_datasource_id=payload.default_datasource_id,
             dry_run=payload.dry_run,
+            actor_ctx=ctx,
         )
 
     async def export_yaml(
@@ -1261,7 +1355,13 @@ class SemanticService:
         ui_dims: list[UiSemanticDimension] = []
         for dim in dims:
             ds = ds_by_id.get(dim.dataset_id)
-            meta = dim.metadata_json or {}
+            scope = (ctx.scopes or {}).get(dim.dataset_id, {})
+            col_cls = _dimension_cls_level(dim, scope)
+            if col_cls == "deny":
+                continue
+            row_restricted = bool(scope and scope.get("row_mode") != "all_rows")
+            col_restricted = col_cls == "mask_partial"
+            meta = {} if (row_restricted or col_restricted) else (dim.metadata_json or {})
             table_name = (
                 f"{ds.source_schema}.{ds.source_table}"
                 if ds and ds.source_schema
@@ -1271,6 +1371,9 @@ class SemanticService:
             dim_type: DimensionUiType = (
                 raw_type if raw_type in ("time", "hierarchy", "enum") else "enum"  # type: ignore[assignment]
             )
+            safe_enum_values = (
+                [] if (row_restricted or col_restricted) else list(dim.enum_values_json or [])
+            )
             enum_items = [
                 UiDimensionEnumItem(
                     code=str(e.get("code", e)) if isinstance(e, dict) else str(e),
@@ -1278,18 +1381,23 @@ class SemanticService:
                     alias=str(e.get("alias", "")) if isinstance(e, dict) else "",
                     note=str(e.get("note", "")) if isinstance(e, dict) else "",
                 )
-                for e in (meta.get("enum_items") or dim.enum_values_json or [])
+                for e in (meta.get("enum_items") or safe_enum_values)
                 if dim.value_mode == "enum"
             ]
             for item in enum_items:
-                if item.label in dim.enum_values_json and item.code not in dim.enum_values_json:
+                if item.label in safe_enum_values and item.code not in safe_enum_values:
                     item.code = item.label
             if dim.value_mode == "enum":
                 enum_items.extend(
                     UiDimensionEnumItem(code=v, label=v)
-                    for v in dim.enum_values_json
+                    for v in safe_enum_values
                     if v not in {e.code for e in enum_items}
                 )
+            safe_syns = (
+                [s for s in (dim.synonyms_json or []) if "=" not in str(s)]
+                if col_restricted
+                else list(dim.synonyms_json or [])
+            )
             ui_dims.append(
                 UiSemanticDimension(
                     **DimensionMetadata.model_validate(dim, from_attributes=True).model_dump(),
@@ -1303,7 +1411,7 @@ class SemanticService:
                     type=dim_type,
                     table=table_name,
                     column=dim.column_expr,
-                    synonyms=list(dim.synonyms_json or []),
+                    synonyms=safe_syns,
                     hierarchy=list(meta.get("hierarchy") or []),
                     allowGroup=bool(meta.get("allow_group", True)),
                     allowFilter=bool(meta.get("allow_filter", True)),
@@ -1363,11 +1471,17 @@ class SemanticService:
                 )
             )
 
+        visible_conflict_dims = [
+            d
+            for d in dims
+            if _dimension_cls_level(d, (ctx.scopes or {}).get(d.dataset_id, {})) == "allow"
+            and (ctx.scopes or {}).get(d.dataset_id, {}).get("row_mode") == "all_rows"
+        ]
         return SemanticWorkspaceResponse(
             domain=DomainResponse.model_validate(domain),
             metrics=ui_metrics,
             dimensions=ui_dims,
-            value_conflicts=conflicts(dims),
+            value_conflicts=conflicts(visible_conflict_dims),
             rules=ui_rules,
             goldenSqls=ui_goldens,
         )

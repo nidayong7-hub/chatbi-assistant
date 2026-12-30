@@ -1,5 +1,11 @@
 import { useState } from "react";
-import { type Account, type State, roleName, changeList } from "./model";
+import {
+  type Account,
+  type State,
+  TIER_LABELS,
+  changeList,
+  roleName,
+} from "./model";
 
 export function MemberForm({
   state,
@@ -10,23 +16,54 @@ export function MemberForm({
   state: State;
   initial: Account;
   cancel: () => void;
-  save: (value: Account & { password?: string }, next: number) => void;
+  save: (value: Account & { password?: string }, previewAfter: boolean) => void;
 }) {
-  const [a, set] = useState(initial);
+  const [a, set] = useState<Account>({
+    ...initial,
+    values: Object.fromEntries(
+      Object.entries(initial.values ?? {}).map(([k, v]) => [
+        k,
+        Array.isArray(v) ? v : v ? [String(v)] : [],
+      ])
+    ),
+  });
   const [password, pass] = useState("");
-  function submit(next: number) {
-    const account = {
-      ...a,
-      values: Object.fromEntries(
-        Object.entries(a.values).filter(([, v]) => v.trim()),
-      ),
-      password: password || undefined,
-    };
-    delete account.legacy;
-    save(account, next);
+  const [textDrafts, setTextDrafts] = useState<Record<string, string>>(() =>
+    Object.fromEntries(
+      state.attributes
+        .filter((attr) => attr.options.length === 0)
+        .map((attr) => [attr.name, (initial.values?.[attr.name] ?? []).join("，")])
+    )
+  );
+
+  function submit(previewAfter: boolean) {
+    const nextValues: Record<string, string[]> = {};
+    for (const attr of state.attributes) {
+      if (attr.options.length > 0) {
+        const vals = (a.values[attr.name] ?? []).filter(Boolean);
+        if (vals.length) nextValues[attr.name] = vals;
+      } else {
+        const raw = textDrafts[attr.name] ?? "";
+        const vals = raw
+          .split(/[,，]/)
+          .map((x) => x.trim())
+          .filter(Boolean);
+        if (vals.length) nextValues[attr.name] = vals;
+      }
+    }
+    save(
+      {
+        ...a,
+        values: nextValues,
+        password: password || undefined,
+      },
+      previewAfter
+    );
   }
+
   const disabled =
     !a.username.trim() || !a.display_name.trim() || (!a.id && !password);
+
   return (
     <section className="card">
       <div className="row">
@@ -60,49 +97,7 @@ export function MemberForm({
           启用
         </label>
       </div>
-      {a.legacy && (
-        <div className="box amber">
-          保存后该成员将切换到新版授权，旧版域授权不再授予数据访问。原有行列保护仍生效，请先核对业务角色。
-        </div>
-      )}
-      <hr />
-      <h3>所属组织 · 可多选</h3>
-      <div className="choices">
-        {state.organizations.map((o) => (
-          <label key={o.name}>
-            <input
-              type="checkbox"
-              checked={a.orgs.includes(o.name)}
-              onChange={() => set({ ...a, orgs: changeList(a.orgs, o.name) })}
-            />
-            {o.name}
-          </label>
-        ))}
-      </div>
-      {a.orgs.length > 0 ? (
-        <div className="row">
-          <small>主组织</small>
-          <select
-            value={a.orgs[0]}
-            onChange={(e) =>
-              set({
-                ...a,
-                orgs: [
-                  e.target.value,
-                  ...a.orgs.filter((x) => x !== e.target.value),
-                ],
-              })
-            }
-          >
-            {a.orgs.map((n) => (
-              <option key={n}>{n}</option>
-            ))}
-          </select>
-          <small>其余为兼职组织</small>
-        </div>
-      ) : (
-        <small>暂无所属组织，稍后可补充。</small>
-      )}
+
       <hr />
       <h3>角色 · 可多选</h3>
       <div className="choices">
@@ -114,53 +109,78 @@ export function MemberForm({
               onChange={() => set({ ...a, roles: changeList(a.roles, r.name) })}
             />
             {roleName(r.name)}
+            {r.tier && (
+              <span className="tag gray" style={{ marginLeft: 4 }}>
+                {TIER_LABELS[r.tier]}
+                {r.can_export || r.tier === "admin" ? " · 可导出" : ""}
+              </span>
+            )}
           </label>
         ))}
       </div>
-      <small>操作权限取并集。系统管理员无默认业务数据权限。</small>
+      <small>
+        多角色合并规则：功能档位取最高档，导出取或，可见数据集与行规则取并集，列保护取最严（不可见 &gt; 部分脱敏 &gt; 可见）。
+      </small>
+
       <hr />
-      <h3>用户属性</h3>
-      <div className="row">
-        {state.attributes.map(({ name, options }) => {
-          const props = {
-            value: a.values[name] ?? "",
-            onChange: (
-              e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>,
-            ) => set({ ...a, values: { ...a.values, [name]: e.target.value } }),
-          };
-          return (
-            <div className="field" key={name}>
-              <small>{name}</small>
-              {options.length ? (
-                <select {...props}>
-                  <option value="">未填写</option>
-                  {options.map((n) => (
-                    <option key={n}>{n}</option>
-                  ))}
-                </select>
-              ) : (
-                <input {...props} />
-              )}
-            </div>
-          );
-        })}
+      <h3>用户属性 · 支持多值</h3>
+      <div className="space" style={{ display: "grid", gap: 12 }}>
+        {state.attributes.map(({ name, options }) => (
+          <div className="field" key={name}>
+            <small>
+              <b>{name}</b>
+              {options.length ? "（字典多选）" : "（多个值用逗号分隔）"}
+            </small>
+            {options.length > 0 ? (
+              <div className="choices">
+                {options.map((opt) => (
+                  <label key={opt}>
+                    <input
+                      type="checkbox"
+                      checked={(a.values[name] ?? []).includes(opt)}
+                      onChange={() =>
+                        set({
+                          ...a,
+                          values: {
+                            ...a.values,
+                            [name]: changeList(a.values[name] ?? [], opt),
+                          },
+                        })
+                      }
+                    />
+                    {opt}
+                  </label>
+                ))}
+              </div>
+            ) : (
+              <input
+                value={textDrafts[name] ?? ""}
+                onChange={(e) =>
+                  setTextDrafts({ ...textDrafts, [name]: e.target.value })
+                }
+                placeholder="例如：华东，华南"
+              />
+            )}
+          </div>
+        ))}
         {!state.attributes.length && (
-          <small>可在「用户属性」中自定义，无行业必填项。</small>
+          <small>可在「用户属性」标签页中创建行级过滤所需的属性字典。</small>
         )}
       </div>
+
       <hr />
       <div className="between">
         <button onClick={cancel}>取消</button>
         <div className="row">
-          <button disabled={disabled} onClick={() => submit(4)}>
-            保存并配置范围
+          <button disabled={disabled} onClick={() => submit(false)}>
+            保存
           </button>
           <button
             disabled={disabled}
             className="primary"
-            onClick={() => submit(5)}
+            onClick={() => submit(true)}
           >
-            保存并预览
+            保存并预览权限
           </button>
         </div>
       </div>

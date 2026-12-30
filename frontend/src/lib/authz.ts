@@ -9,27 +9,16 @@ import type {
   UserProfile,
 } from "@/types/contracts";
 
-const DEV_TRACE_ROLES = new Set([
-  "super_admin",
-  "admin",
-  "developer",
-  "engineer",
-  "security_auditor",
-  "auditor",
-  "superadmin",
-  "owner",
-]);
-
 /**
- * Only privileged engineering/admin/audit roles may view Langfuse dev traces,
- * prompts/messages, raw outputs, SQL diffs, raw DB SQL, or unredacted errors.
- * Ordinary business, viewer, analyst, and regional_manager roles return false
- * in BOTH LIVE and Mock modes.
+ * Strictly consume backend capabilities for dev trace access.
+ * No inconsistent hardcoded role whitelists.
  */
 export function canAccessDevTrace(user: UserProfile | null): boolean {
-  if (!user || !Array.isArray(user.roles)) return false;
-  if (user.capabilities) return user.capabilities.includes("trace:view_dev") && user.capabilities.includes("trace:read");
-  return user.roles.some((r) => DEV_TRACE_ROLES.has(r.toLowerCase()));
+  if (!user || !Array.isArray(user.capabilities)) return false;
+  return (
+    user.capabilities.includes("trace:view_dev") &&
+    user.capabilities.includes("trace:read")
+  );
 }
 
 export function isSuperAdminUser(user: UserProfile | null): boolean {
@@ -40,8 +29,12 @@ export function isSuperAdminUser(user: UserProfile | null): boolean {
 }
 
 export function isTenantAdminUser(user: UserProfile | null): boolean {
-  if (!user || !Array.isArray(user.roles)) return false;
-  return user.roles.some((r) => r.toLowerCase() === "admin");
+  if (!user) return false;
+  if (user.tier === "admin") return true;
+  if (Array.isArray(user.capabilities) && user.capabilities.includes("governance:manage")) {
+    return true;
+  }
+  return Array.isArray(user.roles) && user.roles.some((r) => r.toLowerCase() === "admin");
 }
 
 export function isAdminUser(user: UserProfile | null): boolean {
@@ -49,23 +42,21 @@ export function isAdminUser(user: UserProfile | null): boolean {
 }
 
 export function isViewerOnlyUser(user: UserProfile | null): boolean {
-  if (!user || !Array.isArray(user.roles) || user.roles.length === 0) {
-    return true;
-  }
+  if (!user) return true;
+  if (user.tier) return user.tier === "viewer";
+  if (!Array.isArray(user.roles) || user.roles.length === 0) return true;
   const lower = user.roles.map((r) => r.toLowerCase());
-  return lower.includes("viewer") && !lower.some((r) =>
-    ["super_admin", "admin", "analyst", "data_steward", "developer"].includes(r)
+  return (
+    lower.includes("viewer") &&
+    !lower.some((r) => ["super_admin", "admin", "analyst"].includes(r))
   );
 }
 
 const ROLE_LABEL_MAP: Record<string, string> = {
   super_admin: "平台超管",
-  admin: "租户管理员",
+  admin: "企业管理员",
   analyst: "分析师",
-  viewer: "查看员",
-  data_steward: "数据管家",
-  developer: "研发",
-  regional_manager: "大区经理",
+  viewer: "业务用户",
 };
 
 export function roleDisplayLabel(role: string): string {
@@ -75,8 +66,7 @@ export function roleDisplayLabel(role: string): string {
 export function formatActiveRlsBadge(user: UserProfile | null): string {
   if (!user) return "未登录";
   const count = user.allowed_domain_ids?.length ?? 0;
-  const primary=user.organizations?.[0];
-  return [primary,count ? count+" 个授权主题域" : "暂无授权主题域"].filter(Boolean).join(" · ");
+  return count ? `${count} 个授权主题域` : "暂无授权主题域";
 }
 
 // Strict ALLOWLIST of pure business KV labels permitted for non-privileged roles.
@@ -107,7 +97,6 @@ const BUSINESS_KV_ALLOWLIST = new Set<string>([
   "LLM 调用次数",
 ]);
 
-// Fixed user-safe descriptions by step category & status (never passes raw server text).
 const SAFE_STEP_SUMMARY: Record<TraceStepCategory, string> = {
   prep: "已完成问题意图理解与上下文准备。",
   retrieval: "已完成授权语义口径检索与范围裁剪。",
@@ -143,6 +132,7 @@ const SAFE_SSE_ERROR_MESSAGES = new Map<string, string>([
   ["SSE_INCOMPLETE_STREAM", "连接在结果返回前中断，请重试查询。"],
   ["UNAUTHORIZED", "会话已过期或未授权，请重新登录。"],
   ["FORBIDDEN", "当前账号无权执行该查询或访问目标数据。"],
+  ["OPERATION_FORBIDDEN", "当前账号未授予此操作权限。"],
   ["TENANT_SUSPENDED", "当前租户已被停用，请联系平台管理员。"],
   ["CROSS_TENANT_FORBIDDEN", "禁止跨租户访问非归属组织的数据。"],
   ["TENANT_QUOTA_EXCEEDED", "当前租户资源配额已达上限，请联系平台管理员扩容。"],
@@ -151,9 +141,6 @@ const SAFE_SSE_ERROR_MESSAGES = new Map<string, string>([
   ["RATE_LIMITED", "请求过于频繁，请稍后再试。"],
 ]);
 
-/**
- * Unified user-facing SSE error message mapper. Never forwards raw server detail.
- */
 export function safeBusinessSseError(code?: string | null): string {
   if (code) {
     const mapped = SAFE_SSE_ERROR_MESSAGES.get(code.toUpperCase());
@@ -172,10 +159,6 @@ export function safeBusinessInterpretation(track: QueryTrack): string {
   return "已按授权探索口径处理并应用安全保护。";
 }
 
-/**
- * Unified safe error formatter. Non-privileged users NEVER see raw server text,
- * SQL snippets, stack traces, or internal identifiers.
- */
 export function formatSafeErrorForUser(
   err: unknown,
   includeDevFields: boolean,
@@ -205,23 +188,14 @@ export function formatSafeErrorForUser(
   return fallback;
 }
 
-/**
- * Strictly allows only pure plain business labels/numbers in allowlisted kv values
- * (rejects values containing code punctuation, angle masks, SQL tokens, or ASCII IDs).
- */
 function isSafeBusinessKvValue(val: string): boolean {
   const trimmed = val.trim();
   if (!trimmed || trimmed.length > 48) return false;
-  // Disallow angle brackets, quotes, SQL/code operators, underscores in identifiers, or slashes
   if (/[<>'"`;={}()[\]\\|]/.test(trimmed)) return false;
   if (/[a-zA-Z0-9]+_[a-zA-Z0-9_]+/.test(trimmed)) return false;
   return true;
 }
 
-/**
- * Allowlist projection for a single TraceStep in business/analyst/viewer mode.
- * Drops all non-allowlisted keys, dev payloads, SQL diffs, and raw text.
- */
 export function sanitizeBusinessStep(step: TraceStep): TraceStep {
   const safeKv: [string, string][] = [];
   for (const [k, v] of step.kv) {
@@ -231,7 +205,6 @@ export function sanitizeBusinessStep(step: TraceStep): TraceStep {
     safeKv.push([key, v.trim()]);
   }
 
-  // Always guarantee minimal structured business metadata from typed fields
   if (safeKv.length === 0) {
     safeKv.push([
       "执行状态",
@@ -263,15 +236,9 @@ export function sanitizeBusinessStep(step: TraceStep): TraceStep {
     isLlm: step.isLlm,
     bizSummary: safeSummary,
     kv: safeKv,
-    // Strictly omit: devPayload, sqlDiff, parent_step_id, span_kind internals
   };
 }
 
-/**
- * Strict allowlist projection for AgentTrace in business/analyst/viewer mode.
- * Never retains `messages`, `output`, `sqlDiff`, raw DB `sql`, `errorStack`,
- * `devPayload`, `rawAttrs`, `repairHistory`, `egressAuditsSummary`, or raw query errors.
- */
 export function sanitizeTraceForBusinessView(trace: AgentTrace): AgentTrace {
   return {
     id: trace.id,
@@ -296,7 +263,6 @@ export function sanitizeTraceForBusinessView(trace: AgentTrace): AgentTrace {
     rlsSummary: "已按角色权限过滤",
     rowsReturned: trace.rowsReturned,
     steps: trace.steps.map(sanitizeBusinessStep),
-    // Explicitly omit: spans, repairHistory, egressAuditsSummary, estCost, defaultFocusSpan
   };
 }
 

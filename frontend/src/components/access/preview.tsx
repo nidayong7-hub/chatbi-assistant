@@ -1,15 +1,31 @@
 import { useEffect, useState } from "react";
 import { apiFetch } from "@/lib/api";
-import { type Preview, levels, opName, roleName, labels } from "./model";
+import {
+  type Preview,
+  TIER_LABELS,
+  labels,
+  levels,
+  opName,
+  roleName,
+} from "./model";
 
-export function Result({ id, dataset }: { id: string; dataset: string }) {
+export function PreviewResult({
+  id,
+  dataset,
+}: {
+  id: string;
+  dataset: string;
+}) {
   const [result, set] = useState<Preview>();
   const [error, fail] = useState(false);
+
   useEffect(() => {
     const abort = new AbortController();
     apiFetch<Preview>(
-      "/access/preview/" + id + (dataset ? "?dataset=" + dataset : ""),
-      { signal: abort.signal },
+      `/access/preview/${encodeURIComponent(id)}${
+        dataset ? `?dataset=${encodeURIComponent(dataset)}` : ""
+      }`,
+      { signal: abort.signal }
     )
       .then((v) => {
         if (!abort.signal.aborted) set(v);
@@ -19,57 +35,45 @@ export function Result({ id, dataset }: { id: string; dataset: string }) {
       });
     return () => abort.abort();
   }, [id, dataset]);
-  if (!result)
+
+  if (!result) {
     return (
-      <div className="card">
+      <div className="box">
         {error ? "无法加载预览，请刷新重试。" : "正在计算权限…"}
       </div>
     );
+  }
+
   const visible = result.rows.filter((r) => r.state === "ok");
-  const blocked = result.rows.filter((r) => r.state === "deny");
-  function trail(title: string, content: React.ReactNode) {
-    return (
-      <div className="trail">
-        <b>{title}</b>
-        {content}
-      </div>
-    );
-  }
-  function rules(items: Preview["grants"]) {
-    return items?.length ? (
-      items.map((g) => (
-        <p key={g.role}>
-          {roleName(g.role)} ·{" "}
-          {g.groups
-            .map((group) =>
-              group
-                .map((t) => t.column + " ∈ " + t.values.join("、"))
-                .join(" 且 "),
-            )
-            .join(" 或 ") || "全部记录"}
-        </p>
-      ))
-    ) : (
-      <p>暂无规则</p>
-    );
-  }
+
   return (
     <div className="grid space">
       <section className="card">
-        <h2>可用菜单</h2>
-        <div className="chips">
+        <div className="between">
+          <h3>有效档位与功能</h3>
+          <div className="row">
+            {result.tier && (
+              <span className="tag">{TIER_LABELS[result.tier]}</span>
+            )}
+            <span className={"tag " + (result.can_export ? "green" : "gray")}>
+              {result.can_export ? "允许导出" : "不可导出"}
+            </span>
+          </div>
+        </div>
+        <div className="chips space">
           {Object.keys(result.operations).map((op) => (
-            <span key={op} className="tag">
+            <span key={op} className="tag gray">
               {opName(op)}
             </span>
           ))}
-          {!Object.keys(result.operations).length && <small>无可用菜单</small>}
+          {!Object.keys(result.operations).length && <small>无可用操作</small>}
         </div>
+
         <hr />
         <div className="between">
-          <h2>可见记录</h2>
+          <h3>模拟可见记录</h3>
           {result.reason ? (
-            <span className="tag red">拒绝访问</span>
+            <span className="tag red">拒绝 / 0 行</span>
           ) : (
             <span className="tag green">已授权</span>
           )}
@@ -80,116 +84,83 @@ export function Result({ id, dataset }: { id: string; dataset: string }) {
           <div className="box">{result.warning}</div>
         ) : (
           <>
-            <div className="between">
-              <div>
-                <span className="num">{visible.length}</span>
-                <small> / {result.rows.length} 条模拟记录可见</small>
-              </div>
-              {!!blocked.length && (
-                <span className="tag red">显式禁止 {blocked.length} 条</span>
-              )}
+            <div>
+              <span className="num">{visible.length}</span>
+              <small> / {result.rows.length} 条合成记录可见</small>
             </div>
-            <div className="bar">
-              {result.rows.map((r) => (
-                <i key={r.index} className={r.state} />
-              ))}
-            </div>
-            <small>仅用合成样本验证配置，不读取真实业务明细。</small>
             <div className="scroll space">
               <table>
                 <thead>
                   <tr>
                     <th>序号</th>
-                    {result.columns?.map((c) => <th key={c}>{c}</th>)}
+                    {result.columns?.map((c) => (
+                      <th key={c}>{c}</th>
+                    ))}
                   </tr>
                 </thead>
                 <tbody>
                   {visible.map((r) => (
                     <tr key={r.index}>
                       <td>{r.index}</td>
-                      {r.values?.map((v, i) => <td key={i}>{v ?? "—"}</td>)}
+                      {r.values?.map((v, i) => (
+                        <td key={i}>{v ?? "—"}</td>
+                      ))}
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
-            <details>
-              <summary>查看逐条判定</summary>
-              {result.rows.map((r) => (
-                <div className="row space" key={r.index}>
-                  <small>样本 {r.index}</small>
-                  <span
-                    className={
-                      "tag " +
-                      (r.state === "ok"
-                        ? "green"
-                        : r.state === "deny"
-                          ? "red"
-                          : "gray")
-                    }
-                  >
-                    {{ ok: "允许", deny: "禁止", out: "范围外" }[r.state]}
-                  </span>
-                  {r.state === "out" ? "未满足允许条件" : labels(r.hit)}
-                  {r.state === "deny" && " → " + labels(r.blocked) + " 禁止"}
-                </div>
-              ))}
-            </details>
           </>
         )}
       </section>
+
       <section className="card">
-        <div className="between">
-          <h2>授权来源</h2>
-          <span className="tag gray">当前配置</span>
+        <h3>授权来源明细</h3>
+        <div className="trail">
+          <b>行级规则（多角色取并集）</b>
+          {result.grants?.length ? (
+            result.grants.map((g) => (
+              <p key={g.role}>
+                {roleName(g.role)} ·{" "}
+                {g.mode === "all_rows"
+                  ? "全部行"
+                  : g.mode === "empty"
+                    ? `缺少属性「${g.missing_attrs.join("、")}」（该角色 0 行）`
+                    : g.terms
+                        .map((t) => `${t.column} ∈ ${t.values.join("、")}`)
+                        .join(" 且 ")}
+              </p>
+            ))
+          ) : (
+            <p>暂无规则</p>
+          )}
         </div>
-        {trail(
-          "菜单与操作",
-          Object.entries(result.operations).map(([op, roles]) => (
+        <div className="trail">
+          <b>列级保护（多角色取最严）</b>
+          {result.protection?.length ? (
+            result.protection.map((x) => (
+              <p key={x.column + x.action}>
+                {x.column} · {levels[x.action] ?? x.action}
+              </p>
+            ))
+          ) : (
+            <p>全部可见</p>
+          )}
+          {!!result.unclassified_columns?.length && (
+            <small>
+              待分类新增列（默认不可见）：
+              {result.unclassified_columns.join("、")}
+            </small>
+          )}
+        </div>
+        <div className="trail">
+          <b>操作来源</b>
+          {Object.entries(result.operations).map(([op, roles]) => (
             <p key={op}>
               {opName(op)} ← {labels(roles)}
             </p>
-          )),
-        )}
-        {trail(
-          "业务域与行级范围",
-          <>
-            {rules(result.grants)}
-            <small>{result.policies?.join("、")}</small>
-          </>,
-        )}
-        {trail("显式禁止优先", rules(result.bans))}
-        {trail(
-          "列级保护",
-          <>
-            {result.grants?.map((g) => (
-              <p key={g.role}>
-                {g.columns && Object.keys(g.columns).length > 0 && (
-                  <>
-                    {g.role} ·{" "}
-                    {Object.entries(g.columns)
-                      .map(([k, v]) => k + " " + levels[v])
-                      .join(" · ")}
-                  </>
-                )}
-              </p>
-            ))}
-            {result.protection?.map((x) => (
-              <small key={x.column + x.action}>
-                {x.column} ·{" "}
-                {x.action === "mask_hash" ? "哈希脱敏" : levels[x.action]}
-              </small>
-            ))}
-          </>,
-        )}
-        {trail(
-          "最终结果",
-          <p>
-            {result.reason ??
-              result.warning ??
-              "允许查看 " + visible.length + " 条模拟记录"}
-          </p>,
-        )}
+          ))}
+        </div>
       </section>
     </div>
   );

@@ -13,9 +13,9 @@ from app.db.models import (
     DEFAULT_TENANT_CODE,
     DEFAULT_TENANT_ID,
     DEFAULT_TENANT_NAME,
+    AccessState,
     Base,
     Domain,
-    DomainPermission,
     Role,
     Tenant,
     User,
@@ -23,10 +23,11 @@ from app.db.models import (
 )
 from app.db.session import get_db_session
 from app.main import create_app
-from app.modules.auth.dependencies import require_roles
+from app.modules.auth.dependencies import require_operation
 from app.modules.query_guard.contracts import UserSecurityContext
 from fastapi import Depends, FastAPI
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -40,7 +41,6 @@ from sqlalchemy.pool import StaticPool
 def test_settings() -> Settings:
     return Settings(
         app_env="test",
-        # Local intranet opt-ins must not alter the default-deny test environment.
         allow_private_datasource_hosts=False,
         database_url="sqlite+aiosqlite:///:memory:",
         jwt_secret_key="test-only-jwt-secret-key-with-sufficient-entropy-123456",
@@ -80,6 +80,7 @@ async def db_engine() -> AsyncIterator[AsyncEngine]:
                 settings_json={},
             )
         )
+        seed_session.add(AccessState(tenant_id=DEFAULT_TENANT_ID, revision=0, config={}))
         await seed_session.commit()
     try:
         yield engine
@@ -101,39 +102,62 @@ async def db_session(db_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
 
 @pytest.fixture()
 async def seeded_users(db_session: AsyncSession) -> dict[str, dict[str, object]]:
-    admin_role = Role(name="admin", description="Administrator", is_system=True)
-    analyst_role = Role(name="analyst", description="Data Analyst", is_system=True)
-    viewer_role = Role(name="viewer", description="Business Viewer", is_system=True)
+    admin_role = Role(
+        tenant_id=DEFAULT_TENANT_ID,
+        name="admin",
+        description="Administrator",
+        scope="tenant",
+        is_system=True,
+    )
+    analyst_role = Role(
+        tenant_id=DEFAULT_TENANT_ID,
+        name="analyst",
+        description="Data Analyst",
+        scope="tenant",
+        is_system=True,
+    )
+    viewer_role = Role(
+        tenant_id=DEFAULT_TENANT_ID,
+        name="viewer",
+        description="Business Viewer",
+        scope="tenant",
+        is_system=True,
+    )
     db_session.add_all([admin_role, analyst_role, viewer_role])
     await db_session.flush()
 
-    sales_domain = Domain(code="sales", name="Sales", egress_dlp_level="L1")
+    sales_domain = Domain(
+        tenant_id=DEFAULT_TENANT_ID,
+        code="sales",
+        name="Sales",
+        egress_dlp_level="L1",
+    )
     db_session.add(sales_domain)
     await db_session.flush()
 
     admin_user = User(
+        tenant_id=DEFAULT_TENANT_ID,
         email="admin@example.com",
         username="admin",
         display_name="Admin User",
         password_hash=hash_password("AdminPass!2026"),
         is_active=True,
-        attributes_json={"region": ["all"], "dept": "platform"},
     )
     viewer_user = User(
+        tenant_id=DEFAULT_TENANT_ID,
         email="viewer@example.com",
         username="viewer",
         display_name="Viewer User",
         password_hash=hash_password("ViewerPass!2026"),
         is_active=True,
-        attributes_json={"region": ["east"], "dept": "sales"},
     )
     inactive_user = User(
+        tenant_id=DEFAULT_TENANT_ID,
         email="disabled@example.com",
         username="disabled",
         display_name="Disabled User",
         password_hash=hash_password("DisabledPass!2026"),
         is_active=False,
-        attributes_json={},
     )
     db_session.add_all([admin_user, viewer_user, inactive_user])
     await db_session.flush()
@@ -142,12 +166,6 @@ async def seeded_users(db_session: AsyncSession) -> dict[str, dict[str, object]]
         [
             UserRole(user_id=admin_user.id, role_id=admin_role.id),
             UserRole(user_id=viewer_user.id, role_id=viewer_role.id),
-            DomainPermission(
-                domain_id=sales_domain.id,
-                subject_type="role",
-                subject_id=viewer_role.id,
-                permission="read",
-            ),
         ]
     )
     await db_session.commit()
@@ -196,13 +214,13 @@ def test_app(db_engine: AsyncEngine, test_settings: Settings) -> FastAPI:
 
     @app.get("/api/v1/_test/admin-only")
     async def admin_only(
-        ctx: UserSecurityContext = Depends(require_roles("admin")),
+        ctx: UserSecurityContext = Depends(require_operation("governance:manage")),
     ) -> dict[str, object]:
         return {"user_id": str(ctx.user_id), "roles": ctx.roles}
 
     @app.get("/api/v1/_test/analyst-or-admin")
     async def analyst_or_admin(
-        ctx: UserSecurityContext = Depends(require_roles("admin", "analyst")),
+        ctx: UserSecurityContext = Depends(require_operation("semantic:manage")),
     ) -> dict[str, object]:
         return {"allowed_domains": [str(d) for d in ctx.allowed_domain_ids]}
 
@@ -220,25 +238,12 @@ async def client(test_app: FastAPI) -> AsyncIterator[AsyncClient]:
         yield ac
 
 
-@pytest.fixture
-async def sales_operator(db_session, seeded_users):
-    """Explicit business + own dev-trace grant for suites exercising the sales dataset.
-
-    Keep the ordinary seeded admin pure. No role grants all business domains.
-    """
-    operator = Role(name="developer", description="Test business operator")
-    db_session.add(operator)
-    await db_session.flush()
-    db_session.add_all(
-        [
-            UserRole(user_id=seeded_users["admin"]["id"], role_id=operator.id),
-            DomainPermission(
-                domain_id=seeded_users["viewer"]["domain_id"],
-                subject_type="role",
-                subject_id=operator.id,
-                permission="read",
-            ),
-        ]
-    )
-    await db_session.commit()
-    return operator
+@pytest.fixture()
+async def sales_operator(db_session: AsyncSession, seeded_users: dict[str, dict[str, object]]):
+    """Compatibility fixture: under the simplified model, admin has full tenant data access."""
+    _ = seeded_users
+    return (
+        await db_session.execute(
+            select(Role).where(Role.tenant_id == DEFAULT_TENANT_ID, Role.name == "admin")
+        )
+    ).scalar_one()

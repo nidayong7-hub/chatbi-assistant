@@ -134,17 +134,6 @@ class TenantService:
                 code="USER_ALREADY_EXISTS",
             )
 
-        admin_role = await self._repo.get_role_by_name("admin")
-        if admin_role is None:
-            admin_role = Role(
-                name="admin",
-                description="租户管理员",
-                scope="tenant",
-                is_system=True,
-            )
-            self._repo.add(admin_role)
-            await self._repo.flush()
-
         tenant = Tenant(
             code=payload.code,
             name=payload.name,
@@ -157,6 +146,38 @@ class TenantService:
         self._repo.add(tenant)
         await self._repo.flush()
 
+        # Initialize per-tenant built-in roles (viewer, analyst, admin) & AccessState
+        builtin_roles = (
+            ("viewer", "业务用户（问数、看板、已授权数据集浏览、上传文件、本人链路摘要）"),
+            ("analyst", "分析师（含业务用户全部能力 + 语义层读写与编辑 + 研发链路追踪）"),
+            ("admin", "企业管理员（本租户全部功能 + 原始表浏览 + 未建模问数）"),
+        )
+        admin_role: Role | None = None
+        for rname, rdesc in builtin_roles:
+            existing_role = (
+                await self._repo.session.execute(
+                    select(Role).where(Role.tenant_id == tenant.id, Role.name == rname)
+                )
+            ).scalar_one_or_none()
+            if existing_role is None:
+                existing_role = Role(
+                    tenant_id=tenant.id,
+                    name=rname,
+                    description=rdesc,
+                    scope="tenant",
+                    is_system=True,
+                )
+                self._repo.add(existing_role)
+                await self._repo.flush()
+            if rname == "admin":
+                admin_role = existing_role
+        assert admin_role is not None
+
+        from app.db.models.access import AccessState
+
+        self._repo.add(AccessState(tenant_id=tenant.id, revision=0, config={}))
+        await self._repo.flush()
+
         admin_user = User(
             tenant_id=tenant.id,
             username=admin_spec.username,
@@ -164,7 +185,6 @@ class TenantService:
             display_name=admin_spec.display_name,
             password_hash=hash_password(admin_spec.password),
             is_active=True,
-            attributes_json={"is_tenant_initial_admin": True},
         )
         self._repo.add(admin_user)
         await self._repo.flush()

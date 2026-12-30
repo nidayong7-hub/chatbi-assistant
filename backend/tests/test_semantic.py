@@ -6,7 +6,7 @@ import uuid
 
 import pytest
 from app.core.security import hash_password
-from app.db.models import DataSource, Domain, DomainPermission, Role, User, UserRole
+from app.db.models import DataSource, Domain, Role, User, UserRole
 from app.db.models.semantic import Dataset, Metric
 from app.modules.semantic.seed import SALES_DEMO_YAML, seed_sales_demo_pack
 from httpx import AsyncClient
@@ -81,10 +81,10 @@ async def test_semantic_crud_and_authz_governance(
     finance_domain_id = dom_resp.json()["id"]
     assert dom_resp.json()["no_egress"] is True
 
-    # Viewer only sees 'sales' (allowed), NOT 'finance'
+    # Viewer tier lacks semantic:read -> denied domain list is empty, domain detail is 403.
     v_doms = await client.get("/api/v1/semantic/domains", headers=viewer_h)
     assert v_doms.status_code == 200
-    assert [d["code"] for d in v_doms.json()] == ["sales"]
+    assert v_doms.json() == []
     assert (
         await client.get(f"/api/v1/semantic/domains/{finance_domain_id}", headers=viewer_h)
     ).status_code == 403
@@ -216,16 +216,19 @@ async def test_semantic_crud_and_authz_governance(
     )
     db_session.add(analyst)
     await db_session.flush()
-    db_session.add_all(
-        [
-            UserRole(user_id=analyst.id, role_id=analyst_role.id),
-            DomainPermission(
-                domain_id=uuid.UUID(finance_domain_id),
-                subject_type="user",
-                subject_id=analyst.id,
-                permission="manage",
-            ),
-        ]
+    db_session.add_all([UserRole(user_id=analyst.id, role_id=analyst_role.id)])
+    await db_session.flush()
+    from app.db.models import DEFAULT_TENANT_ID
+    from tests.access_helpers import grant_dataset_policy
+
+    fin_ds_obj = await db_session.get(Dataset, uuid.UUID(dataset_id))
+    assert fin_ds_obj is not None
+    await grant_dataset_policy(
+        db_session,
+        tenant_id=DEFAULT_TENANT_ID,
+        role_name="analyst",
+        dataset=fin_ds_obj,
+        mode="all_rows",
     )
     await db_session.commit()
 
@@ -364,9 +367,14 @@ business_rules:
     assert second.json()["updated"] == {}
     assert second.json()["unchanged"]["metrics"] == 4
 
-    # Export YAML and re-import roundtrip -> unchanged
+    # Export YAML and re-import roundtrip -> unchanged (viewer lacks semantic:read -> 403).
+    assert (
+        await client.get(
+            "/api/v1/semantic/yaml/export?domain_code=sales&format=yaml", headers=viewer_h
+        )
+    ).status_code == 403
     exp_yaml = await client.get(
-        "/api/v1/semantic/yaml/export?domain_code=sales&format=yaml", headers=viewer_h
+        "/api/v1/semantic/yaml/export?domain_code=sales&format=yaml", headers=admin_h
     )
     assert exp_yaml.status_code == 200
     assert "application/x-yaml" in exp_yaml.headers["content-type"]
@@ -386,8 +394,8 @@ business_rules:
     assert reimport.json()["created"] == {}
     assert reimport.json()["updated"] == {}
 
-    # 4-Tab workspace matches frontend/src/types/contracts.ts shape
-    ws = await client.get("/api/v1/semantic/workspace/sales", headers=viewer_h)
+    # 4-Tab workspace matches frontend/src/types/contracts.ts shape (admin has semantic:read)
+    ws = await client.get("/api/v1/semantic/workspace/sales", headers=admin_h)
     assert ws.status_code == 200
     ws_data = ws.json()
     assert ws_data["domain"]["code"] == "sales"
@@ -427,14 +435,6 @@ async def test_sales_demo_seed_and_hybrid_search_with_authz(
     secret_dom = Domain(code="hr_secret", name="薪酬域", no_egress=True)
     db_session.add(secret_dom)
     await db_session.flush()
-    db_session.add(
-        DomainPermission(
-            domain_id=secret_dom.id,
-            subject_type="user",
-            subject_id=seeded_users["admin"]["id"],
-            permission="read",
-        )
-    )
     secret_ds = Dataset(
         domain_id=secret_dom.id,
         datasource_id=ds.id,
@@ -462,17 +462,14 @@ async def test_sales_demo_seed_and_hybrid_search_with_authz(
     net_rev.embedding = [1.0, 0.0, 0.0]
     await db_session.commit()
 
-    # Viewer search for "净营收" returns sales metrics/golden SQLs, NEVER hr_secret
-    search_v = await client.post(
-        "/api/v1/semantic/search",
-        json={"query": "净营收", "top_k": 10},
-        headers=viewer_h,
-    )
-    assert search_v.status_code == 200
-    data_v = search_v.json()
-    assert data_v["backend"] == "portable_fallback"
-    assert any(h["code"] == "net_rev" for h in data_v["hits"])
-    assert not any(h["code"] == "bonus_pool" for h in data_v["hits"])
+    # Viewer lacks semantic:read -> 403 on semantic search; admin sees authorized results.
+    assert (
+        await client.post(
+            "/api/v1/semantic/search",
+            json={"query": "净营收", "top_k": 10},
+            headers=viewer_h,
+        )
+    ).status_code == 403
 
     # Admin search with query_embedding blends cosine similarity -> hybrid match_source
     search_a = await client.post(
@@ -574,14 +571,6 @@ async def test_domain_delete_protection_and_workspace_dataset_isolation(
     ops_dom = Domain(code="ops_custom", name="运营域")
     db_session.add(ops_dom)
     await db_session.flush()
-    db_session.add(
-        DomainPermission(
-            domain_id=ops_dom.id,
-            subject_type="user",
-            subject_id=seeded_users["admin"]["id"],
-            permission="read",
-        )
-    )
     ds_a = Dataset(
         domain_id=ops_dom.id,
         datasource_id=ds.id,

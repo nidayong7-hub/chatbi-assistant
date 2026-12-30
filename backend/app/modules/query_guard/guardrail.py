@@ -276,6 +276,14 @@ def _build_rls_predicate_ast(
 ) -> exp.Expression | None:
     """Construct a parameterized AST boolean predicate for a single RLS rule."""
     if rule.scope is not None:
+        if "mode" in rule.scope:
+            mode = rule.scope["mode"]
+            if mode == "all_rows":
+                return None
+            if mode == "empty" or not rule.scope.get("groups"):
+                warnings.append(f"RLS policy '{rule.policy_name}': fail-closed 1=0 applied")
+                return exp.EQ(this=exp.Literal.number(1), expression=exp.Literal.number(0))
+            return _group_expression(rule.scope["groups"], table_qualifier)
         accepted = _group_expression(rule.scope["allow"], table_qualifier)
         if rule.scope["deny"]:
             forbidden = _group_expression(rule.scope["deny"], table_qualifier)

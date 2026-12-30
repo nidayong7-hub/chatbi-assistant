@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models.auth import RefreshToken, Role, User
+from app.db.models.auth import RefreshToken, User
 from app.db.models.datasources import DataSource
 from app.db.models.semantic import Domain
 from app.db.models.tenant import Tenant
@@ -42,6 +42,10 @@ class TenantRepository:
         if status and status.strip():
             stmt = stmt.where(Tenant.status == status.strip())
             count_stmt = count_stmt.where(Tenant.status == status.strip())
+        else:
+            # Exclude archived tenants by default so effective counts stay consistent.
+            stmt = stmt.where(Tenant.status != "archived")
+            count_stmt = count_stmt.where(Tenant.status != "archived")
 
         total = int((await self._session.execute(count_stmt)).scalar_one() or 0)
         stmt = (
@@ -101,17 +105,30 @@ class TenantRepository:
             )
         ).scalar_one_or_none()
 
-    async def get_role_by_name(self, name: str) -> Role | None:
-        return (
-            await self._session.execute(select(Role).where(Role.name == name))
-        ).scalar_one_or_none()
-
     async def revoke_all_tenant_refresh_tokens(self, tenant_id: uuid.UUID) -> int:
+        from app.db.models.auth import User
+
+        user_ids = sorted(
+            set(
+                (await self._session.execute(select(User.id).where(User.tenant_id == tenant_id)))
+                .scalars()
+                .all()
+            )
+        )
+        if user_ids:
+            # Lock tenant users in ascending ID order to serialize with concurrent /auth/refresh.
+            await self._session.execute(
+                select(User.id)
+                .where(User.id.in_(user_ids))
+                .order_by(User.id.asc())
+                .with_for_update()
+            )
         now = datetime.now(tz=UTC)
         stmt = (
             update(RefreshToken)
             .where(RefreshToken.tenant_id == tenant_id, RefreshToken.revoked_at.is_(None))
             .values(revoked_at=now)
+            .execution_options(synchronize_session=False)
         )
         res = await self._session.execute(stmt)
         await self._session.flush()

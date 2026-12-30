@@ -64,9 +64,10 @@ interface AppContextValue {
   activeTenant: ActiveTenantContext | null;
   managedTenants: TenantItem[];
   refreshManagedTenants: () => Promise<void>;
+  refreshCurrentUser: () => Promise<UserProfile | null>;
   switchActiveTenant: (
     target: { id: string; code: string; name: string } | null
-  ) => void;
+  ) => Promise<UserProfile | null>;
   resetUserScopedState: () => void;
   switchUser: (
     nextUser: UserProfile | null,
@@ -180,6 +181,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const prevUserIdRef = React.useRef<string | null>(
     USE_MOCK ? DEMO_USER.id : null
   );
+  // Tracks the last server-confirmed tenant/user baseline so consecutive failed switches
+  // always roll back to the confirmed state rather than an unconfirmed intermediate tenant.
+  const confirmedTenantRef = React.useRef<{
+    user: UserProfile | null;
+    delegated: ActiveTenantContext | null;
+    activeTenantId: string | null;
+  }>({ user: null, delegated: null, activeTenantId: null });
+  const switchSeqRef = React.useRef(0);
 
   const canViewDevTrace = React.useMemo(() => canAccessDevTrace(user), [user]);
 
@@ -199,14 +208,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [queryClient]);
 
   const switchUser = React.useCallback(
-    (nextUser: UserProfile | null, opts?: { preserveEpoch?: boolean }) => {
+    (
+      nextUser: UserProfile | null,
+      opts?: { preserveEpoch?: boolean; preserveDelegation?: boolean }
+    ) => {
       if (!opts?.preserveEpoch) {
         advanceSessionEpoch();
       }
-      // Always wipe previous user's scoped state and cache BEFORE switching
-      setActiveTenantId(null);
-      setDelegatedTenant(null);
-      setManagedTenants([]);
+      const keepDelegation = Boolean(
+        opts?.preserveDelegation && nextUser && isSuperAdminUser(nextUser)
+      );
+      if (!keepDelegation) {
+        setActiveTenantId(null);
+        setDelegatedTenant(null);
+        setManagedTenants([]);
+        confirmedTenantRef.current = {
+          user: nextUser,
+          delegated: null,
+          activeTenantId: null,
+        };
+      } else {
+        confirmedTenantRef.current = {
+          user: nextUser,
+          delegated: confirmedTenantRef.current.delegated,
+          activeTenantId: confirmedTenantRef.current.activeTenantId,
+        };
+      }
       resetUserScopedState();
       prevUserIdRef.current = nextUser?.id ?? null;
 
@@ -233,18 +260,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   // Refresh after a role change or revocation in another tab/device.
+  // Capture session epoch per check (not at mount) so a rolled-back tenant switch
+  // never kills the polling or focus refresh listener.
   React.useEffect(()=>{
     if (USE_MOCK || !user) return;
-    const epoch=getSessionEpoch()
     const abort=new AbortController()
     async function check(){
-      if(document.hidden || epoch!==getSessionEpoch())return
+      if(document.hidden)return
+      const reqEpoch=getSessionEpoch()
       try{
         const profile=await api.getMe(abort.signal);
-        if (!abort.signal.aborted && epoch===getSessionEpoch() && profile.access_revision!==user?.access_revision) switchUser(profile)
+        if (!abort.signal.aborted && reqEpoch===getSessionEpoch() && profile.access_revision!==user?.access_revision) {
+          switchUser(profile, { preserveDelegation: true });
+        }
       }catch(e){
-        if(!abort.signal.aborted && epoch===getSessionEpoch() && e instanceof ApiError && e.status===401){
-          setAccessToken(null,epoch)
+        if(!abort.signal.aborted && reqEpoch===getSessionEpoch() && e instanceof ApiError && e.status===401){
+          setAccessToken(null,reqEpoch)
           switchUser(null)
         }
       }
@@ -443,7 +474,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
     try {
       const resp = await api.getPlatformTenants({ page_size: 100 });
-      setManagedTenants(resp.items);
+      // Strictly exclude archived tenants; trust backend /auth/me effective counts (never Math.max with total).
+      const effectiveTenants = resp.items.filter((t) => t.status !== "archived");
+      setManagedTenants(effectiveTenants);
     } catch {
       // Keep existing tenant list on transient failure
     }
@@ -457,25 +490,83 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     void refreshManagedTenants();
   }, [authStatus, refreshManagedTenants, user]);
 
-  const switchActiveTenant = React.useCallback(
-    (target: { id: string; code: string; name: string } | null) => {
-      if (!isSuperAdminUser(user)) return;
-      advanceSessionEpoch();
-      resetUserScopedState();
-      if (!target || target.id === user?.tenant_id) {
-        setActiveTenantId(null);
-        setDelegatedTenant(null);
-        return;
+  const refreshCurrentUser = React.useCallback(async (): Promise<UserProfile | null> => {
+    if (USE_MOCK) return user;
+    const epoch = getSessionEpoch();
+    try {
+      const profile = await api.getMe();
+      if (getSessionEpoch() === epoch) {
+        setUser(profile);
+        return profile;
       }
-      setActiveTenantId(target.id);
-      setDelegatedTenant({
-        id: target.id,
-        code: target.code,
-        name: target.name,
-        isDelegated: true,
-      });
+    } catch {
+      // Keep current user on transient failure
+    }
+    return null;
+  }, [user]);
+
+  const switchActiveTenant = React.useCallback(
+    async (
+      target: { id: string; code: string; name: string } | null
+    ): Promise<UserProfile | null> => {
+      if (!isSuperAdminUser(user)) return null;
+      // Snapshot the last confirmed baseline on entry (never an unconfirmed in-flight target).
+      if (!confirmedTenantRef.current.user && user) {
+        confirmedTenantRef.current = {
+          user,
+          delegated: delegatedTenant,
+          activeTenantId: delegatedTenant?.isDelegated ? delegatedTenant.id : null,
+        };
+      }
+      const seq = ++switchSeqRef.current;
+      const nextEpoch = advanceSessionEpoch();
+      resetUserScopedState();
+      const nextDelegated: ActiveTenantContext | null =
+        !target || target.id === user?.tenant_id
+          ? null
+          : {
+              id: target.id,
+              code: target.code,
+              name: target.name,
+              isDelegated: true,
+            };
+      const nextTenantId = nextDelegated ? nextDelegated.id : null;
+      setActiveTenantId(nextTenantId);
+      setDelegatedTenant(nextDelegated);
+      if (USE_MOCK) {
+        confirmedTenantRef.current = {
+          user,
+          delegated: nextDelegated,
+          activeTenantId: nextTenantId,
+        };
+        return user;
+      }
+      try {
+        // Refresh /auth/me with the target X-Tenant-Id header so capabilities (e.g. governance:manage)
+        // are updated BEFORE navigating to /users or exiting delegation.
+        const refreshed = await api.getMe();
+        if (switchSeqRef.current !== seq || getSessionEpoch() !== nextEpoch) {
+          throw new Error("租户切换已被新操作取消");
+        }
+        confirmedTenantRef.current = {
+          user: refreshed,
+          delegated: nextDelegated,
+          activeTenantId: nextTenantId,
+        };
+        setUser(refreshed);
+        return refreshed;
+      } catch (err) {
+        // Roll back header, delegated tenant, and user state to the last confirmed baseline.
+        if (switchSeqRef.current === seq) {
+          const baseline = confirmedTenantRef.current;
+          setActiveTenantId(baseline.activeTenantId);
+          setDelegatedTenant(baseline.delegated);
+          setUser(baseline.user);
+        }
+        throw err;
+      }
     },
-    [resetUserScopedState, user]
+    [delegatedTenant, resetUserScopedState, user]
   );
 
   const value: AppContextValue = {
@@ -487,6 +578,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     activeTenant,
     managedTenants,
     refreshManagedTenants,
+    refreshCurrentUser,
     switchActiveTenant,
     resetUserScopedState,
     switchUser,

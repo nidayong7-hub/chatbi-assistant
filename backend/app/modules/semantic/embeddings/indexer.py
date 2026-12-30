@@ -13,7 +13,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings
 from app.core.logging import redact_text
 from app.db.base import utc_now
-from app.db.models.governance import CLSPolicy
 from app.db.models.semantic import (
     BusinessRule,
     Dataset,
@@ -25,6 +24,7 @@ from app.db.models.semantic import (
     SemanticEmbeddingProfile,
     TableCatalogEntry,
 )
+from app.modules.access.engine import restricted_columns_by_dataset
 from app.modules.semantic.embeddings.config import EmbeddingProfile
 from app.modules.semantic.embeddings.provider import (
     EmbeddingProvider,
@@ -96,7 +96,6 @@ async def load_embedding_documents(
     """Collect canonical semantic documents across all 6 types with tenant/CLS/no_egress filter."""
     dom_stmt = select(Domain)
     ds_stmt = select(Dataset)
-    cls_stmt = select(CLSPolicy).where(CLSPolicy.is_active.is_(True))
     m_stmt = select(Metric)
     dim_stmt = select(Dimension)
     rule_stmt = select(BusinessRule)
@@ -105,7 +104,6 @@ async def load_embedding_documents(
     if tenant_id is not None:
         dom_stmt = dom_stmt.where(Domain.tenant_id == tenant_id)
         ds_stmt = ds_stmt.where(Dataset.tenant_id == tenant_id)
-        cls_stmt = cls_stmt.where(CLSPolicy.tenant_id == tenant_id)
         m_stmt = m_stmt.where(Metric.tenant_id == tenant_id)
         dim_stmt = dim_stmt.where(Dimension.tenant_id == tenant_id)
         rule_stmt = rule_stmt.where(BusinessRule.tenant_id == tenant_id)
@@ -114,11 +112,21 @@ async def load_embedding_documents(
     domains = {d.id: d for d in (await session.execute(dom_stmt)).scalars().all()}
     datasets = {d.id: d for d in (await session.execute(ds_stmt)).scalars().all()}
 
-    cls_rows = (await session.execute(cls_stmt)).scalars().all()
-    restricted_by_ds: dict[uuid.UUID, set[str]] = {}
-    for c in cls_rows:
-        if c.action != "allow":
-            restricted_by_ds.setdefault(c.dataset_id, set()).add(c.column_name.casefold())
+    from app.db.models.datasources import DataSource
+
+    src_stmt = select(DataSource)
+    if tenant_id is not None:
+        src_stmt = src_stmt.where(DataSource.tenant_id == tenant_id)
+    sources = {s.id: s for s in (await session.execute(src_stmt)).scalars().all()}
+
+    def _src_no_egress(ds_obj: Dataset | None, src_id: uuid.UUID | None = None) -> bool:
+        target_id = ds_obj.datasource_id if ds_obj is not None else src_id
+        if target_id is None:
+            return False
+        src = sources.get(target_id)
+        return bool(src is not None and (src.connection_meta_json or {}).get("no_egress"))
+
+    restricted_by_ds = await restricted_columns_by_dataset(session, tenant_id=tenant_id)
 
     docs: list[EmbeddingDocument] = []
 
@@ -130,6 +138,7 @@ async def load_embedding_documents(
                 ds,
                 domain=domains.get(ds.domain_id),
                 restricted_cols=restricted_by_ds.get(ds.id),
+                source_no_egress=_src_no_egress(ds),
                 for_external=for_external,
             )
         )
@@ -143,6 +152,7 @@ async def load_embedding_documents(
                 m,
                 ds=m_ds,
                 domain=domains.get(m_ds.domain_id) if m_ds else None,
+                source_no_egress=_src_no_egress(m_ds),
                 for_external=for_external,
             )
         )
@@ -156,6 +166,8 @@ async def load_embedding_documents(
                 dim,
                 ds=d_ds,
                 domain=domains.get(d_ds.domain_id) if d_ds else None,
+                restricted_cols=restricted_by_ds.get(dim.dataset_id),
+                source_no_egress=_src_no_egress(d_ds),
                 for_external=for_external,
             )
         )
@@ -169,6 +181,7 @@ async def load_embedding_documents(
                 rule,
                 ds=r_ds,
                 domain=domains.get(rule.domain_id),
+                source_no_egress=_src_no_egress(r_ds),
                 for_external=for_external,
             )
         )
@@ -182,6 +195,7 @@ async def load_embedding_documents(
                 g,
                 ds=g_ds,
                 domain=domains.get(g_ds.domain_id) if g_ds else None,
+                source_no_egress=_src_no_egress(g_ds),
                 for_external=for_external,
             )
         )
@@ -196,6 +210,7 @@ async def load_embedding_documents(
                 entry,
                 domain=e_dom,
                 ds=e_ds,
+                source_no_egress=_src_no_egress(e_ds, entry.datasource_id),
                 for_external=for_external,
             )
         )
@@ -495,7 +510,7 @@ class SemanticEmbeddingIndexer:
                 vectors = await self._provider.embed_texts(
                     [d.text for d in batch],
                     content_kind="schema",
-                    no_egress=False,
+                    no_egress=any(d.no_egress for d in batch),
                 )
             except EmbeddingProviderError as exc:
                 safe_msg = redact_text(exc.detail)

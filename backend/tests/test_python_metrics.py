@@ -9,7 +9,6 @@ import pytest
 import yaml
 from app.core.errors import BadRequestError
 from app.db.models.audit import QueryTraceStep
-from app.db.models.governance import CLSPolicy
 from app.db.models.semantic import Metric
 from app.modules.chat.router import get_connector_resolver, get_nl2sql_orchestrator
 from app.modules.llm_gateway.gateway import LLMGateway
@@ -18,6 +17,7 @@ from app.modules.nl2sql.orchestrator import NL2SQLOrchestrator
 from app.modules.python_metrics.config import PythonConfig
 from app.modules.python_metrics.sandbox import run_python
 from sqlalchemy import select
+from tests.access_helpers import grant_dataset_policy
 
 from test_nl2sql_and_chat import (
     _build_sales_sqlite,
@@ -311,21 +311,34 @@ async def test_guard_all_inputs_before_fetch(sales, client, db_session):
         "dependencies": ["refund_amount"],
         "code": CODE.replace("gmv_amount", "refund_amount"),
     }
-    db_session.add_all(
-        [
-            CLSPolicy(
-                dataset_id=ds.id, column_name="refund_amount", action="deny", subject_type="all"
-            ),
-            Metric(
-                dataset_id=ds.id,
-                code="py_avg",
-                name="均额",
-                status="certified",
-                compute_mode="python",
-                expression_sql="",
-                python_config=config,
-            ),
-        ]
+    from app.db.models import DEFAULT_TENANT_ID
+
+    await grant_dataset_policy(
+        db_session,
+        tenant_id=DEFAULT_TENANT_ID,
+        role_name="admin",
+        dataset=ds,
+        mode="all_rows",
+        column_overrides={"refund_amount": "deny"},
+    )
+    await grant_dataset_policy(
+        db_session,
+        tenant_id=DEFAULT_TENANT_ID,
+        role_name="viewer",
+        dataset=ds,
+        mode="all_rows",
+        column_overrides={"refund_amount": "deny"},
+    )
+    db_session.add(
+        Metric(
+            dataset_id=ds.id,
+            code="py_avg",
+            name="均额",
+            status="certified",
+            compute_mode="python",
+            expression_sql="",
+            python_config=config,
+        )
     )
     await db_session.commit()
     assert (await client.post(RECOMPUTE, headers=viewer, json=SPEC)).status_code == 403

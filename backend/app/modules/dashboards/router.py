@@ -105,24 +105,95 @@ async def detail(view: View, metric_id: UUID) -> Json:
     return obj
 
 
+_DENIED_CODES = frozenset(
+    {
+        "OPERATION_FORBIDDEN",
+        "DOMAIN_FORBIDDEN",
+        "DATASET_FORBIDDEN",
+        "DATASOURCE_FORBIDDEN",
+        "INVALID_CARD",
+        "LAYOUT_STALE",
+        "RESULT_EXPIRED",
+        "DASHBOARD_RESOURCE_NOT_FOUND",
+        "FORBIDDEN",
+    }
+)
+
+
+async def _audit_dashboard_op(
+    view: Board,
+    action: str,
+    start: float,
+    rows: int,
+    error_code: str | None = None,
+) -> None:
+    """Record dashboard metadata/export audit trace without raw filter values or row data."""
+    outcome = (
+        "success" if not error_code else ("denied" if error_code in _DENIED_CODES else "error")
+    )
+    trace = QueryTrace(
+        tenant_id=view.ctx.effective_tenant_id,
+        request_id=uuid4().hex,
+        user_id=view.ctx.user_id,
+        access_stamp=view.ctx.stamp,
+        question=f"看板{action}",
+        caliber_badge="看板",
+        track="dashboard",
+        guard_status=(
+            "blocked" if outcome == "denied" else ("error" if outcome == "error" else "passed")
+        ),
+        execution_status=outcome,
+        row_count=rows,
+        duration_ms=int((time.monotonic() - start) * 1000),
+        error_code=error_code,
+    )
+    view.db.add(trace)
+    await view.db.flush()
+    view.db.add(
+        QueryTraceStep(
+            query_trace_id=trace.id,
+            step_order=1,
+            span_kind="CHAIN",
+            name=f"看板{action}",
+            stage="dashboard",
+            status="ok" if outcome == "success" else outcome,
+            attributes_json={
+                "domain_id": str(view.domain.id),
+                "action": action,
+                "rows": rows,
+                "outcome": outcome,
+            },
+        )
+    )
+    await view.db.commit()
+
+
 @router.post("/filter-options")
 async def choices(view: View, payload: Choices, resolver: Source) -> Json:
-    selected = view.selection(payload.layout_token, payload.dataset_ids)
-    members = view.groups.get(payload.key)
-    if not members or not any(b.dataset.id in members for b in selected):
-        raise invalid()
-    visible_values: set[str] = set()
-    for bundle in selected:
-        dim = members.get(bundle.dataset.id)
-        if not dim:
-            continue
-        runner = Runner(view, bundle, resolver)
-        rows = await runner.query(count_metric(), [], group=dim.column_expr)
-        visible_values.update(
-            str(r[0])
-            for r in rows
-            if str(r[0]) in dim.enum_values_json and view.public_text(str(r[0])) == str(r[0])
-        )
+    start = time.monotonic()
+    try:
+        selected = view.selection(payload.layout_token, payload.dataset_ids)
+        members = view.groups.get(payload.key)
+        if not members or not any(b.dataset.id in members for b in selected):
+            raise invalid()
+        visible_values: set[str] = set()
+        for bundle in selected:
+            dim = members.get(bundle.dataset.id)
+            if not dim:
+                continue
+            runner = Runner(view, bundle, resolver)
+            rows = await runner.query(count_metric(), [], group=dim.column_expr)
+            visible_values.update(
+                str(r[0])
+                for r in rows
+                if str(r[0]) in dim.enum_values_json and view.public_text(str(r[0])) == str(r[0])
+            )
+    except AppError as exc:
+        await _audit_dashboard_op(view, "筛选选项", start, 0, exc.code)
+        raise
+    except Exception as exc:
+        await _audit_dashboard_op(view, "筛选选项", start, 0, type(exc).__name__)
+        raise
     values = sorted(visible_values)
     items = []
     end = payload.cursor + 50
@@ -131,33 +202,43 @@ async def choices(view: View, payload: Choices, resolver: Source) -> Json:
         ref = uuid4().hex
         options.put(digest(view.token, payload.key, ref, tenant_id=tid), value, tenant_id=tid)
         items.append(dict(ref=ref, label=value))
+    await _audit_dashboard_op(view, "筛选选项", start, len(items))
     return dict(items=items, next_cursor=end if len(values) > end else None)
 
 
 @router.post("/profile")
 async def profile(view: View, payload: Run, resolver: Source) -> Json:
-    bundles = view.selection(payload.layout_token, payload.filters.dataset_ids)
-    tables = {
-        (
-            b.datasource.id,
-            (b.dataset.source_schema or "").strip().lower(),
-            b.dataset.source_table.strip().lower(),
-        )
-        for b in bundles
-    }
-    statuses = [m.status for b in bundles for m in b.metrics]
-    spans = []
-    warnings = []
-    eligible = 0
-    for b in bundles:
-        if b.dataset.default_time_column:
-            eligible += 1
-            try:
-                span = await Runner(view, b, resolver).history(payload.filters)
-                if span:
-                    spans.append(span)
-            except AppError:
-                warnings.append("部分数据集日期暂不可用")
+    start = time.monotonic()
+    try:
+        bundles = view.selection(payload.layout_token, payload.filters.dataset_ids)
+        tables = {
+            (
+                b.datasource.id,
+                (b.dataset.source_schema or "").strip().lower(),
+                b.dataset.source_table.strip().lower(),
+            )
+            for b in bundles
+        }
+        statuses = [m.status for b in bundles for m in b.metrics]
+        spans = []
+        warnings = []
+        eligible = 0
+        for b in bundles:
+            if b.dataset.default_time_column:
+                eligible += 1
+                try:
+                    span = await Runner(view, b, resolver).history(payload.filters)
+                    if span:
+                        spans.append(span)
+                except AppError:
+                    warnings.append("部分数据集日期暂不可用")
+    except AppError as exc:
+        await _audit_dashboard_op(view, "时间概览", start, 0, exc.code)
+        raise
+    except Exception as exc:
+        await _audit_dashboard_op(view, "时间概览", start, 0, type(exc).__name__)
+        raise
+    await _audit_dashboard_op(view, "时间概览", start, len(spans))
     return dict(
         dataset_count=len(bundles),
         table_count=len(tables),
@@ -186,9 +267,16 @@ def find(view: Board, payload: Run, key: str) -> Card:
     raise NotFoundError("卡片不可用", code="DASHBOARD_RESOURCE_NOT_FOUND")
 
 
+def _outcome_for(error_code: str | None) -> str:
+    if not error_code:
+        return "success"
+    return "denied" if error_code in _DENIED_CODES else "error"
+
+
 async def audit(
     view: Board, c: Card, action: str, start: float, rows: int, error: str | None = None
 ) -> UUID:
+    outcome = _outcome_for(error)
     trace = QueryTrace(
         tenant_id=view.ctx.effective_tenant_id,
         access_stamp=view.ctx.stamp,
@@ -200,8 +288,10 @@ async def audit(
         question="数据看板 · " + action,
         row_count=rows,
         duration_ms=int(1000 * (time.monotonic() - start)),
-        guard_status="blocked" if error else "passed",
-        execution_status="error" if error else "success",
+        guard_status=(
+            "blocked" if outcome == "denied" else ("error" if outcome == "error" else "passed")
+        ),
+        execution_status=outcome,
         error_code=error,
         llm_call_count=0,
     )
@@ -212,8 +302,12 @@ async def audit(
             query_trace_id=trace.id,
             name=action,
             stage="execute",
-            status="error" if error else "ok",
-            attributes_json={"rows": rows, "cache_hit": action == "缓存命中"},
+            status="ok" if outcome == "success" else outcome,
+            attributes_json={
+                "rows": rows,
+                "cache_hit": action == "缓存命中",
+                "outcome": outcome,
+            },
         )
     )
     await view.db.commit()
@@ -222,8 +316,12 @@ async def audit(
 
 @router.post("/cards/{card_key}/query")
 async def query(view: View, card_key: str, payload: Run, resolver: Source) -> Json:
-    c = find(view, payload, card_key)
     start = time.monotonic()
+    try:
+        c = find(view, payload, card_key)
+    except AppError as exc:
+        await _audit_dashboard_op(view, "查询", start, 0, exc.code)
+        raise
     runner = Runner(view, view.bundles[c.dataset_id], resolver)
     key = key_for(view, c, payload)
     tid = view.ctx.effective_tenant_id
@@ -242,6 +340,9 @@ async def query(view: View, card_key: str, payload: Run, resolver: Source) -> Js
     except AppError as exc:
         await audit(view, c, "查询", start, 0, exc.code)
         raise
+    except Exception as exc:
+        await audit(view, c, "查询", start, 0, type(exc).__name__)
+        raise
     trace = await audit(view, c, "缓存命中" if hit else "查询", start, len(data["rows"]))
     result = dict(data, cache_hit=hit)
     if view.dev:
@@ -257,17 +358,29 @@ def cell(value: Any) -> Any:
 
 @router.post("/cards/{card_key}/export")
 async def export(view: View, card_key: str, payload: Snapshot) -> Response:
-    view.ctx.require("results:export")
     start = time.monotonic()
-    c = find(view, payload, card_key)
-    data = await read(view, c, payload, payload.result_ref)
-    stream = io.StringIO(newline="")
-    writer = csv.writer(stream)
-    for row in [data["columns"], *data["rows"]]:
-        writer.writerow(map(cell, row))
+    try:
+        view.ctx.require("results:export")
+        c = find(view, payload, card_key)
+        data = await read(view, c, payload, payload.result_ref)
+    except AppError as exc:
+        await _audit_dashboard_op(view, "导出", start, 0, exc.code)
+        raise
+    except Exception as exc:
+        await _audit_dashboard_op(view, "导出", start, 0, type(exc).__name__)
+        raise
+    try:
+        stream = io.StringIO(newline="")
+        writer = csv.writer(stream)
+        for row in [data["columns"], *data["rows"]]:
+            writer.writerow(map(cell, row))
+        csv_bytes = stream.getvalue().encode("utf-8-sig")
+    except Exception as exc:
+        await audit(view, c, "导出", start, 0, type(exc).__name__)
+        raise
     await audit(view, c, "导出", start, len(data["rows"]))
     return Response(
-        stream.getvalue().encode("utf-8-sig"),
+        csv_bytes,
         media_type="text/csv",
         headers={
             "Content-Disposition": 'attachment; filename="dashboard.csv"',

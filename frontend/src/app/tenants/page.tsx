@@ -75,6 +75,7 @@ export default function TenantsPage() {
     activeTenant,
     switchActiveTenant,
     refreshManagedTenants,
+    refreshCurrentUser,
     toast,
   } = useApp();
   const isSuperAdmin = isSuperAdminUser(user);
@@ -271,7 +272,7 @@ export default function TenantsPage() {
       });
       setCreateOpen(false);
       setReloadTick((t) => t + 1);
-      await refreshManagedTenants();
+      await Promise.all([refreshManagedTenants(), refreshCurrentUser()]);
       toast(
         `租户「${res.tenant.name}」已开通，初始管理员 ${res.initial_admin_username} 已就绪`
       );
@@ -349,12 +350,12 @@ export default function TenantsPage() {
         suspendReason.trim() || undefined
       );
       if (activeTenant?.id === suspendTarget.id) {
-        switchActiveTenant(null);
+        await switchActiveTenant(null);
       }
       setSuspendTarget(null);
       setSuspendReason("");
       setReloadTick((t) => t + 1);
-      await refreshManagedTenants();
+      await Promise.all([refreshManagedTenants(), refreshCurrentUser()]);
       toast(
         `租户「${res.tenant.name}」已停用，已即时吊销 ${res.revoked_sessions} 个活跃会话`
       );
@@ -376,7 +377,7 @@ export default function TenantsPage() {
     try {
       await api.activatePlatformTenant(t.id);
       setReloadTick((tick) => tick + 1);
-      await refreshManagedTenants();
+      await Promise.all([refreshManagedTenants(), refreshCurrentUser()]);
       toast(`租户「${t.name}」已恢复启用`);
     } catch (err) {
       toast(
@@ -387,10 +388,20 @@ export default function TenantsPage() {
     }
   };
 
-  const handleEnterTenant = (t: TenantItem) => {
-    switchActiveTenant({ id: t.id, code: t.code, name: t.name });
-    toast(`已切换至租户「${t.name}」管理视角`);
-    router.push("/users");
+  const handleEnterTenant = async (t: TenantItem) => {
+    try {
+      await switchActiveTenant({ id: t.id, code: t.code, name: t.name });
+      toast(`已切换至租户「${t.name}」管理视角`);
+      router.push("/users");
+    } catch (err) {
+      toast(
+        formatSafeErrorForUser(
+          err,
+          canViewDevTrace,
+          "切换租户视角失败，已恢复原租户状态。"
+        )
+      );
+    }
   };
 
   return (

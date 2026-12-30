@@ -460,7 +460,11 @@ async def resolve_entities(
         if term not in remaining:
             continue
         remaining = remaining.replace(term, " ")
-        hits = list(hit_map)
+        # Filter CLS-denied dimensions BEFORE building any clarification card
+        # so denied dimension names, codes, and bindings never leak.
+        hits = [d for d in hit_map if not _is_dim_cls_denied(bundle, d)]
+        if not hits:
+            continue
         binding = next((b for b in reversed(bindings) if normalize(b.term) == term), None)
         chosen = next((d for d in hits if binding and d.code == binding.dimension), None)
         alternatives = []
@@ -523,15 +527,25 @@ async def resolve_entities(
     return result
 
 
+def _is_dim_cls_denied(bundle: ResolvedDatasetBundle, dim: Dimension) -> bool:
+    """Return True if dim references any CLS-denied column (or fails AST parsing)."""
+    from app.modules.access.engine import extract_column_names
+
+    cols = extract_column_names(dim.column_expr)
+    if cols is None:
+        return True
+    return any(r.action == "deny" and r.column_name.casefold() in cols for r in bundle.cls_rules)
+
+
 def hide_candidates(bundle: ResolvedDatasetBundle, dim: Dimension) -> bool:
-    return (
-        dim.is_sensitive
-        or bool(bundle.rls_rules)
-        or any(
-            r.action != "allow" and r.column_name.casefold() == dim.column_expr.casefold()
-            for r in bundle.cls_rules
-        )
-    )
+    from app.modules.access.engine import extract_column_names
+
+    if dim.is_sensitive or bool(bundle.rls_rules):
+        return True
+    cols = extract_column_names(dim.column_expr)
+    if cols is None:
+        return True
+    return any(r.action != "allow" and r.column_name.casefold() in cols for r in bundle.cls_rules)
 
 
 async def mask_messages(

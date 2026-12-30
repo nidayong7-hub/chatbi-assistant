@@ -30,7 +30,7 @@ from app.modules.nl2sql.policy_loader import ResolvedDatasetBundle as Bundle
 from app.modules.nl2sql.policy_loader import resolve_dataset_bundle
 from app.modules.query_guard import QueryGuardError, UserSecurityContext
 from app.modules.query_guard.bindings import config_column_key, name_key
-from app.modules.semantic.authz import assert_domain_read, has_explicit_manage
+from app.modules.semantic.authz import assert_domain_read
 
 from .cache import digest
 from .schemas import Card, Chart, Options, Relative, Revision, Save
@@ -117,9 +117,9 @@ def fingerprint(ctx: UserSecurityContext, session: str, bundles: list[Bundle]) -
     )
 
 
-async def can_edit(db: AsyncSession, ctx: UserSecurityContext, domain_id: UUID) -> bool:
-    return ctx.has_role("admin") or (
-        bool(set(ctx.roles) - {"viewer"}) and await has_explicit_manage(db, ctx, domain_id)
+async def can_edit(_db: AsyncSession, ctx: UserSecurityContext, domain_id: UUID) -> bool:
+    return ctx.permits("governance:manage") or (
+        ctx.permits("semantic:manage") and domain_id in ctx.allowed_domain_ids
     )
 
 

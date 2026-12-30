@@ -14,7 +14,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError
 from app.db.models.datasources import DataSource
-from app.db.models.governance import CLSPolicy
 from app.db.models.semantic import (
     BusinessRule,
     Dataset,
@@ -24,6 +23,7 @@ from app.db.models.semantic import (
     Metric,
     TableCatalogEntry,
 )
+from app.modules.access.engine import restricted_columns_by_dataset
 from app.modules.datasources.service import can_access_datasource
 from app.modules.nl2sql.contracts import ClarificationEvent, ClarificationOption
 from app.modules.nl2sql.policy_loader import ResolvedDatasetBundle, resolve_dataset_bundle
@@ -1199,24 +1199,19 @@ async def select_candidate_table(
                     dlp_candidates.append(ds_obj.egress_dlp_level or "L1")
                     if dom_obj is not None and dom_obj.egress_dlp_level:
                         dlp_candidates.append(dom_obj.egress_dlp_level)
+                    if src_obj is not None:
+                        src_lv = (src_obj.connection_meta_json or {}).get("egress_dlp_level")
+                        if isinstance(src_lv, str) and src_lv in _LEVEL_ORDER:
+                            dlp_candidates.append(src_lv)
                 if any_no_egress:
                     llm_assist.skipped_reason = "no_egress_candidate"
                 else:
                     # Schema-only compliant candidate summaries (zero rows; sensitive/CLS stripped)
-                    cls_rows = (
-                        await session.execute(
-                            select(CLSPolicy).where(
-                                CLSPolicy.dataset_id.in_([c.dataset_id for c in top_pool]),
-                                CLSPolicy.is_active.is_(True),
-                            )
-                        )
-                    ).scalars()
-                    cls_restricted_by_ds: dict[uuid.UUID, set[str]] = {}
-                    for cr in cls_rows:
-                        if cr.action != "allow":
-                            cls_restricted_by_ds.setdefault(cr.dataset_id, set()).add(
-                                cr.column_name.casefold()
-                            )
+                    cls_restricted_by_ds = await restricted_columns_by_dataset(
+                        session,
+                        tenant_id=user_ctx.effective_tenant_id,
+                        dataset_ids=[c.dataset_id for c in top_pool],
+                    )
                     cand_summaries: list[dict[str, Any]] = []
                     for c in top_pool:
                         ds_obj = eligible_datasets[c.dataset_id]

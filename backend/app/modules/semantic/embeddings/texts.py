@@ -53,9 +53,10 @@ def build_dataset_document(
     *,
     domain: Domain | None,
     restricted_cols: set[str] | None = None,
+    source_no_egress: bool = False,
     for_external: bool = False,
 ) -> EmbeddingDocument:
-    no_egress = bool(ds.no_egress or (domain.no_egress if domain else False))
+    no_egress = bool(source_no_egress or ds.no_egress or (domain.no_egress if domain else False))
     restricted = {c.casefold() for c in (restricted_cols or set())}
     if not ds.is_active or (domain is not None and not domain.is_active):
         return EmbeddingDocument(
@@ -111,10 +112,14 @@ def build_metric_document(
     *,
     ds: Dataset | None,
     domain: Domain | None,
+    source_no_egress: bool = False,
     for_external: bool = False,
 ) -> EmbeddingDocument:
     no_egress = bool(
-        m.no_egress or (ds.no_egress if ds else False) or (domain.no_egress if domain else False)
+        source_no_egress
+        or m.no_egress
+        or (ds.no_egress if ds else False)
+        or (domain.no_egress if domain else False)
     )
     domain_id = ds.domain_id if ds else uuid.UUID(int=0)
     if (
@@ -180,11 +185,21 @@ def build_dimension_document(
     *,
     ds: Dataset | None,
     domain: Domain | None,
+    restricted_cols: set[str] | None = None,
+    source_no_egress: bool = False,
     for_external: bool = False,
 ) -> EmbeddingDocument:
-    is_sensitive = bool(dim.is_sensitive)
+    from app.modules.access.engine import extract_column_names
+
+    restricted_cf = {c.casefold() for c in (restricted_cols or set())}
+    referenced = extract_column_names(dim.column_expr)
+    is_col_restricted = bool(
+        restricted_cf and (referenced is None or referenced.intersection(restricted_cf))
+    )
+    is_sensitive = bool(dim.is_sensitive or is_col_restricted)
     no_egress = bool(
-        dim.no_egress
+        source_no_egress
+        or dim.no_egress
         or is_sensitive
         or (ds.no_egress if ds else False)
         or (domain.no_egress if domain else False)
@@ -265,9 +280,14 @@ def build_rule_document(
     *,
     ds: Dataset | None,
     domain: Domain | None,
+    source_no_egress: bool = False,
     for_external: bool = False,
 ) -> EmbeddingDocument:
-    no_egress = bool((ds.no_egress if ds else False) or (domain.no_egress if domain else False))
+    no_egress = bool(
+        source_no_egress
+        or (ds.no_egress if ds else False)
+        or (domain.no_egress if domain else False)
+    )
     if (
         not rule.is_active
         or (domain is not None and not domain.is_active)
@@ -325,9 +345,14 @@ def build_golden_document(
     *,
     ds: Dataset | None,
     domain: Domain | None,
+    source_no_egress: bool = False,
     for_external: bool = False,
 ) -> EmbeddingDocument:
-    no_egress = bool((ds.no_egress if ds else False) or (domain.no_egress if domain else False))
+    no_egress = bool(
+        source_no_egress
+        or (ds.no_egress if ds else False)
+        or (domain.no_egress if domain else False)
+    )
     domain_id = ds.domain_id if ds else uuid.UUID(int=0)
     status_low = str(g.status or "verified").casefold()
     if ds is None or not ds.is_active or (domain is not None and not domain.is_active):
@@ -381,11 +406,13 @@ def build_table_catalog_document(
     *,
     domain: Domain | None,
     ds: Dataset | None = None,
+    source_no_egress: bool = False,
     for_external: bool = False,
 ) -> EmbeddingDocument:
     """Build canonical text for a unified table catalog entry (modeled or unmodeled)."""
     no_egress = bool(
-        entry.no_egress
+        source_no_egress
+        or entry.no_egress
         or (ds.no_egress if ds is not None else False)
         or (domain.no_egress if domain is not None else False)
     )

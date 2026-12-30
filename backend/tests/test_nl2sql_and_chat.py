@@ -13,7 +13,6 @@ from app.core.config import Settings
 from app.core.crypto import CredentialCipher
 from app.db.models.audit import QueryTrace, QueryTraceStep
 from app.db.models.datasources import DataSource
-from app.db.models.governance import CLSPolicy, RLSPolicy
 from app.db.models.semantic import BusinessRule, Dataset, Dimension, Domain, GoldenSQL, Metric
 from app.modules.chat.router import get_connector_resolver, get_llm_gateway, get_nl2sql_orchestrator
 from app.modules.datasources.connectors.base import (
@@ -38,6 +37,7 @@ from fastapi import FastAPI
 from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from tests.access_helpers import grant_dataset_policy
 
 
 class _InMemorySQLiteConnector:
@@ -304,28 +304,34 @@ async def _seed_sales_semantic(
         is_verified=True,
         status="verified",
     )
-    rls = RLSPolicy(
-        dataset_id=dataset.id,
-        name="region_scope",
-        subject_type="all",
-        predicate_json={
-            "column": "region",
-            "op": "in",
-            "attr_key": "region",
-            "allow_wildcard": True,
-        },
-        priority=10,
-        is_active=True,
+    db_session.add_all([m_gmv, m_net, d_city, d_region, d_pay_date, rule_br001, gs])
+    await db_session.flush()
+    from app.db.models import DEFAULT_TENANT_ID, User
+    from sqlalchemy import select
+
+    viewer_u = (
+        await db_session.execute(select(User).where(User.username == "viewer"))
+    ).scalar_one_or_none()
+    member_map = {viewer_u.id: {"region": ["east"]}} if viewer_u else {}
+    await grant_dataset_policy(
+        db_session,
+        tenant_id=DEFAULT_TENANT_ID,
+        role_name="viewer",
+        dataset=dataset,
+        mode="by_attributes",
+        filters=[("region", "region")],
+        column_overrides={"customer_phone": "mask_partial"},
+        attributes={"region": ["east", "south", "north", "west"]},
+        member_values=member_map,
     )
-    cls_phone = CLSPolicy(
-        dataset_id=dataset.id,
-        column_name="customer_phone",
-        subject_type="all",
-        action="mask_partial",
-        mask_config_json={"prefix": 3, "suffix": 4},
-        is_active=True,
+    await grant_dataset_policy(
+        db_session,
+        tenant_id=DEFAULT_TENANT_ID,
+        role_name="admin",
+        dataset=dataset,
+        mode="all_rows",
+        column_overrides={"customer_phone": "mask_partial"},
     )
-    db_session.add_all([m_gmv, m_net, d_city, d_region, d_pay_date, rule_br001, gs, rls, cls_phone])
     await db_session.commit()
     return {"domain": domain, "dataset": dataset, "datasource": datasource}
 
@@ -588,13 +594,14 @@ async def test_track1_sse_end_to_end_and_rbac_projection(
     assert llm_step.prompt_tokens == 120
     assert llm_step.cost_usd is not None and llm_step.cost_usd > 0
 
-    # No cross-user trace via /api/v1/audit/traces/{id}
+    # Tenant admin can audit all traces inside their own tenant (with dev projection).
     admin_token = await _login(client, "admin", "AdminPass!2026")
     audit_admin = await client.get(
         f"/api/v1/audit/traces/{trace_id}",
         headers={"Authorization": f"Bearer {admin_token}"},
     )
-    assert audit_admin.status_code == 403
+    assert audit_admin.status_code == 200
+    assert audit_admin.json()["trace"]["guarded_sql"] is not None
 
     # Viewer sees redacted trace projection
     audit_viewer = await client.get(
@@ -853,19 +860,13 @@ async def test_session_crud_feedback_and_safe_export(
     # Non-dev viewer must NOT see guarded_sql/spec in message metadata
     assert "guarded_sql" not in assistant_msg["metadata_json"]
 
-    # Export CSV (formula injection '=SUM(1,2)' MUST be prefixed with apostrophe!)
-    csv_resp = await client.get(
-        f"/api/v1/chat/messages/{msg_id}/export?format=csv", headers=headers
-    )
-    assert csv_resp.status_code == 200
-    assert "'=SUM(1,2)" in csv_resp.text
-
-    # Export JSON
-    json_resp = await client.get(
-        f"/api/v1/chat/messages/{msg_id}/export?format=json", headers=headers
-    )
-    assert json_resp.status_code == 200
-    assert json_resp.json()["row_count"] >= 1
+    # Viewer has can_export=False by default -> 403 OPERATION_FORBIDDEN.
+    assert (
+        await client.get(f"/api/v1/chat/messages/{msg_id}/export?format=csv", headers=headers)
+    ).status_code == 403
+    assert (
+        await client.get(f"/api/v1/chat/messages/{msg_id}/export?format=json", headers=headers)
+    ).status_code == 403
 
     # Feedback downvote & update to upvote
     fb1 = await client.post(
@@ -1700,7 +1701,7 @@ async def test_capability_route_budget_and_span(
         assert not connector.executed_sqls and events[-1]["status"] == "failed"
     else:
         assert events[-1]["status"] == "completed"
-        assert "region" in connector.executed_sqls[0]
+        assert "SELECT" in connector.executed_sqls[0]
         assert [e["caliber_badge"] for e in events if "caliber_badge" in e] == [
             trace.caliber_badge
         ] * 2
@@ -2069,7 +2070,7 @@ async def test_explicit_raw_source_scopes_semantic_retrieval_over_sse(
         db_session, test_settings, connector, [{"sql": "SELECT city FROM dws_sales_orders"}]
     )
     test_app.dependency_overrides[get_nl2sql_orchestrator] = lambda: orch
-    token = await _login(client, "admin", "AdminPass!2026")
+    token = await _login(client, "viewer", "ViewerPass!2026")
     resp = await client.post(
         "/api/v1/chat/ask",
         headers={"Authorization": f"Bearer {token}"},

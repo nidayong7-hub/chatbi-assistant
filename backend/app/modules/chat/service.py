@@ -139,7 +139,7 @@ class ChatService:
             ).scalar_one_or_none()
             if uf is None:
                 raise NotFoundError("Uploaded file not found", code="FILE_NOT_FOUND")
-            if uf.owner_id != user_ctx.user_id and not user_ctx.has_role("admin"):
+            if uf.owner_id != user_ctx.user_id and not user_ctx.permits("governance:manage"):
                 raise ForbiddenError("You do not have access to this file", code="FILE_FORBIDDEN")
 
         sess = await self._repo.create_session(
@@ -664,7 +664,7 @@ class ChatService:
             ).scalar_one_or_none()
             if trace is None:
                 raise NotFoundError("Query trace not found", code="TRACE_NOT_FOUND")
-            if not user_ctx.is_any_admin and trace.user_id != user_ctx.user_id:
+            if not user_ctx.permits("governance:manage") and trace.user_id != user_ctx.user_id:
                 raise NotFoundError("Query trace not found", code="TRACE_NOT_FOUND")
             if msg.query_trace_id is not None and msg.query_trace_id != payload.query_trace_id:
                 raise NotFoundError("Query trace not found", code="TRACE_NOT_FOUND")
@@ -696,6 +696,60 @@ class ChatService:
         await self._repo.refresh(fb)
         return fb
 
+    async def _audit_export(
+        self,
+        user_ctx: UserSecurityContext,
+        message_id: uuid.UUID,
+        *,
+        output_format: str,
+        row_count: int = 0,
+        error_code: str | None = None,
+    ) -> None:
+        outcome = (
+            "success"
+            if not error_code
+            else (
+                "denied"
+                if error_code in ("OPERATION_FORBIDDEN", "STALE_RESULT", "FORBIDDEN")
+                else "error"
+            )
+        )
+        trace = QueryTrace(
+            tenant_id=user_ctx.effective_tenant_id,
+            request_id=uuid.uuid4().hex,
+            user_id=user_ctx.user_id,
+            access_stamp=user_ctx.stamp,
+            question="问数历史导出",
+            caliber_badge="导出",
+            track="export",
+            guard_status=(
+                "blocked" if outcome == "denied" else ("error" if outcome == "error" else "passed")
+            ),
+            execution_status=outcome,
+            row_count=row_count,
+            duration_ms=0,
+            error_code=error_code,
+        )
+        self._repo.session.add(trace)
+        await self._repo.session.flush()
+        self._repo.session.add(
+            QueryTraceStep(
+                query_trace_id=trace.id,
+                step_order=1,
+                span_kind="CHAIN",
+                name="问数历史导出",
+                stage="export",
+                status="ok" if outcome == "success" else outcome,
+                attributes_json={
+                    "message_id": str(message_id),
+                    "format": output_format,
+                    "row_count": row_count,
+                    "outcome": outcome,
+                },
+            )
+        )
+        await self._repo.commit()
+
     async def export_message_result(
         self,
         message_id: uuid.UUID,
@@ -703,43 +757,80 @@ class ChatService:
         *,
         output_format: str = "csv",
     ) -> tuple[str, str, str]:
-        """Export stored message query results as formula-safe CSV or JSON."""
-        msg = await self.get_owned_message(message_id, user_ctx)
-        user_ctx.require("results:export")
-        meta = msg.metadata_json or {}
-        if msg.role != "assistant" or meta.get("access_stamp") != user_ctx.stamp:
-            raise ForbiddenError("历史权限已变化，请重新问数", code="STALE_RESULT")
-        columns: list[str] = list(meta.get("columns") or [])
-        rows: list[list[Any]] = list(meta.get("rows") or [])
-        if not columns:
-            raise BadRequestError(
-                "This chat message contains no tabular query result to export",
-                code="NO_EXPORTABLE_RESULT",
+        """Export stored message query results as formula-safe CSV or JSON (audited)."""
+        try:
+            msg = await self.get_owned_message(message_id, user_ctx)
+            user_ctx.require("results:export")
+            meta = msg.metadata_json or {}
+            if msg.role != "assistant" or meta.get("access_stamp") != user_ctx.stamp:
+                raise ForbiddenError("历史权限已变化，请重新问数", code="STALE_RESULT")
+            columns: list[str] = list(meta.get("columns") or [])
+            rows: list[list[Any]] = list(meta.get("rows") or [])
+            if not columns:
+                raise BadRequestError(
+                    "This chat message contains no tabular query result to export",
+                    code="NO_EXPORTABLE_RESULT",
+                )
+        except (ForbiddenError, BadRequestError, NotFoundError) as exc:
+            await self._audit_export(
+                user_ctx,
+                message_id,
+                output_format=output_format,
+                error_code=exc.code,
             )
+            raise
+        except Exception as exc:
+            await self._audit_export(
+                user_ctx,
+                message_id,
+                output_format=output_format,
+                error_code=type(exc).__name__,
+            )
+            raise
 
         meta_truncated = bool(meta.get("truncated", False))
         expected_row_count = meta.get("row_count")
         if isinstance(expected_row_count, int) and expected_row_count > len(rows):
             meta_truncated = True
 
-        if output_format == "json":
-            records = [dict(zip(columns, r, strict=False)) for r in rows]
-            content = json.dumps(
-                {
-                    "message_id": str(msg.id),
-                    "columns": columns,
-                    "row_count": len(records),
-                    "truncated": meta_truncated,
-                    "rows": records,
-                },
-                ensure_ascii=False,
-                indent=2,
+        try:
+            if output_format == "json":
+                records = [dict(zip(columns, r, strict=False)) for r in rows]
+                content = json.dumps(
+                    {
+                        "message_id": str(msg.id),
+                        "columns": columns,
+                        "row_count": len(records),
+                        "truncated": meta_truncated,
+                        "rows": records,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                media_type = "application/json"
+                filename = f"chatbi-export-{msg.id}.json"
+            else:
+                buf = io.StringIO()
+                writer = csv.writer(buf)
+                writer.writerow([_safe_csv_cell(c) for c in columns])
+                for row in rows:
+                    writer.writerow([_safe_csv_cell(v) for v in row])
+                content = "\ufeff" + buf.getvalue()
+                media_type = "text/csv; charset=utf-8"
+                filename = f"chatbi-export-{msg.id}.csv"
+        except Exception as exc:
+            await self._audit_export(
+                user_ctx,
+                message_id,
+                output_format=output_format,
+                error_code=type(exc).__name__,
             )
-            return content, "application/json", f"chatbi-export-{msg.id}.json"
+            raise
 
-        buf = io.StringIO()
-        writer = csv.writer(buf)
-        writer.writerow([_safe_csv_cell(c) for c in columns])
-        for row in rows:
-            writer.writerow([_safe_csv_cell(v) for v in row])
-        return "\ufeff" + buf.getvalue(), "text/csv; charset=utf-8", f"chatbi-export-{msg.id}.csv"
+        await self._audit_export(
+            user_ctx,
+            message_id,
+            output_format=output_format,
+            row_count=len(rows),
+        )
+        return content, media_type, filename

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from app.core.logging import redact_text, redact_value
@@ -16,18 +17,30 @@ from app.modules.audit.schemas import (
 )
 from app.modules.query_guard.contracts import UserSecurityContext
 
-DEV_TRACE_ROLES: frozenset[str] = frozenset(
-    {
-        "admin",
-        "developer",
-        "engineer",
-        "security_auditor",
-        "auditor",
-        "super_admin",
-        "superadmin",
-        "owner",
-    }
+_IDENT_ATOM = r'(?:"[^"\r\n]+"|`[^`\r\n]+`|\[[^\]\r\n]+\]|[\w\u4e00-\u9fff-]+)'
+_PHYS_REF_RE = re.compile(rf"(?<![@/\w]){_IDENT_ATOM}(?:\.{_IDENT_ATOM}){{1,2}}(?![@\w.])")
+_SQL_TABLE_CTX_RE = re.compile(
+    rf"(\b(?:FROM|JOIN|INTO|TABLE|UPDATE)\s+){_IDENT_ATOM}(?:\.{_IDENT_ATOM}){{0,2}}",
+    re.IGNORECASE,
 )
+_PREVIEW_HEADER_RE = re.compile(r"(\[数据浏览预览\]\s+)([^\s(]+)")
+
+
+def _redact_physical_refs(text: str) -> str:
+    """Mask qualified/mixed-quote/CJK/hyphenated/3-part identifiers and bare table names."""
+
+    def _mask_dotted(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        # Preserve plain decimals (1.5) and version tags (v2.0)
+        if re.fullmatch(r"\d+\.\d+", tok) or re.fullmatch(r"v\d+\.\d+", tok, re.IGNORECASE):
+            return tok
+        return "[数据表]"
+
+    masked = _PHYS_REF_RE.sub(_mask_dotted, text)
+    masked = _SQL_TABLE_CTX_RE.sub(r"\1[数据表]", masked)
+    masked = _PREVIEW_HEADER_RE.sub(r"\1[数据表]", masked)
+    return masked
+
 
 _SAFE_SPAN_SUMMARY: dict[str, str] = {
     "LLM": "已完成语义查询规划（未发送明细行数据）。",
@@ -84,9 +97,7 @@ def _scrub_trace_payload(value: Any, *, _depth: int = 0) -> Any:
 
 
 def can_view_dev_trace(user_ctx: UserSecurityContext) -> bool:
-    """Only privileged admin/dev/auditor roles receive SQL diffs, prompts, and raw errors."""
-    if user_ctx.is_super_admin:
-        return True
+    """Only callers with trace:view_dev + trace:read receive SQL diffs, prompts, and raw errors."""
     return user_ctx.permits("trace:view_dev") and user_ctx.permits("trace:read")
 
 
@@ -271,7 +282,7 @@ def project_trace_detail(
             request_id=trace.request_id,
             user_id=str(trace.user_id),
             user_name=user_name,
-            question=redact_text(trace.question),
+            question=_redact_physical_refs(redact_text(trace.question)),
             caliber_badge=trace.caliber_badge,
             track=(
                 "免 LLM 快速重算"

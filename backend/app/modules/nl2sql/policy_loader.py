@@ -12,14 +12,12 @@ from sqlglot import exp
 
 from app.core.errors import ForbiddenError, NotFoundError
 from app.db.base import utc_now
-from app.db.models.auth import Role
 from app.db.models.datasources import DataSource, UploadedFile
-from app.db.models.governance import CLSPolicy, RLSPolicy
 from app.db.models.semantic import BusinessRule, Dataset, Domain, GoldenSQL, Metric
 from app.db.models.semantic import Dimension as SemanticDimension
+from app.modules.access.engine import rules_for
 from app.modules.datasources.service import can_access_datasource
 from app.modules.query_guard.contracts import (
-    CLSAction,
     CLSRule,
     DatasetGuardConfig,
     RLSPredicateRule,
@@ -30,7 +28,7 @@ from app.modules.query_guard.rules import normalize_dialect
 
 @dataclass
 class ResolvedDatasetBundle:
-    """Authorized dataset + domain + datasource + semantic assets + RLS/CLS policies."""
+    """Authorized dataset + domain + datasource + semantic assets + RLS/CLS rules."""
 
     domain: Domain
     dataset: Dataset
@@ -67,11 +65,7 @@ class ResolvedDatasetBundle:
             ]
             cols = raw_cols
         cls = list(self.cls_rules)
-        if (
-            any(r.scope is not None for r in self.rls_rules)
-            or any(c.conditions for c in cls)
-            or self.mapped
-        ):
+        if any(r.scope is not None for r in self.rls_rules) or self.mapped:
             cols = [exp.to_identifier(c, quoted=True).sql(dialect=self.dialect) for c in cols]
             physical = {c.get("name") for c in self.dataset.columns_json or []}
             cls = [
@@ -163,30 +157,16 @@ async def _ensure_uploaded_file_valid(session: AsyncSession, ds: DataSource) -> 
         raise ForbiddenError("Uploaded sandbox file has expired", code="FILE_EXPIRED")
 
 
-async def _load_role_ids(session: AsyncSession, role_names: list[str]) -> set[uuid.UUID]:
-    if not role_names:
-        return set()
-    res = await session.execute(select(Role.id).where(Role.name.in_(role_names)))
-    return set(res.scalars().all())
-
-
-def _subject_applies(
-    subject_type: str,
-    subject_id: uuid.UUID | None,
-    user_ctx: UserSecurityContext,
-    role_ids: set[uuid.UUID],
-) -> bool:
-    if subject_type == "all":
-        return True
-    if subject_type == "user" and subject_id == user_ctx.user_id:
-        return True
-    return subject_type == "role" and subject_id is not None and subject_id in role_ids
-
-
 def _dataset_matches_ref(ds: Dataset, ref: str) -> bool:
     norm = ref.strip().strip('"`').lower()
     if not norm:
         return False
+    # Support opaque dataset UUID references (sent by viewers redacted in explorer tree).
+    try:
+        if uuid.UUID(norm) == ds.id:
+            return True
+    except ValueError:
+        pass
     table_only = ds.source_table.strip().lower()
     full_name = (
         f"{ds.source_schema.strip().lower()}.{table_only}"
@@ -238,14 +218,14 @@ async def resolve_dataset_bundle(
     domain_code: str | None = None,
     require_datasource_ready: bool = True,
 ) -> ResolvedDatasetBundle:
-    """Resolve an authorized Dataset and load its complete semantic & security bundle."""
+    """Resolve an authorized Dataset and load its semantic bundle and unified RLS/CLS rules."""
     tenant_id = user_ctx.effective_tenant_id
     stmt = select(Dataset).where(Dataset.tenant_id == tenant_id, Dataset.is_active.is_(True))
     if datasource_id is not None:
         stmt = stmt.where(Dataset.datasource_id == datasource_id)
     if dataset_id is not None:
         stmt = stmt.where(Dataset.id == dataset_id)
-    elif domain_id is not None:
+    if domain_id is not None:
         stmt = stmt.where(Dataset.domain_id == domain_id)
 
     candidates = list((await session.execute(stmt)).scalars().all())
@@ -266,20 +246,6 @@ async def resolve_dataset_bundle(
 
     if dataset_ref:
         matched = [ds for ds in candidates if _dataset_matches_ref(ds, dataset_ref)]
-        if not matched and domain_code and datasource_id is None:
-            # Retry across all active datasets in the same tenant if ref came from another domain
-            all_active = list(
-                (
-                    await session.execute(
-                        select(Dataset).where(
-                            Dataset.tenant_id == tenant_id, Dataset.is_active.is_(True)
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            matched = [ds for ds in all_active if _dataset_matches_ref(ds, dataset_ref)]
         candidates = matched
 
     if not candidates:
@@ -288,7 +254,6 @@ async def resolve_dataset_bundle(
             code="DATASET_NOT_FOUND",
         )
 
-    # Filter to authorized domains (fail-closed)
     authorized = [ds for ds in candidates if user_ctx.dataset_allowed(ds.id, ds.domain_id)]
     if not authorized:
         raise ForbiddenError(
@@ -321,7 +286,6 @@ async def resolve_dataset_bundle(
         await _ensure_uploaded_file_valid(session, datasource)
 
     dialect = normalize_dialect(datasource.engine_type)
-    role_ids = await _load_role_ids(session, user_ctx.roles)
 
     metrics = list(
         (
@@ -375,69 +339,9 @@ async def resolve_dataset_bundle(
         .all()
     )
 
-    rls_rows = list(
-        (
-            await session.execute(
-                select(RLSPolicy)
-                .where(
-                    RLSPolicy.tenant_id == tenant_id,
-                    RLSPolicy.dataset_id == dataset.id,
-                    RLSPolicy.is_active.is_(True),
-                )
-                .order_by(RLSPolicy.priority.asc())
-            )
-        )
-        .scalars()
-        .all()
-    )
-    rls_rules = [
-        RLSPredicateRule(policy_name=r.name, predicate_json=r.predicate_json or {})
-        for r in rls_rows
-        if _subject_applies(r.subject_type, r.subject_id, user_ctx, role_ids)
-    ]
+    scope = (user_ctx.scopes or {}).get(dataset.id)
+    rls_rules, cls_rules = rules_for(scope)
 
-    cls_rows = list(
-        (
-            await session.execute(
-                select(CLSPolicy).where(
-                    CLSPolicy.tenant_id == tenant_id,
-                    CLSPolicy.dataset_id == dataset.id,
-                    CLSPolicy.is_active.is_(True),
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    cls_rules: list[CLSRule] = []
-    for c in cls_rows:
-        if not _subject_applies(c.subject_type, c.subject_id, user_ctx, role_ids):
-            continue
-        action: CLSAction = (
-            c.action  # type: ignore[assignment]
-            if c.action in ("deny", "mask_hash", "mask_partial", "allow")
-            else "mask_partial"
-        )
-        cls_rules.append(
-            CLSRule(
-                column_name=c.column_name,
-                action=action,
-                mask_config_json=c.mask_config_json or {},
-            )
-        )
-
-    from app.modules.access.engine import binding, merge_protections, rules_for
-
-    scope = (user_ctx.scopes or {}).get(dataset.id, {})
-    if scope and scope["binding"] != binding(dataset):
-        raise ForbiddenError("资源映射已变更", code="STALE_BINDING")
-    additional_rls, additional_cls = rules_for(scope)
-    rls_rules.extend(additional_rls)
-    cls_rules.extend(
-        merge_protections(
-            additional_cls, {c.column_name.casefold() for c in cls_rules if c.action != "allow"}
-        )
-    )
     level_order = {"L1": 1, "L2": 2, "L3": 3}
     dom_lv = domain.egress_dlp_level if domain.egress_dlp_level in level_order else "L1"
     ds_lv = dataset.egress_dlp_level if dataset.egress_dlp_level in level_order else "L1"
@@ -458,7 +362,7 @@ async def resolve_dataset_bundle(
         golden_sqls=goldens,
         rls_rules=rls_rules,
         cls_rules=cls_rules,
-        mapped=bool(scope and not scope["legacy"]),
+        mapped=bool(scope),
         no_egress=bool(
             domain.no_egress
             or dataset.no_egress

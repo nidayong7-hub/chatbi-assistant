@@ -1,4 +1,4 @@
-"""FastAPI dependencies for Bearer auth, UserSecurityContext, and RBAC checks."""
+"""FastAPI dependencies for Bearer auth, UserSecurityContext, and operation-based RBAC."""
 
 from __future__ import annotations
 
@@ -74,8 +74,8 @@ async def get_current_user_context(
 async def require_super_admin(
     ctx: UserSecurityContext = Depends(get_current_user_context),
 ) -> UserSecurityContext:
-    """Enforce that the caller holds the platform-level super_admin role."""
-    if not ctx.is_super_admin:
+    """Enforce platform tenant management capability (super_admin)."""
+    if not ctx.permits("platform:manage_tenants"):
         raise ForbiddenError(
             "Platform super_admin role is required for this resource",
             code="SUPER_ADMIN_REQUIRED",
@@ -83,41 +83,11 @@ async def require_super_admin(
     return ctx
 
 
-async def require_tenant_admin(
-    ctx: UserSecurityContext = Depends(get_current_user_context),
-) -> UserSecurityContext:
-    """Enforce that the caller is either tenant admin or platform super_admin."""
-    if not ctx.is_any_admin:
-        raise ForbiddenError(
-            "Tenant administrator permissions are required for this resource",
-            code="INSUFFICIENT_ROLE",
-        )
-    return ctx
-
-
-def require_roles(
-    *allowed_roles: str,
-) -> Callable[[UserSecurityContext], Coroutine[Any, Any, UserSecurityContext]]:
-    """Create a FastAPI dependency enforcing that caller holds at least one required role."""
-    if not allowed_roles:
-        raise ValueError("require_roles() expects at least one role name")
-
-    async def _check_roles(
-        ctx: UserSecurityContext = Depends(get_current_user_context),
-    ) -> UserSecurityContext:
-        if not ctx.has_any_role(allowed_roles):
-            raise ForbiddenError(
-                "Insufficient role permissions for this resource",
-                code="INSUFFICIENT_ROLE",
-            )
-        return ctx
-
-    return _check_roles
-
-
 def require_operation(
     op: str,
 ) -> Callable[[UserSecurityContext], Coroutine[Any, Any, UserSecurityContext]]:
+    """Create a FastAPI dependency enforcing a single canonical permission string."""
+
     async def check(
         ctx: UserSecurityContext = Depends(get_current_user_context),
     ) -> UserSecurityContext:

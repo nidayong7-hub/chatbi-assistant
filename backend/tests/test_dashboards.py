@@ -4,23 +4,22 @@ import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from app.db.models import (
-    CLSPolicy,
+    DEFAULT_TENANT_ID,
     Dataset,
     DataSource,
     Dimension,
     Domain,
-    DomainPermission,
     Metric,
-    RLSPolicy,
 )
 from app.modules.dashboards.router import cell
 from app.modules.datasources.connectors.base import QueryResult
 from app.modules.datasources.resolver import get_connector_resolver
+from tests.access_helpers import grant_dataset_policy
 
 
 def test_head_and_csv():
     scripts = ScriptDirectory.from_config(Config("alembic.ini"))
-    assert scripts.get_heads() == ["0012_multi_tenant"]
+    assert scripts.get_heads() == ["0013_simplify_access"]
     assert len(scripts.get_heads()[0]) <= 32
     assert cell(-12) == -12
     for s in ["  =A1", " +1", "\tstart", " \rnow", "@x", "-2"]:
@@ -84,17 +83,18 @@ async def setup_board(db_session, seeded_users, client, test_app, sales_operator
                 column_expr="region",
                 enum_values_json=["east", "west"],
             ),
-            DomainPermission(
-                domain_id=did, subject_type="user", subject_id=viewer["id"], permission="manage"
-            ),
-            RLSPolicy(
-                dataset_id=ds.id,
-                name="scope",
-                subject_type="user",
-                subject_id=viewer["id"],
-                predicate_json={"column": "region", "op": "in", "attr_key": "region"},
-            ),
         ]
+    )
+    await db_session.flush()
+    await grant_dataset_policy(
+        db_session,
+        tenant_id=DEFAULT_TENANT_ID,
+        role_name="viewer",
+        dataset=ds,
+        mode="by_attributes",
+        filters=[("region", "region")],
+        attributes={"region": ["east", "west"]},
+        member_values={viewer["id"]: {"region": ["east"]}},
     )
     await db_session.commit()
     conn = Connector()
@@ -138,7 +138,10 @@ async def test_permissions_cache_export_handoff(setup_board, client, db_session)
     other = (await client.post(url + "/query", headers=a, json=run(admin))).json()
     assert other["rows"] == [[30]] and not other["cache_hit"]
     ref = dict(body, result_ref=data["result_ref"])
-    assert (await client.post(url + "/export", headers=v, json=ref)).content.startswith(
+    # Viewer has can_export=False by default -> 403 OPERATION_FORBIDDEN; admin has can_export=True.
+    assert (await client.post(url + "/export", headers=v, json=ref)).status_code == 403
+    admin_ref = dict(run(admin), result_ref=other["result_ref"])
+    assert (await client.post(url + "/export", headers=a, json=admin_ref)).content.startswith(
         b"\xef\xbb\xbf"
     )
     token = (await client.post(url + "/drill", headers=v, json=ref)).json()["handoff_ref"]
@@ -154,19 +157,25 @@ async def test_permissions_cache_export_handoff(setup_board, client, db_session)
         )
     ).status_code == 403
     assert not (
-        await client.post(url + "/query", headers=v, json=dict(body, force_refresh=True))
+        await client.post(url + "/query", headers=a, json=dict(run(admin), force_refresh=True))
     ).json()["cache_hit"]
-    assert (await client.post(url + "/export", headers=v, json=ref)).status_code == 409
+    assert (await client.post(url + "/export", headers=a, json=admin_ref)).status_code == 409
     for c in board["cards"][1:]:
         res = await client.post(path + "/cards/" + c["card_key"] + "/query", headers=v, json=body)
         assert res.status_code == 200, (res.text, conn.sql[-1])
     assert (await client.post(path + "/profile", headers=v, json=body)).json()[
         "latest"
     ] == "2026-11-01"
-    db_session.add(
-        CLSPolicy(
-            dataset_id=m.dataset_id, column_name="amount", action="mask_hash", subject_type="all"
-        )
+    ds_obj = await db_session.get(Dataset, m.dataset_id)
+    await grant_dataset_policy(
+        db_session,
+        tenant_id=DEFAULT_TENANT_ID,
+        role_name="viewer",
+        dataset=ds_obj,
+        mode="by_attributes",
+        filters=[("region", "region")],
+        column_overrides={"amount": "mask_partial"},
+        attributes={"region": ["east", "west"]},
     )
     await db_session.commit()
     assert (await client.post(url + "/query", headers=v, json=body)).status_code == 409
@@ -299,7 +308,9 @@ async def test_manage_and_projection(setup_board, client, db_session, seeded_use
         user_id=viewer["id"],
         username="viewer",
         email="v@example.com",
-        roles=["viewer", "regional_manager"],
+        roles=["analyst"],
+        tier="analyst",
+        capabilities=["semantic:read", "semantic:manage", "dashboard:read"],
         allowed_domain_ids=[viewer["domain_id"]],
     )
     assert await can_edit(db_session, ctx, viewer["domain_id"])
@@ -313,14 +324,16 @@ async def test_manage_and_projection(setup_board, client, db_session, seeded_use
 @pytest.fixture
 async def v2_board(setup_board, db_session, seeded_users):
     from app.db.models import AccessState
-    from app.modules.access.engine import binding
-    from app.modules.access.models import Attribute, Condition, Config, Membership, Policy
-    from sqlalchemy import delete
+    from app.modules.access.models import (
+        Attribute,
+        AttributeFilter,
+        Config,
+        Membership,
+        Policy,
+    )
 
     _, _, _, _, metric = setup_board
     ds = await db_session.get(Dataset, metric.dataset_id)
-    # Ensure only the V2 attribute predicate can exclude the west row.
-    await db_session.execute(delete(RLSPolicy).where(RLSPolicy.dataset_id == ds.id))
     uid = str(seeded_users["viewer"]["id"])
     hidden = ["commission_fee", "net_settlement_amount", "major_name", "case_address"]
     ds.columns_json = [*ds.columns_json, *({"name": name} for name in hidden)]
@@ -331,14 +344,14 @@ async def v2_board(setup_board, db_session, seeded_users):
             )
         )
     cfg = Config(
-        members={uid: Membership(values={"area": "east"})},
+        members={uid: Membership(values={"area": ["east"]})},
         attributes={"area": Attribute(name="area")},
         policies=[
             Policy(
                 dataset=ds.id,
-                binding=binding(ds),
                 role="viewer",
-                allow=[[Condition(column="region", source="attribute", key="area")]],
+                mode="by_attributes",
+                filters=[AttributeFilter(column="region", attribute="area")],
                 columns={
                     "region": "allow",
                     "day": "allow",
@@ -348,8 +361,9 @@ async def v2_board(setup_board, db_session, seeded_users):
             )
         ],
     )
-    state = AccessState(revision=1, config=cfg.model_dump(mode="json"))
-    db_session.add(state)
+    state = await db_session.get(AccessState, DEFAULT_TENANT_ID)
+    state.config = cfg.model_dump(mode="json")
+    state.revision += 1
     await db_session.commit()
     return ds, state, hidden
 
@@ -386,17 +400,18 @@ async def test_v2_dashboard_queries_and_snapshot(setup_board, v2_board, client, 
             assert res.json()["rows"] == [[10]]
             kpi = url
             ref = dict(body, result_ref=res.json()["result_ref"])
-    csv = await client.post(kpi + "/export", headers=viewer, json=ref)
-    assert csv.status_code == 200 and csv.content.decode("utf-8-sig").splitlines() == ["金额", "10"]
+    # Viewer lacks results:export (403); admin succeeds with UTF-8 CSV.
+    assert (await client.post(kpi + "/export", headers=viewer, json=ref)).status_code == 403
+    legacy = (await client.get(path, headers=admin)).json()
+    admin_res = await client.post(kpi + "/query", headers=admin, json=run(legacy))
+    assert admin_res.json()["rows"] == [[30]]
+    admin_ref = dict(run(legacy), result_ref=admin_res.json()["result_ref"])
+    csv = await client.post(kpi + "/export", headers=admin, json=admin_ref)
+    assert csv.status_code == 200 and csv.content.decode("utf-8-sig").splitlines() == ["金额", "30"]
     filtered = run(board)
     filtered["filters"]["enums"] = [dict(key=key, refs=[items[0]["ref"]])]
     result = await client.post(kpi + "/query", headers=viewer, json=filtered)
     assert result.json()["rows"] == [[10]]
-    # A legacy principal still sees both regions on the same dataset.
-    legacy = (await client.get(path, headers=admin)).json()
-    assert (await client.post(kpi + "/query", headers=admin, json=run(legacy))).json()["rows"] == [
-        [30]
-    ]
     before = len(conn.sql)
     other = {**viewer, "X-Tenant-Id": str(uuid4())}
     assert (await client.post(kpi + "/export", headers=other, json=ref)).status_code == 403
@@ -406,13 +421,21 @@ async def test_v2_dashboard_queries_and_snapshot(setup_board, v2_board, client, 
         current = (await client.get(path, headers=viewer)).json()
         denied = await client.post(kpi + "/query", headers=viewer, json=run(current))
         assert denied.status_code == 403
-        assert (await client.post(kpi + "/export", headers=viewer, json=ref)).status_code == 409
+        assert (
+            await client.post(kpi + "/export", headers=admin, json=admin_ref)
+        ).status_code == 409
+    metric.expression_sql = "SUM(amount)"
     state.config = {**state.config, "members": dict.fromkeys(state.config["members"], {})}
     state.revision += 1
     await db_session.commit()
-    assert (await client.get(path, headers=viewer)).status_code == 403
+    # Missing attribute yields fail-closed 0 rows (never skips filter).
+    after_miss = (await client.get(path, headers=viewer)).json()
+    miss_res = await client.post(kpi + "/query", headers=viewer, json=run(after_miss))
+    assert miss_res.status_code == 200
+    assert miss_res.json()["rows"] in ([[0]], [[None]], [])
     assert (await client.post(kpi + "/export", headers=viewer, json=ref)).status_code == 403
-    assert len(conn.sql) == before
+    assert len(conn.sql) > before
+    assert all("1 = 0" in sql for sql in conn.sql[before:])
 
 
 async def test_v2_invalid_or_denied_time_column(setup_board, v2_board, client, db_session):

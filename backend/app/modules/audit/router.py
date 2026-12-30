@@ -35,8 +35,9 @@ async def list_audit_traces(
     repo: AuditRepository = Depends(get_audit_repository),
 ) -> AuditTraceListResponse:
     include_dev = can_view_dev_trace(ctx)
-    scoped_user_id = None if ctx.is_super_admin else ctx.user_id
-    scoped_access_stamp = None if ctx.is_super_admin else ctx.stamp
+    can_audit_all = ctx.permits("governance:manage")
+    scoped_user_id = None if can_audit_all else ctx.user_id
+    scoped_access_stamp = None if can_audit_all else ctx.stamp
 
     traces, total = await repo.list_traces(
         tenant_id=ctx.effective_tenant_id,
@@ -77,7 +78,9 @@ async def get_audit_trace_detail(
         raise NotFoundError("Audit trace not found", code="TRACE_NOT_FOUND")
 
     include_dev = can_view_dev_trace(ctx)
-    if not ctx.is_super_admin and (trace.user_id != ctx.user_id or trace.access_stamp != ctx.stamp):
+    if not ctx.permits("governance:manage") and (
+        trace.user_id != ctx.user_id or trace.access_stamp != ctx.stamp
+    ):
         raise ForbiddenError(
             "You do not have access to this audit trace",
             code="TRACE_FORBIDDEN",

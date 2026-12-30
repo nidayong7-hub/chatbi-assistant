@@ -24,8 +24,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import BadRequestError
 from app.db.base import utc_now
 from app.db.models.datasources import DataSource
-from app.db.models.governance import CLSPolicy
 from app.db.models.semantic import Dataset, Domain, TableCatalogEntry
+from app.modules.access.engine import restricted_columns_by_dataset
 from app.modules.datasources.connectors.base import (
     DataSourceConnector,
     TableMeta,
@@ -199,16 +199,10 @@ async def sync_table_catalog(
         raise BadRequestError("未找到指定数据源。", code="DATASOURCE_NOT_FOUND")
 
     dom_stmt = select(Domain)
-    cls_stmt = select(CLSPolicy).where(CLSPolicy.is_active.is_(True))
     if tenant_id is not None:
         dom_stmt = dom_stmt.where(Domain.tenant_id == tenant_id)
-        cls_stmt = cls_stmt.where(CLSPolicy.tenant_id == tenant_id)
     domains = {d.id: d for d in (await session.execute(dom_stmt)).scalars().all()}
-    cls_rows = (await session.execute(cls_stmt)).scalars().all()
-    restricted_by_ds: dict[uuid.UUID, set[str]] = {}
-    for c in cls_rows:
-        if c.action != "allow":
-            restricted_by_ds.setdefault(c.dataset_id, set()).add(c.column_name.casefold())
+    restricted_by_ds = await restricted_columns_by_dataset(session, tenant_id=tenant_id)
 
     now = utc_now()
 

@@ -18,7 +18,6 @@ from app.core.errors import BadRequestError, ForbiddenError, NotFoundError, Serv
 from app.core.logging import get_request_id, redact_text
 from app.db.base import utc_now
 from app.db.models.audit import QueryTrace, QueryTraceStep
-from app.db.models.auth import Role
 from app.db.models.datasources import DataSource, UploadedFile
 from app.db.models.semantic import Dataset, Domain, GoldenSQL, Metric
 from app.modules.audit.repository import AuditRepository
@@ -155,12 +154,6 @@ class ExplorerService:
         if exp_dt <= now:
             raise ForbiddenError("Uploaded sandbox file has expired", code="FILE_EXPIRED")
 
-    async def _load_role_ids(self, role_names: list[str]) -> set[uuid.UUID]:
-        if not role_names:
-            return set()
-        res = await self._session.execute(select(Role.id).where(Role.name.in_(role_names)))
-        return set(res.scalars().all())
-
     async def _datasets_by_table(
         self, ds: DataSource, tables: list[TableMeta]
     ) -> dict[str, list[Dataset]]:
@@ -239,9 +232,11 @@ class ExplorerService:
             if severity[rule.action] >= severity[actions.get(key, "allow")]:
                 actions[key] = rule.action
         scope = (user_ctx.scopes or {}).get(dataset.id)
-        if scope and not scope["legacy"]:
+        if scope:
             for col in table.columns:
-                if col.name not in scope["fields"]:
+                if col.name not in scope["fields"] or col.name in scope.get(
+                    "unclassified_columns", ()
+                ):
                     actions[col.name.lower()] = "deny"
         return dataset, domain, bundle.rls_rules, bundle.cls_rules, actions, False
 
@@ -256,7 +251,7 @@ class ExplorerService:
             return False
         if dataset is not None:
             return user_ctx.dataset_allowed(dataset.id, dataset.domain_id)
-        return ds.engine_type.lower() == "duckdb"
+        return ds.engine_type.lower() == "duckdb" or user_ctx.permits("explorer:browse_raw")
 
     def _assert_table_authorized(
         self,
@@ -278,13 +273,33 @@ class ExplorerService:
                     code="DOMAIN_FORBIDDEN",
                 )
             return
-        if ds.engine_type.lower() != "duckdb":
+        if ds.engine_type.lower() != "duckdb" and not user_ctx.permits("explorer:browse_raw"):
             raise ForbiddenError(
                 "Unregistered physical table cannot be browsed directly",
                 code="TABLE_NOT_REGISTERED",
             )
 
-    def _match_table(self, tables: list[TableMeta], table_ref: str) -> TableMeta:
+    def _match_table(
+        self, tables: list[TableMeta], by_name: dict[str, list[Dataset]], table_ref: str
+    ) -> TableMeta:
+        # Support opaque dataset UUID lookup for redacted viewer responses.
+        try:
+            ds_uuid = uuid.UUID(table_ref.strip())
+        except ValueError:
+            ds_uuid = None
+        if ds_uuid is not None:
+            for candidates in by_name.values():
+                for ds_obj in candidates:
+                    if ds_obj.id == ds_uuid:
+                        target_ref = (
+                            f"{ds_obj.source_schema}.{ds_obj.source_table}"
+                            if ds_obj.source_schema and ds_obj.source_schema.strip()
+                            else ds_obj.source_table
+                        )
+                        return self._match_table(tables, {}, target_ref)
+            # Support opaque datasource UUID for unregistered single-table DuckDB sandboxes.
+            if len(tables) == 1:
+                return tables[0]
         req_schema, req_table = _split_table_ref(table_ref)
         matches = [
             t
@@ -343,6 +358,11 @@ class ExplorerService:
                 if cls_map.get(col.name.lower()) != "deny"
             ]
 
+            is_privileged = (
+                user_ctx.permits("trace:view_dev")
+                or user_ctx.permits("explorer:browse_raw")
+                or user_ctx.permits("semantic:manage")
+            )
             metrics: list[ExplorerMetricRefSchema] = []
             golden_sqls: list[ExplorerGoldenSqlRefSchema] = []
             if dataset is not None:
@@ -358,23 +378,29 @@ class ExplorerService:
                     .all()
                 )
                 metrics = [
-                    ExplorerMetricRefSchema(code=m.code, name=m.name, expr=m.expression_sql)
+                    ExplorerMetricRefSchema(
+                        code=m.code,
+                        name=m.name,
+                        expr=m.expression_sql if is_privileged else "",
+                    )
                     for m in m_rows
                 ]
-                g_rows = (
-                    (
-                        await self._session.execute(
-                            select(GoldenSQL).where(
-                                GoldenSQL.dataset_id == dataset.id, GoldenSQL.is_verified.is_(True)
+                if is_privileged:
+                    g_rows = (
+                        (
+                            await self._session.execute(
+                                select(GoldenSQL).where(
+                                    GoldenSQL.dataset_id == dataset.id,
+                                    GoldenSQL.is_verified.is_(True),
+                                )
                             )
                         )
+                        .scalars()
+                        .all()
                     )
-                    .scalars()
-                    .all()
-                )
-                golden_sqls = [
-                    ExplorerGoldenSqlRefSchema(q=g.question, sql=g.sql_text) for g in g_rows
-                ]
+                    golden_sqls = [
+                        ExplorerGoldenSqlRefSchema(q=g.question, sql=g.sql_text) for g in g_rows
+                    ]
 
             cls_count = sum(1 for v in cls_map.values() if v != "allow")
             guardrail_desc = (
@@ -389,14 +415,33 @@ class ExplorerService:
                 if t.table_type == "view"
                 else "TABLE"
             )
+            opaque_id = (
+                str(dataset.id)
+                if (dataset is not None and not is_privileged)
+                else (
+                    str(ds.id)
+                    if (not is_privileged and ds.engine_type.lower() == "duckdb")
+                    else t.table_name
+                )
+            )
+            display_schema = (t.schema_name or "main") if is_privileged else ""
+            safe_cn_name = (
+                dataset.name
+                if dataset
+                else (
+                    ds.name
+                    if (not is_privileged and ds.engine_type.lower() == "duckdb")
+                    else (t.comment or t.table_name)
+                )
+            )
             result_tables.append(
                 ExplorerTableSchema(
-                    id=t.table_name,
+                    id=opaque_id,
                     dsId=str(ds.id),
                     dsName=ds.name,
-                    schema_name=t.schema_name or "main",
+                    schema_name=display_schema,
                     type=table_type,
-                    cnName=dataset.name if dataset else (t.comment or t.table_name),
+                    cnName=safe_cn_name,
                     rowsEst=_format_rows_est(t.row_estimate),
                     domain=domain.name
                     if domain
@@ -429,12 +474,17 @@ class ExplorerService:
         connector = self._ds_service.build_connector_for(ds)
         tables = await connector.list_tables()
         by_name = await self._datasets_by_table(ds, tables)
-        table = self._match_table(tables, table_ref)
+        table = self._match_table(tables, by_name, table_ref)
 
         dataset, _, rls_rules, _, cls_map, is_inactive = await self._find_dataset_and_policies(
             table, by_name, user_ctx
         )
         self._assert_table_authorized(ds, dataset, is_inactive, user_ctx)
+        is_privileged = (
+            user_ctx.permits("trace:view_dev")
+            or user_ctx.permits("explorer:browse_raw")
+            or user_ctx.permits("semantic:manage")
+        )
         columns = [
             ExplorerColumnSchema(
                 name=col.name,
@@ -450,6 +500,7 @@ class ExplorerService:
         qualified = (
             f"{table.schema_name}.{table.table_name}" if table.schema_name else table.table_name
         )
+        display_table = qualified if is_privileged else (dataset.name if dataset else "数据表")
         cls_count = sum(1 for v in cls_map.values() if v != "allow")
         guardrail_desc = (
             f"AST 只读 · RLS {len(rls_rules)} 条 · CLS {cls_count} 列"
@@ -458,7 +509,7 @@ class ExplorerService:
         )
         return ExplorerTableSchemaResponse(
             datasource_id=str(ds.id),
-            table=qualified,
+            table=display_table,
             columns=columns,
             rows_est=_format_rows_est(table.row_estimate),
             guardrail=guardrail_desc,
@@ -477,7 +528,7 @@ class ExplorerService:
         connector = self._ds_service.build_connector_for(ds)
         tables = await connector.list_tables()
         by_name = await self._datasets_by_table(ds, tables)
-        table = self._match_table(tables, table_ref)
+        table = self._match_table(tables, by_name, table_ref)
 
         (
             dataset,
@@ -488,6 +539,11 @@ class ExplorerService:
             is_inactive,
         ) = await self._find_dataset_and_policies(table, by_name, user_ctx)
         self._assert_table_authorized(ds, dataset, is_inactive, user_ctx)
+        is_privileged = (
+            user_ctx.permits("trace:view_dev")
+            or user_ctx.permits("explorer:browse_raw")
+            or user_ctx.permits("semantic:manage")
+        )
 
         effective_limit = min(req.page_size or req.limit, HARD_PREVIEW_LIMIT)
         page = max(1, req.page)
@@ -500,6 +556,11 @@ class ExplorerService:
         dialect = normalize_dialect(connector.dialect)
         qualified_plain = (
             f"{table.schema_name}.{table.table_name}" if table.schema_name else table.table_name
+        )
+        trace_target = (
+            qualified_plain
+            if is_privileged
+            else (dataset.name if dataset is not None else "数据表")
         )
         if table.schema_name:
             qs = _quote_ident(table.schema_name, dialect)
@@ -640,7 +701,7 @@ class ExplorerService:
                 user_id=user_ctx.user_id,
                 dataset_id=dataset.id if dataset else None,
                 datasource_id=ds.id,
-                question=f"[数据浏览预览] {qualified_plain} (LIMIT {effective_limit})",
+                question=f"[数据浏览预览] {trace_target} (LIMIT {effective_limit})",
                 track="explorer_preview",
                 generated_sql=raw_sql,
                 guarded_sql=None,
@@ -697,9 +758,7 @@ class ExplorerService:
                 user_id=user_ctx.user_id,
                 dataset_id=dataset.id if dataset else None,
                 datasource_id=ds.id,
-                question=(
-                    f"[数据浏览预览] {qualified_plain} (PAGE {page}, LIMIT {effective_limit})"
-                ),
+                question=(f"[数据浏览预览] {trace_target} (PAGE {page}, LIMIT {effective_limit})"),
                 track="explorer_preview",
                 generated_sql=raw_sql,
                 guarded_sql=guarded.guarded_sql,
@@ -770,7 +829,7 @@ class ExplorerService:
             user_id=user_ctx.user_id,
             dataset_id=dataset.id if dataset else None,
             datasource_id=ds.id,
-            question=f"[数据浏览预览] {qualified_plain} (LIMIT {effective_limit})",
+            question=f"[数据浏览预览] {trace_target} (LIMIT {effective_limit})",
             track="explorer_preview",
             generated_sql=raw_sql,
             guarded_sql=guarded.guarded_sql,
@@ -822,8 +881,17 @@ class ExplorerService:
         await self._audit_repo.create_trace(trace, [gr_step, db_step])
         await self._audit_repo.commit()
 
+        opaque_table_id = (
+            str(dataset.id)
+            if (dataset is not None and not is_privileged)
+            else (
+                str(ds.id)
+                if (not is_privileged and ds.engine_type.lower() == "duckdb")
+                else table.table_name
+            )
+        )
         return ExplorerPreviewResponse(
-            tableId=table.table_name,
+            tableId=opaque_table_id,
             datasourceId=str(ds.id),
             columns=qres.columns,
             limit=effective_limit,

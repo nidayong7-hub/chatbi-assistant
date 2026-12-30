@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings, get_settings
 from app.core.errors import BadRequestError
 from app.db.session import get_db_session
-from app.modules.auth.dependencies import require_operation, require_roles
+from app.modules.auth.dependencies import require_operation
 from app.modules.files.schemas import (
     CleanupExpiredResponse,
     FileUploadResponse,
@@ -90,7 +90,7 @@ async def delete_uploaded_file(
 
 @router.post("/cleanup", response_model=CleanupExpiredResponse)
 async def cleanup_expired_files(
-    ctx: UserSecurityContext = Depends(require_roles("admin")),
+    ctx: UserSecurityContext = Depends(require_operation("governance:manage")),
     service: FileUploadService = Depends(get_file_upload_service),
 ) -> CleanupExpiredResponse:
     return await service.cleanup_expired_files(tenant_id=ctx.effective_tenant_id)

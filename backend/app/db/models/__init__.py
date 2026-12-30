@@ -8,7 +8,6 @@ from app.db.models.chat import ChatMessage, ChatSession
 from app.db.models.dashboards import Dashboard, DashboardCard
 from app.db.models.datasources import DataSource, UploadedFile
 from app.db.models.eval import EvalCase, EvalDataset, EvalRun, EvalRunItem, UserFeedback
-from app.db.models.governance import CLSPolicy, DomainPermission, RLSPolicy
 from app.db.models.semantic import (
     BusinessRule,
     Dataset,
@@ -36,7 +35,6 @@ __all__ = [
     "AccessState",
     "Base",
     "BusinessRule",
-    "CLSPolicy",
     "ChatMessage",
     "ChatSession",
     "Dashboard",
@@ -46,7 +44,6 @@ __all__ = [
     "Dimension",
     "DimensionValueEntry",
     "Domain",
-    "DomainPermission",
     "EvalCase",
     "EvalDataset",
     "EvalRun",
@@ -56,7 +53,6 @@ __all__ = [
     "Metric",
     "QueryTrace",
     "QueryTraceStep",
-    "RLSPolicy",
     "RefreshToken",
     "Role",
     "SemanticEmbedding",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 import uuid
 from datetime import datetime
@@ -19,7 +20,7 @@ from app.core.logging import get_request_id, redact_text
 from app.db.base import utc_now
 from app.db.models.audit import QueryTrace, QueryTraceStep
 from app.db.models.datasources import DataSource, UploadedFile
-from app.db.models.semantic import Dataset, Domain, GoldenSQL, Metric
+from app.db.models.semantic import Dataset, Dimension, Domain, GoldenSQL, Metric
 from app.modules.audit.repository import AuditRepository
 from app.modules.datasources.connectors.base import TableMeta, mark_ambiguous_names
 from app.modules.datasources.service import DatasourceService
@@ -48,6 +49,152 @@ from app.modules.query_guard import (
 logger = logging.getLogger("app.explorer")
 HARD_PREVIEW_LIMIT = 200
 HARD_PREVIEW_OFFSET = 100_000
+_IDENT_TOKEN_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+
+
+def _extract_expr_columns(expr_sql: str | None, dialect: str) -> set[str]:
+    """Extract lowercased physical column names referenced by a SQL expression."""
+    if not expr_sql or not expr_sql.strip():
+        return set()
+    try:
+        parsed = sqlglot.parse_one(expr_sql, read=dialect)
+        return {
+            col.name.strip().strip('"`').lower() for col in parsed.find_all(exp.Column) if col.name
+        }
+    except (ParseError, TokenError, ValueError):
+        return {tok.lower() for tok in _IDENT_TOKEN_RE.findall(expr_sql)}
+
+
+def _extract_metric_columns(metric: Metric, dialect: str) -> set[str]:
+    """Extract all lowercased physical column names referenced by a SQL or Python metric."""
+    cols = _extract_expr_columns(metric.expression_sql, dialect)
+    py_cfg = metric.python_config or {}
+    if isinstance(py_cfg, dict):
+        for dep in py_cfg.get("dependencies") or []:
+            dep_name = str(dep).strip().strip('"`').lower()
+            if dep_name:
+                cols.add(dep_name)
+        pre_filter = py_cfg.get("pre_filter")
+        if isinstance(pre_filter, str) and pre_filter.strip():
+            cols.update(_extract_expr_columns(pre_filter, dialect))
+    return cols
+
+
+def _extract_rls_columns(rls_rules: list[RLSPredicateRule]) -> set[str]:
+    """Extract lowercased RLS anchor columns from both v2 scope groups and legacy predicates."""
+    cols: set[str] = set()
+    for rule in rls_rules:
+        raw_col = str((rule.predicate_json or {}).get("column", "")).strip()
+        if raw_col:
+            cols.add(raw_col.strip('"`').lower())
+        scope = rule.scope or {}
+        for group in scope.get("groups") or []:
+            if not isinstance(group, list):
+                continue
+            for term in group:
+                if isinstance(term, dict):
+                    scope_col = str(term.get("column", "")).strip()
+                    if scope_col:
+                        cols.add(scope_col.strip('"`').lower())
+    return cols
+
+
+def _build_explorer_columns(
+    table: TableMeta,
+    *,
+    dataset: Dataset | None,
+    metrics: list[Metric],
+    dimensions: list[Dimension],
+    rls_rules: list[RLSPredicateRule],
+    cls_map: dict[str, CLSAction],
+    dialect: str,
+) -> list[ExplorerColumnSchema]:
+    """Enrich visible columns with key roles, CLS status, and leak-free semantic mappings.
+
+    Denied and unclassified columns are completely omitted (never exposed in schema/tree),
+    and any metric or dimension referencing a denied/unclassified column is excluded from
+    all remaining columns' semantic mappings.
+    """
+    rls_cols = _extract_rls_columns(rls_rules)
+    default_time_col = (
+        dataset.default_time_column.strip().lower()
+        if dataset and dataset.default_time_column
+        else None
+    )
+    denied_cols = {c.lower() for c, act in cls_map.items() if act == "deny"}
+
+    dim_by_col: dict[str, list[Dimension]] = {}
+    for d in dimensions:
+        if not d.is_active:
+            continue
+        ref_cols = _extract_expr_columns(d.column_expr, dialect)
+        if ref_cols & denied_cols:
+            continue
+        for ref_col in ref_cols:
+            dim_by_col.setdefault(ref_col, []).append(d)
+
+    metric_by_col: dict[str, list[Metric]] = {}
+    for m in metrics:
+        if not m.is_active:
+            continue
+        ref_cols = _extract_metric_columns(m, dialect)
+        if ref_cols & denied_cols:
+            continue
+        for ref_col in ref_cols:
+            metric_by_col.setdefault(ref_col, []).append(m)
+
+    columns: list[ExplorerColumnSchema] = []
+    for col in table.columns:
+        col_lower = col.name.lower()
+        cls_status = _cls_action_to_status(cls_map.get(col_lower))
+        if cls_status == "denied":
+            # Strictly crop denied and unclassified columns (including admin)
+            continue
+
+        key_roles: list[str] = []
+        if col.is_primary_key:
+            key_roles.append("主键")
+        if col.is_partition_key:
+            key_roles.append("分区键")
+        elif default_time_col and col_lower == default_time_col:
+            key_roles.append("时间轴")
+        if col_lower in rls_cols:
+            key_roles.append("RLS 锚点")
+
+        mappings: list[str] = []
+        seen: set[str] = set()
+        for d in dim_by_col.get(col_lower, []):
+            if d.is_sensitive or d.no_egress:
+                label = f"高敏维度 · {d.name}"
+                if d.no_egress:
+                    label = f"{label}（禁出网）"
+            elif d.is_time_dimension:
+                label = f"时间维度 · {d.name}"
+            else:
+                label = f"维度 · {d.name}"
+            if label not in seen:
+                seen.add(label)
+                mappings.append(label)
+        for m in metric_by_col.get(col_lower, []):
+            if m.no_egress and cls_status == "masked":
+                continue
+            label = f"指标 · {m.name}"
+            if label not in seen:
+                seen.add(label)
+                mappings.append(label)
+
+        columns.append(
+            ExplorerColumnSchema(
+                name=col.name,
+                cn=col.comment or col.name,
+                type=col.data_type,
+                key=" · ".join(key_roles),
+                cls=cls_status,
+                semantic=" / ".join(mappings),
+                semantic_mappings=mappings,
+            )
+        )
+    return columns
 
 
 def _ensure_datasource_queryable(ds: DataSource) -> None:
@@ -321,6 +468,39 @@ class ExplorerService:
             code="TABLE_NOT_FOUND",
         )
 
+    async def _load_semantic_assets(
+        self, dataset: Dataset | None
+    ) -> tuple[list[Metric], list[Dimension]]:
+        if dataset is None:
+            return [], []
+        metrics = list(
+            (
+                await self._session.execute(
+                    select(Metric).where(
+                        Metric.tenant_id == dataset.tenant_id,
+                        Metric.dataset_id == dataset.id,
+                        Metric.is_active.is_(True),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        dimensions = list(
+            (
+                await self._session.execute(
+                    select(Dimension).where(
+                        Dimension.tenant_id == dataset.tenant_id,
+                        Dimension.dataset_id == dataset.id,
+                        Dimension.is_active.is_(True),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return metrics, dimensions
+
     async def get_tree(
         self,
         datasource_id: uuid.UUID,
@@ -330,6 +510,7 @@ class ExplorerService:
         _ensure_datasource_queryable(ds)
         await self._ensure_uploaded_file_valid(ds)
         connector = self._ds_service.build_connector_for(ds)
+        dialect = normalize_dialect(connector.dialect)
         tables = await connector.list_tables()
         by_name = await self._datasets_by_table(ds, tables)
 
@@ -345,62 +526,50 @@ class ExplorerService:
             ) = await self._find_dataset_and_policies(t, by_name, user_ctx)
             if not self._is_table_authorized(ds, dataset, is_inactive, user_ctx):
                 continue
-            columns = [
-                ExplorerColumnSchema(
-                    name=col.name,
-                    cn=col.comment or col.name,
-                    type=col.data_type,
-                    key="PK" if col.is_primary_key else "",
-                    cls=_cls_action_to_status(cls_map.get(col.name.lower())),
-                    semantic="",
-                )
-                for col in t.columns
-                if cls_map.get(col.name.lower()) != "deny"
-            ]
 
             is_privileged = (
                 user_ctx.permits("trace:view_dev")
                 or user_ctx.permits("explorer:browse_raw")
                 or user_ctx.permits("semantic:manage")
             )
-            metrics: list[ExplorerMetricRefSchema] = []
+            m_rows, d_rows = await self._load_semantic_assets(dataset)
+            columns = _build_explorer_columns(
+                t,
+                dataset=dataset,
+                metrics=m_rows,
+                dimensions=d_rows,
+                rls_rules=rls_rules,
+                cls_map=cls_map,
+                dialect=dialect,
+            )
+            denied_cols = {c.lower() for c, act in cls_map.items() if act == "deny"}
+            metrics = [
+                ExplorerMetricRefSchema(
+                    code=m.code,
+                    name=m.name,
+                    expr=m.expression_sql if is_privileged else "",
+                )
+                for m in m_rows
+                if not (_extract_metric_columns(m, dialect) & denied_cols)
+            ]
             golden_sqls: list[ExplorerGoldenSqlRefSchema] = []
-            if dataset is not None:
-                m_rows = (
+            if dataset is not None and is_privileged:
+                g_rows = (
                     (
                         await self._session.execute(
-                            select(Metric).where(
-                                Metric.dataset_id == dataset.id, Metric.is_active.is_(True)
+                            select(GoldenSQL).where(
+                                GoldenSQL.tenant_id == dataset.tenant_id,
+                                GoldenSQL.dataset_id == dataset.id,
+                                GoldenSQL.is_verified.is_(True),
                             )
                         )
                     )
                     .scalars()
                     .all()
                 )
-                metrics = [
-                    ExplorerMetricRefSchema(
-                        code=m.code,
-                        name=m.name,
-                        expr=m.expression_sql if is_privileged else "",
-                    )
-                    for m in m_rows
+                golden_sqls = [
+                    ExplorerGoldenSqlRefSchema(q=g.question, sql=g.sql_text) for g in g_rows
                 ]
-                if is_privileged:
-                    g_rows = (
-                        (
-                            await self._session.execute(
-                                select(GoldenSQL).where(
-                                    GoldenSQL.dataset_id == dataset.id,
-                                    GoldenSQL.is_verified.is_(True),
-                                )
-                            )
-                        )
-                        .scalars()
-                        .all()
-                    )
-                    golden_sqls = [
-                        ExplorerGoldenSqlRefSchema(q=g.question, sql=g.sql_text) for g in g_rows
-                    ]
 
             cls_count = sum(1 for v in cls_map.values() if v != "allow")
             guardrail_desc = (
@@ -485,18 +654,16 @@ class ExplorerService:
             or user_ctx.permits("explorer:browse_raw")
             or user_ctx.permits("semantic:manage")
         )
-        columns = [
-            ExplorerColumnSchema(
-                name=col.name,
-                cn=col.comment or col.name,
-                type=col.data_type,
-                key="PK" if col.is_primary_key else "",
-                cls=_cls_action_to_status(cls_map.get(col.name.lower())),
-                semantic="",
-            )
-            for col in table.columns
-            if cls_map.get(col.name.lower()) != "deny"
-        ]
+        m_rows, d_rows = await self._load_semantic_assets(dataset)
+        columns = _build_explorer_columns(
+            table,
+            dataset=dataset,
+            metrics=m_rows,
+            dimensions=d_rows,
+            rls_rules=rls_rules,
+            cls_map=cls_map,
+            dialect=normalize_dialect(connector.dialect),
+        )
         qualified = (
             f"{table.schema_name}.{table.table_name}" if table.schema_name else table.table_name
         )

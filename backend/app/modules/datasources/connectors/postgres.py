@@ -240,22 +240,31 @@ class PostgresConnector(InProcessAsyncJobMixin, DataSourceConnector):
                 else await conn.fetch(
                     """
                 SELECT c.table_schema, c.table_name, c.column_name, c.data_type,
-                       c.is_nullable, col_description(
-                           to_regclass(format('%I.%I', c.table_schema, c.table_name)),
-                           c.ordinal_position
-                       ) AS column_comment,
+                       c.is_nullable,
                        EXISTS (
                            SELECT 1
-                           FROM information_schema.table_constraints tc
-                           JOIN information_schema.key_column_usage kcu
-                             ON tc.constraint_name = kcu.constraint_name
-                            AND tc.table_schema = kcu.table_schema
-                           WHERE tc.constraint_type = 'PRIMARY KEY'
-                             AND tc.table_schema = c.table_schema
-                             AND tc.table_name = c.table_name
-                             AND kcu.column_name = c.column_name
-                       ) AS is_pk
+                           FROM pg_catalog.pg_constraint con
+                           WHERE con.conrelid = cls.oid
+                             AND con.contype = 'p'
+                             AND att.attnum = ANY(con.conkey)
+                       ) AS is_pk,
+                       EXISTS (
+                           SELECT 1
+                           FROM pg_catalog.pg_partitioned_table pt
+                           WHERE pt.partrelid = cls.oid
+                             AND att.attnum = ANY(pt.partattrs)
+                       ) AS is_partition_key,
+                       pg_catalog.col_description(cls.oid, att.attnum) AS comment
                 FROM information_schema.columns c
+                LEFT JOIN pg_catalog.pg_namespace n
+                  ON n.nspname = c.table_schema
+                LEFT JOIN pg_catalog.pg_class cls
+                  ON cls.relnamespace = n.oid AND cls.relname = c.table_name
+                LEFT JOIN pg_catalog.pg_attribute att
+                  ON att.attrelid = cls.oid
+                 AND att.attname = c.column_name
+                 AND att.attnum > 0
+                 AND NOT att.attisdropped
                 WHERE c.table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
                   AND ($1::text IS NULL OR c.table_schema = $1)
                   AND ($2::text IS NULL OR c.table_name = $2)
@@ -268,13 +277,15 @@ class PostgresConnector(InProcessAsyncJobMixin, DataSourceConnector):
             cols_by_key: dict[tuple[str, str], list[ColumnMeta]] = {}
             for r in col_rows:
                 key = (str(r["table_schema"]), str(r["table_name"]))
+                raw_comment = r["comment"]
                 cols_by_key.setdefault(key, []).append(
                     ColumnMeta(
                         name=str(r["column_name"]),
                         data_type=str(r["data_type"]),
                         nullable=str(r["is_nullable"]).upper() == "YES",
                         is_primary_key=bool(r["is_pk"]),
-                        comment=r.get("column_comment"),
+                        is_partition_key=bool(r["is_partition_key"]),
+                        comment=str(raw_comment) if raw_comment else None,
                     )
                 )
 

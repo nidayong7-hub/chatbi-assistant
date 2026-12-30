@@ -573,3 +573,323 @@ async def test_explorer_rls_preserves_exact_pg_dual_case_column(
     # Must NOT have expanded unquoted 'region' into quoted "Region"='east'
     assert "\"Region\" IN ('east')" not in executed
     assert "\"Region\" = 'east'" not in executed
+
+
+async def test_explorer_schema_metadata_semantic_mappings_and_cls_redaction(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    test_settings: Settings,
+    seeded_users: dict[str, dict[str, object]],
+) -> None:
+    """Explorer surfaces comments, key roles, semantic_mappings, and prunes denied/unclassified."""
+    from unittest.mock import AsyncMock, patch
+
+    from app.db.models import AccessState, Tenant
+    from app.db.models.datasources import DataSource
+    from app.db.models.semantic import Dimension, Metric
+    from app.modules.access.models import Config
+    from app.modules.datasources.connectors.base import ColumnMeta, TableMeta
+    from app.modules.datasources.service import encrypt_credentials
+
+    test_settings.allow_private_datasource_hosts = True
+    domain = (await db_session.execute(select(Domain).where(Domain.code == "sales"))).scalar_one()
+    other_tenant = Tenant(
+        id=uuid.uuid4(),
+        code="other_explorer_tenant",
+        name="Other Tenant",
+        status="active",
+        plan="standard",
+    )
+    db_session.add(other_tenant)
+    ds_id = uuid.uuid4()
+    enc, ver = encrypt_credentials(test_settings, ds_id, {"username": "ro", "password": "pw"})
+    ds = DataSource(
+        id=ds_id,
+        tenant_id=DEFAULT_TENANT_ID,
+        name="pg_explorer_meta_test",
+        engine_type="postgresql",
+        connection_meta_json={"host": "127.0.0.1", "port": 5432, "database": "biz"},
+        credentials_encrypted=enc,
+        encryption_key_version=ver,
+        is_read_only=True,
+        is_active=True,
+        last_test_status="ok_readonly",
+    )
+    db_session.add(ds)
+    await db_session.flush()
+
+    classified_cols = [
+        "order_id",
+        "pay_date",
+        "region",
+        "gmv_amount",
+        "refund_amount",
+        "customer_phone",
+        "unit_cost",
+    ]
+    dataset = Dataset(
+        tenant_id=DEFAULT_TENANT_ID,
+        domain_id=domain.id,
+        datasource_id=ds.id,
+        code="dws_sales_meta",
+        name="销售宽表",
+        source_schema="public",
+        source_table="dws_sales_meta",
+        default_time_column="pay_date",
+        columns_json=[{"name": c} for c in [*classified_cols, "unclassified_secret"]],
+        is_active=True,
+    )
+    db_session.add(dataset)
+    await db_session.flush()
+
+    db_session.add_all(
+        [
+            Dimension(
+                tenant_id=DEFAULT_TENANT_ID,
+                dataset_id=dataset.id,
+                code="pay_date",
+                name="支付日期",
+                column_expr="pay_date",
+                data_type="date",
+                is_time_dimension=True,
+                is_active=True,
+            ),
+            Dimension(
+                tenant_id=DEFAULT_TENANT_ID,
+                dataset_id=dataset.id,
+                code="region",
+                name="大区",
+                column_expr="region",
+                data_type="string",
+                is_active=True,
+            ),
+            Dimension(
+                tenant_id=DEFAULT_TENANT_ID,
+                dataset_id=dataset.id,
+                code="customer_phone",
+                name="客户手机号",
+                column_expr="customer_phone",
+                data_type="string",
+                is_sensitive=True,
+                no_egress=True,
+                is_active=True,
+            ),
+            Dimension(
+                tenant_id=DEFAULT_TENANT_ID,
+                dataset_id=dataset.id,
+                code="unit_cost_dim",
+                name="机密进价",
+                column_expr="unit_cost",
+                data_type="numeric",
+                is_sensitive=True,
+                is_active=True,
+            ),
+            Dimension(
+                tenant_id=DEFAULT_TENANT_ID,
+                dataset_id=dataset.id,
+                code="unclassified_dim",
+                name="未分类敏感标签",
+                column_expr="unclassified_secret",
+                data_type="string",
+                is_active=True,
+            ),
+            Dimension(
+                tenant_id=other_tenant.id,
+                dataset_id=dataset.id,
+                code="cross_tenant_region",
+                name="跨租户伪维度",
+                column_expr="region",
+                data_type="string",
+                is_active=True,
+            ),
+            Metric(
+                tenant_id=DEFAULT_TENANT_ID,
+                dataset_id=dataset.id,
+                code="net_rev",
+                name="净营收",
+                expression_sql="SUM(gmv_amount - refund_amount)",
+                agg_type="sum",
+                status="certified",
+                is_active=True,
+            ),
+            Metric(
+                tenant_id=DEFAULT_TENANT_ID,
+                dataset_id=dataset.id,
+                code="secret_margin",
+                name="机密毛利",
+                expression_sql="SUM(gmv_amount - unit_cost)",
+                agg_type="sum",
+                status="certified",
+                is_active=True,
+            ),
+            Metric(
+                tenant_id=DEFAULT_TENANT_ID,
+                dataset_id=dataset.id,
+                code="unclassified_ratio",
+                name="未分类占比",
+                expression_sql="SUM(gmv_amount) / NULLIF(SUM(unclassified_secret), 0)",
+                agg_type="custom",
+                status="certified",
+                is_active=True,
+            ),
+            Metric(
+                tenant_id=DEFAULT_TENANT_ID,
+                dataset_id=dataset.id,
+                code="no_egress_phone_cnt",
+                name="禁出网手机数",
+                expression_sql="COUNT(customer_phone)",
+                agg_type="count",
+                status="certified",
+                no_egress=True,
+                is_active=True,
+            ),
+            Metric(
+                tenant_id=other_tenant.id,
+                dataset_id=dataset.id,
+                code="cross_tenant_gmv",
+                name="跨租户伪指标",
+                expression_sql="SUM(gmv_amount)",
+                agg_type="sum",
+                status="certified",
+                is_active=True,
+            ),
+            Metric(
+                tenant_id=DEFAULT_TENANT_ID,
+                dataset_id=dataset.id,
+                code="py_secret_metric",
+                name="Python机密指标",
+                compute_mode="python",
+                expression_sql="",
+                python_config={
+                    "dependencies": ["gmv_amount", "unit_cost"],
+                    "scope": "group",
+                    "code": "return 1",
+                },
+                agg_type="custom",
+                status="certified",
+                is_active=True,
+            ),
+        ]
+    )
+    await db_session.flush()
+
+    await grant_dataset_policy(
+        db_session,
+        tenant_id=DEFAULT_TENANT_ID,
+        role_name="viewer",
+        dataset=dataset,
+        mode="by_attributes",
+        filters=[("region", "region")],
+        column_overrides={
+            "customer_phone": "mask_partial",
+            "unit_cost": "deny",
+        },
+        attributes={"region": ["east", "west"]},
+        member_values={seeded_users["viewer"]["id"]: {"region": ["east"]}},
+    )
+    # Mark only classified_cols as classified so unclassified_secret defaults deny even for admin
+    state = await db_session.get(AccessState, DEFAULT_TENANT_ID)
+    assert state is not None
+    cfg = Config.model_validate(state.config or {})
+    cfg.dataset_classified[str(dataset.id)] = classified_cols
+    state.config = cfg.model_dump(mode="json")
+    state.revision += 1
+    await db_session.commit()
+
+    fake_table = TableMeta(
+        schema_name="public",
+        table_name="dws_sales_meta",
+        table_type="table",
+        row_estimate=110,
+        comment="销售宽表注释",
+        columns=[
+            ColumnMeta(name="order_id", data_type="varchar", is_primary_key=True, comment="订单号"),
+            ColumnMeta(
+                name="pay_date", data_type="date", is_partition_key=True, comment="支付日期"
+            ),
+            ColumnMeta(name="region", data_type="varchar", comment="大区"),
+            ColumnMeta(name="gmv_amount", data_type="numeric", comment="成交额"),
+            ColumnMeta(name="refund_amount", data_type="numeric", comment="退款额"),
+            ColumnMeta(name="customer_phone", data_type="varchar", comment="客户手机"),
+            ColumnMeta(name="unit_cost", data_type="numeric", comment="采购成本"),
+            ColumnMeta(name="unclassified_secret", data_type="numeric", comment="未分类密列"),
+            ColumnMeta(name="drift_col", data_type="varchar", comment="新增漂移列"),
+        ],
+    )
+
+    viewer_tok = await _login(client, "viewer", str(seeded_users["viewer"]["password"]))
+    admin_tok = await _login(client, "admin", str(seeded_users["admin"]["password"]))
+    viewer_headers = {"Authorization": f"Bearer {viewer_tok}"}
+    admin_headers = {"Authorization": f"Bearer {admin_tok}"}
+    with patch(
+        "app.modules.datasources.connectors.postgres.PostgresConnector.list_tables",
+        new=AsyncMock(return_value=[fake_table]),
+    ):
+        tree_resp = await client.get(
+            f"/api/v1/datasources/{ds.id}/explorer/tree", headers=viewer_headers
+        )
+        schema_resp = await client.get(
+            f"/api/v1/datasources/{ds.id}/explorer/tables/public.dws_sales_meta/schema",
+            headers=viewer_headers,
+        )
+        admin_schema_resp = await client.get(
+            f"/api/v1/datasources/{ds.id}/explorer/tables/public.dws_sales_meta/schema",
+            headers=admin_headers,
+        )
+
+    assert tree_resp.status_code == 200
+    assert schema_resp.status_code == 200
+    assert admin_schema_resp.status_code == 200
+
+    tree_tbl = tree_resp.json()["tables"][0]
+    metric_codes = [m["code"] for m in tree_tbl["metrics"]]
+    assert "net_rev" in metric_codes
+    # Metrics referencing denied/unclassified/other-tenant columns must NOT leak
+    assert "secret_margin" not in metric_codes
+    assert "unclassified_ratio" not in metric_codes
+    assert "cross_tenant_gmv" not in metric_codes
+    assert "py_secret_metric" not in metric_codes
+
+    cols = {c["name"]: c for c in schema_resp.json()["columns"]}
+    assert cols["order_id"]["cn"] == "订单号"
+    assert cols["order_id"]["key"] == "主键"
+    assert cols["pay_date"]["cn"] == "支付日期"
+    assert cols["pay_date"]["key"] == "分区键"
+    assert "时间维度 · 支付日期" in cols["pay_date"]["semantic_mappings"]
+    assert cols["region"]["key"] == "RLS 锚点"
+    assert "维度 · 大区" in cols["region"]["semantic_mappings"]
+    assert "跨租户伪维度" not in cols["region"]["semantic_mappings"]
+    assert "指标 · 净营收" in cols["gmv_amount"]["semantic_mappings"]
+    assert "指标 · 机密毛利" not in cols["gmv_amount"]["semantic_mappings"]
+    assert "指标 · 未分类占比" not in cols["gmv_amount"]["semantic_mappings"]
+    assert "指标 · 跨租户伪指标" not in cols["gmv_amount"]["semantic_mappings"]
+    assert "指标 · Python机密指标" not in cols["gmv_amount"]["semantic_mappings"]
+    assert cols["customer_phone"]["cls"] == "masked"
+    assert any("客户手机号" in m for m in cols["customer_phone"]["semantic_mappings"])
+    assert not any("禁出网手机数" in m for m in cols["customer_phone"]["semantic_mappings"])
+
+    # Denied, unclassified, and schema-drift columns are completely cropped
+    for forbidden_col in ("unit_cost", "unclassified_secret", "drift_col"):
+        assert forbidden_col not in cols
+    for forbidden_text in (
+        "unit_cost",
+        "unclassified_secret",
+        "drift_col",
+        "机密进价",
+        "机密毛利",
+        "未分类敏感标签",
+        "未分类占比",
+        "跨租户伪维度",
+        "跨租户伪指标",
+        "Python机密指标",
+    ):
+        assert forbidden_text not in tree_resp.text
+        assert forbidden_text not in schema_resp.text
+
+    # Admin also sees unclassified/drift columns denied & cropped, while allowed cols retain meta
+    admin_cols = {c["name"]: c for c in admin_schema_resp.json()["columns"]}
+    assert "unit_cost" in admin_cols
+    assert "unclassified_secret" not in admin_cols
+    assert "drift_col" not in admin_cols
+    assert "指标 · 净营收" in admin_cols["gmv_amount"]["semantic_mappings"]
+    assert "指标 · 未分类占比" not in admin_cols["gmv_amount"]["semantic_mappings"]

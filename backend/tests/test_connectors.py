@@ -518,3 +518,82 @@ async def test_postgres_default_schema_checks_wider_catalog(
     (table,) = await connector.list_tables()
     assert table.ambiguous_bare_name
     assert table.ambiguous_qualified_name == qualified_collision
+
+
+async def test_postgres_list_tables_comments_pk_and_partition_via_pg_catalog() -> None:
+    """Read-only PG accounts must get Chinese comments, PKs, and partition keys via pg_catalog."""
+    seen_col_sql: list[tuple[str, tuple[Any, ...]]] = []
+
+    class _RichCatalog(_FakePgConn):
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+            if "information_schema.tables t" in sql:
+                assert args == ("public",)
+                return [
+                    dict(
+                        table_schema="public",
+                        table_name="dws_sales_orders",
+                        table_type="BASE TABLE",
+                        row_estimate=110,
+                        comment="销售订单汇总宽表",
+                    )
+                ]
+            if "information_schema.columns c" in sql:
+                seen_col_sql.append((sql, args))
+                return [
+                    dict(
+                        table_schema="public",
+                        table_name="dws_sales_orders",
+                        column_name="order_id",
+                        data_type="character varying",
+                        is_nullable="NO",
+                        is_pk=True,
+                        is_partition_key=False,
+                        comment="订单编号",
+                    ),
+                    dict(
+                        table_schema="public",
+                        table_name="dws_sales_orders",
+                        column_name="pay_date",
+                        data_type="date",
+                        is_nullable="NO",
+                        is_pk=False,
+                        is_partition_key=True,
+                        comment="订单支付日期",
+                    ),
+                ]
+            return [dict(nspname="public", relname="dws_sales_orders")]
+
+    async def connect(**_kw: Any) -> _RichCatalog:
+        return _RichCatalog("on", [])
+
+    connector = PostgresConnector(
+        host="test",
+        database="chatbi_sales_biz",
+        username="chatbi_ro",
+        password="",
+        default_schema="public",
+        connect_fn=connect,
+    )
+    (table,) = await connector.list_tables()
+    assert len(seen_col_sql) == 1
+    col_sql, col_args = seen_col_sql[0]
+    assert col_args == ("public", None)
+    assert "pg_catalog.pg_constraint" in col_sql
+    assert "pg_catalog.pg_partitioned_table" in col_sql
+    assert "pg_catalog.col_description" in col_sql
+    assert "information_schema.table_constraints" not in col_sql
+
+    assert table.comment == "销售订单汇总宽表"
+    assert table.row_estimate == 110
+    assert table.columns[0].comment == "订单编号"
+    assert table.columns[0].is_primary_key is True
+    assert table.columns[0].is_partition_key is False
+    assert table.columns[1].comment == "订单支付日期"
+    assert table.columns[1].is_primary_key is False
+    assert table.columns[1].is_partition_key is True
+
+    # Ensure include_columns=False skips the column introspection query
+    seen_col_sql.clear()
+    (catalog_table,) = await connector.list_tables(include_columns=False)
+    assert seen_col_sql == []
+    assert catalog_table.columns == []

@@ -2,6 +2,7 @@
 // Unified API Client with clean Mock/Adapter switch (NEXT_PUBLIC_USE_MOCK)
 // Default API_BASE_URL is same-origin "/api/v1" for Nginx/Compose deployment.
 // ============================================================================
+import { clearDelegation } from "@/lib/delegation";
 import {
   safeBusinessInterpretation,
   safeBusinessSseError,
@@ -157,6 +158,10 @@ export function setAccessToken(
   if (expectedEpoch !== undefined && expectedEpoch !== sessionEpoch) {
     return false;
   }
+  if (token === null) {
+    setActiveTenantId(null);
+    clearDelegation();
+  }
   accessTokenMemory = token;
   return true;
 }
@@ -204,10 +209,25 @@ export function isEndpointUnavailable(err: unknown): boolean {
   return err instanceof ApiError && (err.status === 404 || err.status === 501 || err.status === 405);
 }
 
+export const DELEGATION_REVOKED = "chatbi:delegation-revoked";
+export const SESSION_EXPIRED = "chatbi:session-expired";
+
+async function sessionFetch(url: string, options: RequestInit) {
+  const epoch = sessionEpoch;
+  const response = await fetch(url, options);
+  if (response.status === 401 && epoch === sessionEpoch && !options.signal?.aborted) {
+    setAccessToken(null, epoch);
+    if (typeof window !== "undefined") window.dispatchEvent(new Event(SESSION_EXPIRED));
+  }
+  return response;
+}
+
 export async function apiFetch<T>(
   path: string,
-  options: RequestInit = {}
+  options: RequestInit = {},
+  tenantId = activeTenantIdMemory
 ): Promise<T> {
+  const epoch = sessionEpoch;
   const headers = new Headers(options.headers);
   const isFormData =
     typeof FormData !== "undefined" && options.body instanceof FormData;
@@ -218,13 +238,13 @@ export async function apiFetch<T>(
     headers.set("Authorization", `Bearer ${accessTokenMemory}`);
   }
   if (
-    activeTenantIdMemory &&
+    tenantId &&
     !headers.has("X-Tenant-Id") &&
     !path.startsWith("/platform/")
   ) {
-    headers.set("X-Tenant-Id", activeTenantIdMemory);
+    headers.set("X-Tenant-Id", tenantId);
   }
-  const res = await fetch(`${API_BASE_URL}${path}`, {
+  const res = await sessionFetch(`${API_BASE_URL}${path}`, {
     ...options,
     headers,
     credentials: "include",
@@ -244,6 +264,19 @@ export async function apiFetch<T>(
       if (parsed.code) code = parsed.code;
     } catch {
       // Keep raw text strictly in rawDetail for privileged views only
+    }
+    // A business endpoint can legitimately deny delegated admins. Only an
+    // identity failure or an explicit tenant error invalidates delegation.
+    const revoked = res.status === 403 && code === "CROSS_TENANT_FORBIDDEN";
+    const invalidTenant = headers.get("X-Tenant-Id") === activeTenantIdMemory && (
+      (res.status === 403 && (path === "/auth/me" || code === "TENANT_SUSPENDED")) ||
+      (res.status === 404 && code === "TENANT_NOT_FOUND")
+    );
+    if (epoch === sessionEpoch && !options.signal?.aborted && activeTenantIdMemory &&
+        (revoked || invalidTenant)) {
+      setActiveTenantId(null);
+      clearDelegation();
+      if (typeof window !== "undefined") window.dispatchEvent(new Event(DELEGATION_REVOKED));
     }
     const error = new ApiError(res.status, safeStatusMessage(res.status), code, rawDetail);
     error.requestId = res.headers.get("X-Request-ID") ?? undefined;
@@ -1231,12 +1264,13 @@ export function normalizeAuditTraceDetail(
 
 export const api = {
   // --- Auth (/api/v1/auth/*) ---
-  // Note: login() and refreshSession() do NOT mutate accessTokenMemory directly.
+  // Login clears the previous identity before sending credentials.
   // Callers (AppProvider) atomically commit token + user identity under the same sessionEpoch.
   async login(
     payload: LoginRequest
   ): Promise<{ response: TokenResponse; epoch: number }> {
     const epoch = advanceSessionEpoch();
+    setAccessToken(null, epoch);
     const signal = getSessionSignal();
     if (!USE_MOCK) {
       const data = await apiFetch<TokenResponse>("/auth/login", {
@@ -1300,9 +1334,6 @@ export const api = {
     // Pass expectedEpoch to setAccessToken so an older logout finishing after
     // a newer login can NEVER wipe the new session's access token.
     setAccessToken(null, expectedEpoch);
-    if (expectedEpoch === sessionEpoch) {
-      setActiveTenantId(null);
-    }
     try {
       if (!USE_MOCK) {
         return await apiFetch<{ ok: boolean }>("/auth/logout", {
@@ -1323,15 +1354,16 @@ export const api = {
 
   async getMe(
     signal?: AbortSignal,
-    bearerTokenOverride?: string
+    bearerTokenOverride?: string,
+    tenantIdOverride?: string | null
   ): Promise<UserProfile> {
     if (!USE_MOCK) {
       return apiFetch<UserProfile>("/auth/me", {
         signal,
-        headers: bearerTokenOverride
-          ? { Authorization: `Bearer ${bearerTokenOverride}` }
-          : undefined,
-      });
+        headers: {
+          ...(bearerTokenOverride ? { Authorization: `Bearer ${bearerTokenOverride}` } : {}),
+        },
+      }, tenantIdOverride);
     }
     return DEMO_USER;
   },
@@ -1507,7 +1539,7 @@ export const api = {
       if (activeTenantIdMemory) {
         headers.set("X-Tenant-Id", activeTenantIdMemory);
       }
-      const res = await fetch(
+      const res = await sessionFetch(
         `${API_BASE_URL}/chat/messages/${encodeURIComponent(messageId)}/export?format=${format}`,
         { headers, credentials: "include" }
       );
@@ -1606,7 +1638,7 @@ export const api = {
     };
 
     if (!USE_MOCK) {
-      const res = await fetch(
+      const res = await sessionFetch(
         `${API_BASE_URL}/chat/sessions/${encodeURIComponent(params.sessionId)}/ask`,
         {
           method: "POST",
@@ -2282,6 +2314,15 @@ export const api = {
         code: "sales",
         name: "销售分析域",
         description: "区域销售与经营分析",
+        egress_dlp_level: "L1",
+        no_egress: false,
+        is_active: true,
+      },
+      {
+        id: "dom-growth",
+        code: "growth",
+        name: "客户增长域",
+        description: "客户增长分析",
         egress_dlp_level: "L1",
         no_egress: false,
         is_active: true,

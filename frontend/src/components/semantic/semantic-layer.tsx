@@ -1,5 +1,6 @@
 "use client";
 
+import { DomainOptions } from "./domain-options";
 import * as React from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
@@ -69,10 +70,9 @@ export function SemanticLayer() {
     null
   );
   const [domains, setDomains] = React.useState<SemanticDomainItem[]>([]);
-  const [activeDomainCode, setActiveDomainCode] = React.useState<string>("sales");
-  const activeDomainCodeRef = React.useRef<string>("sales");
-  activeDomainCodeRef.current = activeDomainCode;
-  const [loadingWorkspace, setLoadingWorkspace] = React.useState<boolean>(false);
+  const [activeDomainCode, setActiveDomainCode] = React.useState<string>("");
+  const activeDomainCodeRef = React.useRef<string>("");
+  const [loadingWorkspace, setLoadingWorkspace] = React.useState<boolean>(!USE_MOCK);
   const [workspaceError, setWorkspaceError] = React.useState<string | null>(null);
   const [editingDim, setEditingDim] = React.useState<SemanticDimension | null>(null);
   const [conflicts, setConflicts] = React.useState<ValueConflict[]>([]);
@@ -86,11 +86,12 @@ export function SemanticLayer() {
     () => new Set()
   );
   const loadSeqRef = React.useRef(0);
+  const [readySeq, setReadySeq] = React.useState<number | null>(null);
+  const workspaceReady = USE_MOCK || (readySeq !== null && !loadingWorkspace && !workspaceError);
   const workspaceAbortRef = React.useRef<AbortController | null>(null);
 
   const loadSemanticWorkspace = React.useCallback(
     async (domainCode?: string) => {
-      if (USE_MOCK) return;
       workspaceAbortRef.current?.abort();
       const controller = new AbortController();
       workspaceAbortRef.current = controller;
@@ -98,6 +99,27 @@ export function SemanticLayer() {
       const reqEpoch = getSessionEpoch();
       setLoadingWorkspace(true);
       setWorkspaceError(null);
+      setReadySeq(null);
+      setPendingRuleIds(new Set());
+      // Refreshing the same workspace must preserve open editors and drafts.
+      // Also handle a domain that disappears from the authorized list mid-refresh.
+      const selectDomain = (code: string) => {
+        if (code && code === activeDomainCodeRef.current) return;
+        activeDomainCodeRef.current = code;
+        setActiveDomainCode(code);
+        if (USE_MOCK) return;
+        setMetrics([]);
+        setDimensions([]);
+        setRules([]);
+        setGoldenSqls([]);
+        setConflicts([]);
+        setEditing(null);
+        setEditingDim(null);
+        setDetailDim(null);
+        setCreateMode(null);
+        setYamlOpen(false);
+      };
+      if (domainCode) selectDomain(domainCode);
       try {
         const domainList = await api.getSemanticDomains(controller.signal);
         if (
@@ -114,14 +136,8 @@ export function SemanticLayer() {
             : domainList.some((d) => d.code === activeDomainCode)
             ? activeDomainCode
             : domainList[0]?.code;
-        if (!targetCode) {
-          setMetrics([]);
-          setDimensions([]);
-          setRules([]);
-          setGoldenSqls([]);
-          return;
-        }
-        setActiveDomainCode(targetCode);
+        selectDomain(targetCode ?? "");
+        if (!targetCode || USE_MOCK) return;
         const ws = await api.getSemanticWorkspace(targetCode, controller.signal);
         if (
           seq !== loadSeqRef.current ||
@@ -135,6 +151,7 @@ export function SemanticLayer() {
         setConflicts(ws.value_conflicts ?? []);
         setRules(ws.rules);
         setGoldenSqls(ws.goldenSqls);
+        setReadySeq(seq);
       } catch (err) {
         if (
           seq !== loadSeqRef.current ||
@@ -168,7 +185,6 @@ export function SemanticLayer() {
   );
 
   React.useEffect(() => {
-    if (USE_MOCK) return;
     void loadSemanticWorkspace();
     return () => {
       loadSeqRef.current += 1;
@@ -176,6 +192,21 @@ export function SemanticLayer() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const refreshCurrentDomain = () => {
+    if (!USE_MOCK && activeDomainCodeRef.current === activeDomainCode) {
+      void loadSemanticWorkspace(activeDomainCode);
+    }
+  };
+
+  // LIVE workspaces contain one domain. Load its data before filtering by name.
+  const filterDomain = (name: string, setFilter: (name: string) => void) => {
+    setFilter(name);
+    const target = domains.find((d) => d.name === name);
+    if (!USE_MOCK && target && target.code !== activeDomainCode) {
+      void loadSemanticWorkspace(target.code);
+    }
+  };
 
   // Filters
   const [mKw, setMKw] = React.useState("");
@@ -197,6 +228,16 @@ export function SemanticLayer() {
   const [gDom, setGDom] = React.useState("all");
   const [gSource, setGSource] = React.useState("all");
   const [gStatus, setGStatus] = React.useState("all");
+
+  React.useEffect(() => {
+    if (USE_MOCK) return;
+    const name = domains.find((d) => d.code === activeDomainCode)?.name;
+    const reset = (value: string) => value === name ? value : "all";
+    setMDom(reset);
+    setDDom(reset);
+    setRDom(reset);
+    setGDom(reset);
+  }, [activeDomainCode, domains]);
 
   React.useEffect(() => {
     const t = searchParams.get("tab") as SemanticTab | null;
@@ -320,16 +361,11 @@ export function SemanticLayer() {
                 value={activeDomainCode}
                 onChange={(e) => {
                   const code = e.target.value;
-                  setActiveDomainCode(code);
                   void loadSemanticWorkspace(code);
                 }}
                 className="rounded-[7px] border border-cb-border-strong bg-cb-surface px-2.5 py-1 text-[12.5px] outline-none"
               >
-                {domains.map((d) => (
-                  <option key={d.id} value={d.code}>
-                    {d.name} ({d.code})
-                  </option>
-                ))}
+                <DomainOptions domains={domains} byCode />
               </select>
             )}
             <Button
@@ -352,12 +388,13 @@ export function SemanticLayer() {
               variant="outline"
               size="sm"
               className="border-cb-indigo-border bg-cb-indigo-bg font-semibold text-cb-indigo hover:bg-indigo-100"
+              disabled={!workspaceReady}
               onClick={() => setYamlOpen(true)}
             >
               <ArrowUpDown className="h-3.5 w-3.5" />
               YAML 导入 / 导出
             </Button>
-            <Button size="sm" onClick={() => setCreateMode(tab)}>
+            <Button size="sm" disabled={!domains.length || !workspaceReady} onClick={() => setCreateMode(tab)}>
               <Plus className="h-3.5 w-3.5" />
               {primaryBtnLabel[tab]}
             </Button>
@@ -365,6 +402,7 @@ export function SemanticLayer() {
         </div>
 
         {/* 4-Tab Bar */}
+        {loadingWorkspace && <p role="status">正在加载语义层工作台…</p>}
         {workspaceError && (
           <div className="mb-3 rounded-[9px] border border-cb-rose-border bg-cb-rose-bg px-3.5 py-2 text-[12.5px] text-rose-900">
             {workspaceError}
@@ -416,7 +454,7 @@ export function SemanticLayer() {
                 {
                   label: "总指标资产",
                   val: metrics.length,
-                  sub: "覆盖 3 大主题域",
+                  sub: `覆盖 ${domains.length} 个主题域`,
                   active: mStatus === "all" && !mNoEgress,
                   onClick: () => {
                     setMStatus("all");
@@ -496,13 +534,11 @@ export function SemanticLayer() {
                 </div>
                 <select
                   value={mDom}
-                  onChange={(e) => setMDom(e.target.value)}
+                  onChange={(e) => filterDomain(e.target.value, setMDom)}
                   className="rounded-[7px] border border-cb-border-strong bg-cb-surface px-2.5 py-1 text-[12.5px] outline-none"
                 >
                   <option value="all">全部主题域</option>
-                  <option value="销售分析域">销售分析域</option>
-                  <option value="客户增长域">客户增长域</option>
-                  <option value="财务域">财务域</option>
+                  <DomainOptions domains={domains} />
                 </select>
                 <button
                   type="button"
@@ -640,13 +676,11 @@ export function SemanticLayer() {
                 </div>
                 <select
                   value={dDom}
-                  onChange={(e) => setDDom(e.target.value)}
+                  onChange={(e) => filterDomain(e.target.value, setDDom)}
                   className="rounded-[7px] border border-cb-border-strong bg-cb-surface px-2.5 py-1 text-[12.5px] outline-none"
                 >
                   <option value="all">全部主题域</option>
-                  <option value="销售分析域">销售分析域</option>
-                  <option value="客户增长域">客户增长域</option>
-                  <option value="财务域">财务域</option>
+                  <DomainOptions domains={domains} />
                 </select>
                 <div className="inline-flex rounded-lg border border-cb-border bg-cb-surface-2 p-[2px]">
                   {[
@@ -768,14 +802,12 @@ export function SemanticLayer() {
                 </div>
                 <select
                   value={rDom}
-                  onChange={(e) => setRDom(e.target.value)}
+                  onChange={(e) => filterDomain(e.target.value, setRDom)}
                   className="rounded-[7px] border border-cb-border-strong bg-cb-surface px-2.5 py-1 text-[12.5px] outline-none"
                 >
                   <option value="all">全部作用域</option>
                   <option value="全局生效">全局生效</option>
-                  <option value="销售分析域">销售分析域</option>
-                  <option value="客户增长域">客户增长域</option>
-                  <option value="财务域">财务域</option>
+                  <DomainOptions domains={domains} />
                 </select>
                 <div className="inline-flex rounded-lg border border-cb-border bg-cb-surface-2 p-[2px]">
                   {[
@@ -869,7 +901,7 @@ export function SemanticLayer() {
                       <Switch
                         tone="indigo"
                         checked={r.enabled}
-                        disabled={pendingRuleIds.has(r.recordId ?? r.id)}
+                        disabled={!workspaceReady || pendingRuleIds.has(r.recordId ?? r.id)}
                         onCheckedChange={async (checked) => {
                           if (USE_MOCK) {
                             setRules((prev) =>
@@ -880,6 +912,7 @@ export function SemanticLayer() {
                             toast(`规则 ${r.id} 已${checked ? "启用" : "停用"}`);
                             return;
                           }
+                          if (!workspaceReady || readySeq !== loadSeqRef.current) return;
                           const targetDomain = activeDomainCodeRef.current;
                           const targetId = r.recordId ?? r.id;
                           const targetSeq = loadSeqRef.current;
@@ -917,7 +950,7 @@ export function SemanticLayer() {
                               )
                             );
                           } finally {
-                            setPendingRuleIds((prev) => {
+                            if (targetSeq === loadSeqRef.current) setPendingRuleIds((prev) => {
                               const next = new Set(prev);
                               next.delete(targetId);
                               return next;
@@ -949,13 +982,11 @@ export function SemanticLayer() {
                 </div>
                 <select
                   value={gDom}
-                  onChange={(e) => setGDom(e.target.value)}
+                  onChange={(e) => filterDomain(e.target.value, setGDom)}
                   className="rounded-[7px] border border-cb-border-strong bg-cb-surface px-2.5 py-1 text-[12.5px] outline-none"
                 >
                   <option value="all">全部主题域</option>
-                  <option value="销售分析域">销售分析域</option>
-                  <option value="客户增长域">客户增长域</option>
-                  <option value="财务域">财务域</option>
+                  <DomainOptions domains={domains} />
                 </select>
                 <div className="inline-flex rounded-lg border border-cb-border bg-cb-surface-2 p-[2px]">
                   {[
@@ -1076,13 +1107,12 @@ export function SemanticLayer() {
       </div>
 
       <YamlModal
+        key={activeDomainCode}
         open={yamlOpen}
         onOpenChange={setYamlOpen}
         domainCode={activeDomainCode}
         domains={domains}
-        onImported={() => {
-          if (!USE_MOCK) void loadSemanticWorkspace(activeDomainCode);
-        }}
+        onImported={refreshCurrentDomain}
       />
       {detailDim && (
         <DimensionDetail
@@ -1102,7 +1132,7 @@ export function SemanticLayer() {
             setEditingDim(null);
             setCreateMode(null);
           }}
-          reload={() => void loadSemanticWorkspace(activeDomainCode)}
+          reload={refreshCurrentDomain}
         />
       ) : createMode === "metrics" ? (
         <MetricDialog
@@ -1112,10 +1142,10 @@ export function SemanticLayer() {
             setEditing(null);
             setCreateMode(null);
           }}
-          onSaved={() => void loadSemanticWorkspace(activeDomainCode)}
+          onSaved={refreshCurrentDomain}
         />
       ) : (
-        <SemanticCreateModal mode={createMode} onClose={() => setCreateMode(null)} />
+        <SemanticCreateModal domains={domains} domainCode={activeDomainCode} mode={createMode} onClose={() => setCreateMode(null)} />
       )}
     </div>
   );

@@ -190,7 +190,7 @@ export function parseSemanticYaml(raw: string): ParsedYamlPreview {
       metrics: toArr(doc.metrics).map((m) => ({
         code: String(m.code ?? ""),
         name: String(m.name ?? m.code ?? "未命名指标"),
-        domain: String(m.domain ?? "销售分析域"),
+        domain: m.domain == null ? undefined : String(m.domain),
         status: (m.status === "已认证" || m.status === "已废弃" ? m.status : "草稿"),
         version: String(m.version ?? "v1.0"),
         noEgress: Boolean(m.no_egress ?? m.noEgress),
@@ -205,7 +205,7 @@ export function parseSemanticYaml(raw: string): ParsedYamlPreview {
       dimensions: toArr(doc.dimensions).map((d) => ({
         code: String(d.code ?? ""),
         name: String(d.name ?? d.code ?? "未命名维度"),
-        domain: String(d.domain ?? "销售分析域"),
+        domain: d.domain == null ? undefined : String(d.domain),
         type: d.type === "time" || d.type === "hierarchy" ? d.type : "enum",
         table: String(d.table ?? "dw_sales.dws_sales_order_day"),
         column: String(d.column ?? d.code ?? ""),
@@ -235,7 +235,7 @@ export function parseSemanticYaml(raw: string): ParsedYamlPreview {
           r.type === "metric_policy" || r.type === "terminology"
             ? r.type
             : "default_filter",
-        domain: String(r.domain ?? "销售分析域"),
+        domain: r.domain == null ? undefined : String(r.domain),
         priority:
           r.priority === "P0 强制" || r.priority === "P2 中"
             ? r.priority
@@ -247,7 +247,7 @@ export function parseSemanticYaml(raw: string): ParsedYamlPreview {
       goldenSqls: toArr(doc.golden_sqls).map((g) => ({
         id: String(g.id ?? ""),
         question: String(g.question ?? "未命名标准问法"),
-        domain: String(g.domain ?? "销售分析域"),
+        domain: g.domain == null ? undefined : String(g.domain),
         metricCodes: Array.isArray(g.metric_codes) ? g.metric_codes.map(String) : [],
         status: g.status === "已验证" ? "已验证" : "待复核",
         sql: String(g.sql ?? ""),

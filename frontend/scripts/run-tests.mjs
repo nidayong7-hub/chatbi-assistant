@@ -16,6 +16,7 @@ try {
     JSON.stringify({
       compilerOptions: {
         module: "commonjs",
+        jsx: "react-jsx",
         moduleResolution: "node",
         target: "ES2022",
         esModuleInterop: true,
@@ -30,6 +31,8 @@ try {
         outDir,
       },
       files: [
+        path.join(rootDir, "src", "components", "chat", "domain-gate.tsx"),
+        path.join(rootDir, "src", "components", "semantic", "semantic-layer.tsx"),
         path.join(rootDir, "src", "lib", "api.ts"),
         path.join(rootDir, "src", "lib", "url-ask.ts"),
         path.join(rootDir, "src", "lib", "navigation.ts"),
@@ -42,17 +45,18 @@ try {
     stdio: "inherit",
   });
 
-  // Preserve the @/lib alias in the temporary CommonJS build.
+  // Preserve source aliases and resolve project dependencies from the temporary build.
   fs.mkdirSync(path.join(outDir, "node_modules/@"), { recursive: true });
+  fs.symlinkSync(path.join(outDir, "components"), path.join(outDir, "node_modules/@/components"), "junction");
   fs.symlinkSync(path.join(outDir, "lib"), path.join(outDir, "node_modules/@/lib"), "junction");
 
   execFileSync(
     process.execPath,
-    ["--test", path.join(rootDir, "tests", "navigation.test.mjs"), path.join(rootDir, "tests", "chat.test.mjs")],
+    ["--test", path.join(rootDir, "tests", "navigation.test.mjs"), path.join(rootDir, "tests", "chat.test.mjs"), path.join(rootDir, "tests", "domains.test.mjs")],
     {
       cwd: rootDir,
       stdio: "inherit",
-      env: { ...process.env, TEST_DIST_DIR: path.join(outDir, "lib") },
+      env: { ...process.env, NODE_PATH: path.join(rootDir, "node_modules"), TEST_DIST_DIR: path.join(outDir, "lib") },
     }
   );
 } finally {

@@ -66,6 +66,7 @@ export function MetricDialog({
   const [pending, setPending] = React.useState<"trial" | "save" | null>(null);
   const [certify, setCertify] = React.useState(false);
 
+  const domainId = domain?.id;
   React.useEffect(() => {
     if (USE_MOCK) {
       const table = metric?.table ?? "dw_sales.dws_sales_order_day";
@@ -87,10 +88,10 @@ export function MetricDialog({
       setDataset("demo");
       return;
     }
-    if (!domain) return;
+    if (!domainId) return;
     const controller = new AbortController();
     api
-      .getMetricDatasets(domain.id, controller.signal)
+      .getMetricDatasets(domainId, controller.signal)
       .then((data) => {
         if (controller.signal.aborted) return;
         setDatasets(data);
@@ -104,7 +105,7 @@ export function MetricDialog({
           );
       });
     return () => controller.abort();
-  }, [domain, metric, canViewDevTrace]);
+  }, [domainId, metric, canViewDevTrace]);
 
   const selected = datasets.find((d) => d.id === dataset);
   const python = mode === "python";
@@ -153,8 +154,8 @@ export function MetricDialog({
       if (USE_MOCK) {
         const demo: SemanticMetric = {
           aliases: [],
-          domain: "销售分析域",
-          domainKey: "sales",
+          domain: domain?.name ?? "",
+          domainKey: domain?.code ?? "",
           version: "v1.0",
           table: selected?.source_table ?? "",
           timeField: "order_date",
@@ -267,7 +268,7 @@ export function MetricDialog({
               />
             </label>
             <label>
-              来源数据集 · {domain?.name ?? "演示"}
+              来源数据集 · {domain?.name ?? "暂无可用主题域"}
               <select
                 className={field}
                 disabled={!!metric}

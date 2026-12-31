@@ -190,7 +190,7 @@ const field =
   "mt-1 block w-full rounded-md border border-cb-border-strong bg-white px-2.5 py-1.5 text-[13px] font-normal outline-none focus:border-cb-primary disabled:bg-cb-bg";
 const mockDs: MetricDataset = {
   id: "demo",
-  name: "销售分析域",
+  name: "演示数据集",
   source_table: "dw_sales.dws_sales_order_day",
   columns_json: [],
 };
@@ -212,7 +212,7 @@ export function DimensionDialog({
     initial ?? {
       code: "",
       name: "",
-      domain: domain?.name ?? mockDs.name,
+      domain: domain?.name ?? "",
       type: "enum",
       table: "",
       column: "",
@@ -240,17 +240,18 @@ export function DimensionDialog({
   function patch(changes: Partial<Dim>) {
     set((old) => ({ ...old, ...changes }));
   }
+  const domainId = domain?.id;
   React.useEffect(() => {
-    if (USE_MOCK || !domain) return;
+    if (USE_MOCK || !domainId) return;
     const controller = new AbortController();
     api
-      .getMetricDatasets(domain.id, controller.signal)
+      .getMetricDatasets(domainId, controller.signal)
       .then(setDatasets)
       .catch(() => {
         if (!controller.signal.aborted) setError("无法加载数据集");
       });
     return () => controller.abort();
-  }, [domain]);
+  }, [domainId]);
   const [persisted, setPersisted] = React.useState(initial);
   const saved = Boolean(d.recordId || (USE_MOCK && initial));
   const canSync =
@@ -365,7 +366,6 @@ export function DimensionDialog({
     } catch (err) {
       if (epoch === getSessionEpoch()) {
         setError(formatSafeErrorForUser(err, canViewDevTrace, "操作失败，请检查数据源和管理权限"));
-        reload();
       }
     } finally {
       setBusy(false);

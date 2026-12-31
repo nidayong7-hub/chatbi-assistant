@@ -959,7 +959,7 @@ export interface SemanticMetric {
   aliases: string[];
   name: string;
   domain: string;
-  domainKey: DomainKey;
+  domainKey: string;
   status: MetricStatus;
   version: string;
   noEgress: boolean;
@@ -1066,7 +1066,7 @@ export interface GoldenSqlItem {
   question: string;
   variants: string[];
   domain: string;
-  domainKey: DomainKey;
+  domainKey: string;
   metricCodes: string[];
   source: GoldenSqlSource;
   status: GoldenSqlStatus;

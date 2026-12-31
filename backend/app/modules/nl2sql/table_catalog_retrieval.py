@@ -20,6 +20,13 @@ from app.db.models.semantic import (
     Metric,
     TableCatalogEntry,
 )
+from app.modules.access.engine import fields, restricted_columns_by_dataset
+from app.modules.catalog_policy import (
+    ambiguous_datasets,
+    bound_to,
+    column_terms,
+    permitted_columns,
+)
 from app.modules.semantic.embeddings.provider import EmbeddingProvider
 from app.modules.semantic.retrieval import (
     _pure_keyword_score_detail,
@@ -151,6 +158,7 @@ _TRAILING_MEASURE_SUFFIXES: tuple[str, ...] = (
     "排名",
     "排行",
     "明细",
+    "列表",
     "数",
     "量",
     "率",
@@ -291,10 +299,19 @@ def check_core_term_coverage(
     return covered, missing, round(ratio, 4)
 
 
+def business_label(label: str, *identifiers: str, fallback: str = "业务数据集") -> str:
+    """Only a standalone Chinese alias is displayable in a clarification."""
+    label = label.strip()
+    if re.fullmatch(r"[一-鿿]{2,40}", label) and not any(i and i in label for i in identifiers):
+        return label
+    return fallback
+
+
 def build_catalog_entry_corpus(
     entry: TableCatalogEntry,
     *,
     dataset: Dataset | None = None,
+    allowed_columns: set[str] | None = None,
 ) -> str:
     """Assemble safe searchable metadata corpus for core business term coverage checks."""
     parts: list[str] = [
@@ -303,26 +320,21 @@ def build_catalog_entry_corpus(
         entry.table_comment,
         entry.business_description,
         " ".join(str(a) for a in (entry.aliases_json or [])),
-        " ".join(str(q) for q in (entry.sample_questions_json or [])),
     ]
+    allowed = allowed_columns or set()
     if not entry.no_egress:
-        for col in entry.column_comments_json or []:
-            if isinstance(col, dict):
-                parts.append(str(col.get("name") or ""))
-                parts.append(str(col.get("comment") or ""))
+        parts.extend(column_terms(entry.column_comments_json or [], allowed))
     if dataset is not None:
         parts.extend([dataset.code, dataset.name, dataset.source_table, dataset.description])
         if not dataset.no_egress:
-            for col in dataset.columns_json or []:
-                if isinstance(col, dict):
-                    parts.append(str(col.get("name") or ""))
-                    parts.append(str(col.get("comment") or col.get("description") or ""))
+            parts.extend(column_terms(dataset.columns_json or [], allowed))
     return "\n".join(p for p in parts if p)
 
 
 def build_dataset_only_corpus(
     ds: Dataset,
     *,
+    allowed_columns: set[str] | None = None,
     metrics: list[Metric] | None = None,
     dimensions: list[Dimension] | None = None,
     rules: list[BusinessRule] | None = None,
@@ -331,10 +343,7 @@ def build_dataset_only_corpus(
     """Fallback corpus builder when table_catalog_entries has not yet been synced."""
     parts: list[str] = [ds.code, ds.name, ds.source_table, ds.description]
     if not ds.no_egress:
-        for col in ds.columns_json or []:
-            if isinstance(col, dict):
-                parts.append(str(col.get("name") or ""))
-                parts.append(str(col.get("comment") or col.get("description") or ""))
+        parts.extend(column_terms(ds.columns_json or [], allowed_columns or set()))
     for m in metrics or []:
         if m.is_active:
             parts.extend([m.code, m.name, m.description, *(m.synonyms_json or [])])
@@ -403,6 +412,7 @@ async def run_stage1_catalog_retrieval(
     embedding_provider: EmbeddingProvider | None = None,
     query_no_egress: bool = False,
     entity_terms: list[str] | None = None,
+    grants: dict[uuid.UUID, set[str]] | None = None,
 ) -> Stage1CatalogResult:
     """Stage 1: Three-channel RRF recall over table_catalog_entries + core-term coverage gate."""
     cfg = settings or get_settings()
@@ -452,19 +462,22 @@ async def run_stage1_catalog_retrieval(
             ds_q = ds_q.where(Dataset.tenant_id == tenant_id)
         datasets_map = {d.id: d for d in (await session.execute(ds_q)).scalars()}
 
+    ambiguous = await ambiguous_datasets(session, tenant_id)
+    if grants is None:
+        restricted = await restricted_columns_by_dataset(
+            session, tenant_id=tenant_id, dataset_ids=list(ds_ids)
+        )
+        grants = {
+            did: {n for n in fields(ds) if n.casefold() not in restricted.get(did, set())}
+            for did, ds in datasets_map.items()
+        }
     eligible_entries: list[TableCatalogEntry] = []
     for e in all_entries:
         if e.is_modeled != (e.dataset_id is not None):
             continue
         if e.is_modeled:
             ds_obj = datasets_map.get(e.dataset_id) if e.dataset_id else None
-            if (
-                ds_obj is None
-                or ds_obj.domain_id != e.domain_id
-                or ds_obj.datasource_id != e.datasource_id
-                or ds_obj.source_table != e.table_name
-                or (ds_obj.source_schema and ds_obj.source_schema != e.schema_name)
-            ):
+            if ds_obj is None or ds_obj.id in ambiguous or not bound_to(e, ds_obj):
                 continue
             res.entries_by_dataset_id[ds_obj.id] = e
         eligible_entries.append(e)
@@ -489,8 +502,13 @@ async def run_stage1_catalog_retrieval(
         allowed_dataset_ids=allowed_dataset_ids,
         settings=cfg,
         embedding_provider=embedding_provider,
-        query_no_egress=bool(query_no_egress or (domain_obj and domain_obj.no_egress)),
+        query_no_egress=bool(
+            query_no_egress
+            or (domain_obj and domain_obj.no_egress)
+            or any(e.no_egress for e in eligible_entries)
+        ),
         core_terms=core_terms,
+        grants=grants,
     )
     res.catalog_hits = search_resp.hits
     res.channels = list(search_resp.channels)
@@ -505,7 +523,8 @@ async def run_stage1_catalog_retrieval(
         h = hit_by_id.get(e.id)
         ds_obj = datasets_map.get(e.dataset_id) if (e.is_modeled and e.dataset_id) else None
         # Asset text must not confer entity coverage on an unrelated table.
-        corpus = build_catalog_entry_corpus(e, dataset=ds_obj)
+        allowed = permitted_columns(ds_obj, grants.get(ds_obj.id, set())) if ds_obj else set()
+        corpus = build_catalog_entry_corpus(e, dataset=ds_obj, allowed_columns=allowed)
         covered, missing, cov_ratio = check_core_term_coverage(core_terms, corpus)
         # Also evaluate direct lexical score on table name/comment/business_description/aliases
         # so unmodeled tables with exact term match are never missed even if vector was low.
@@ -562,7 +581,11 @@ async def run_stage1_catalog_retrieval(
             "datasource_id": str(e.datasource_id),
             "dataset_id": str(e.dataset_id) if e.dataset_id else None,
             "dataset_code": ds_obj.code if ds_obj else None,
-            "display_name": e.display_name or e.table_name,
+            "display_name": business_label(
+                e.display_name or (ds_obj.name if ds_obj else ""),
+                e.table_name,
+                ds_obj.code if ds_obj else "",
+            ),
             "table_role": role,
             "name_quality": round(quality, 4),
             "keyword_score": round(kw_s, 4),

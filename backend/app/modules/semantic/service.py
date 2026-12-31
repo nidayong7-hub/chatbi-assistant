@@ -15,6 +15,7 @@ from app.db.models.dashboards import Dashboard, DashboardCard
 from app.db.models.datasources import DataSource
 from app.db.models.semantic import BusinessRule, Dataset, Dimension, Domain, GoldenSQL, Metric
 from app.modules.access.engine import extract_column_names
+from app.modules.catalog_policy import column_grants
 from app.modules.datasources.service import can_access_datasource
 from app.modules.python_metrics.config import PythonConfig
 from app.modules.python_metrics.governance import (
@@ -1249,6 +1250,7 @@ class SemanticService:
             allowed_domain_ids=allowed_domain_filter(ctx),
             allowed_datasource_ids=allowed_ds_ids,
             allowed_dataset_ids=set(ctx.scopes or {}),
+            grants=column_grants(ctx),
             settings=self._settings,
         )
 

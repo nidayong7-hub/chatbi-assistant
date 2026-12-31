@@ -498,6 +498,7 @@ export interface TraceSpanTwoStageSummary {
   arbitrationRule?: string;
   arbitrationReason?: string;
   modeledFallback?: boolean;
+  modeledFallbackStatus?: "planned" | "blocked" | "executed";
   strongBypass?: {
     type: string;
     matchReason: string;

@@ -24,7 +24,8 @@ from app.db.models.semantic import (
     SemanticEmbeddingProfile,
     TableCatalogEntry,
 )
-from app.modules.access.engine import restricted_columns_by_dataset
+from app.modules.access.engine import fields, restricted_columns_by_dataset
+from app.modules.catalog_policy import ambiguous_datasets, bound_to, permitted_columns
 from app.modules.semantic.embeddings.config import EmbeddingProfile
 from app.modules.semantic.embeddings.provider import (
     EmbeddingProvider,
@@ -127,6 +128,7 @@ async def load_embedding_documents(
         return bool(src is not None and (src.connection_meta_json or {}).get("no_egress"))
 
     restricted_by_ds = await restricted_columns_by_dataset(session, tenant_id=tenant_id)
+    ambiguous = await ambiguous_datasets(session, tenant_id)
 
     docs: list[EmbeddingDocument] = []
 
@@ -205,11 +207,19 @@ async def load_embedding_documents(
             continue
         e_ds = datasets.get(entry.dataset_id) if entry.dataset_id else None
         e_dom = domains.get(entry.domain_id) if entry.domain_id else None
+        # Shared vectors may only contain metadata safe for every role, including after drift.
+        allowed = set()
+        if e_ds and e_ds.id not in ambiguous and bound_to(entry, e_ds):
+            excluded = restricted_by_ds.get(e_ds.id, set())
+            allowed = permitted_columns(
+                e_ds, {c for c in fields(e_ds) if c.casefold() not in excluded}
+            )
         docs.append(
             build_table_catalog_document(
                 entry,
                 domain=e_dom,
                 ds=e_ds,
+                allowed_columns=allowed,
                 source_no_egress=_src_no_egress(e_ds, entry.datasource_id),
                 for_external=for_external,
             )

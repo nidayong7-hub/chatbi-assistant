@@ -13,9 +13,17 @@ from sqlglot import exp
 from app.core.errors import ForbiddenError, NotFoundError
 from app.db.base import utc_now
 from app.db.models.datasources import DataSource, UploadedFile
-from app.db.models.semantic import BusinessRule, Dataset, Domain, GoldenSQL, Metric
+from app.db.models.semantic import (
+    BusinessRule,
+    Dataset,
+    Domain,
+    GoldenSQL,
+    Metric,
+    TableCatalogEntry,
+)
 from app.db.models.semantic import Dimension as SemanticDimension
 from app.modules.access.engine import rules_for
+from app.modules.catalog_policy import read_catalog_policy
 from app.modules.datasources.service import can_access_datasource
 from app.modules.query_guard.contracts import (
     CLSRule,
@@ -42,6 +50,7 @@ class ResolvedDatasetBundle:
     cls_rules: list[CLSRule] = field(default_factory=list)
     unmodeled: bool = False
     mapped: bool = False
+    catalog_entry: TableCatalogEntry | None = None
     no_egress: bool = False
     egress_dlp_level: str = "L1"
 
@@ -163,8 +172,7 @@ def _dataset_matches_ref(ds: Dataset, ref: str) -> bool:
         return False
     # Support opaque dataset UUID references (sent by viewers redacted in explorer tree).
     try:
-        if uuid.UUID(norm) == ds.id:
-            return True
+        return uuid.UUID(norm) == ds.id
     except ValueError:
         pass
     table_only = ds.source_table.strip().lower()
@@ -358,7 +366,9 @@ async def resolve_dataset_bundle(
         levels.append(source_lv)
     eff_lv = min(levels, key=lambda lv: level_order[lv])
 
+    catalog_entry = await read_catalog_policy(session, dataset)
     return ResolvedDatasetBundle(
+        catalog_entry=catalog_entry,
         domain=domain,
         dataset=dataset,
         datasource=datasource,
@@ -371,7 +381,8 @@ async def resolve_dataset_bundle(
         cls_rules=cls_rules,
         mapped=bool(scope),
         no_egress=bool(
-            domain.no_egress
+            (catalog_entry and catalog_entry.no_egress)
+            or domain.no_egress
             or dataset.no_egress
             or (datasource.connection_meta_json or {}).get("no_egress")
         ),

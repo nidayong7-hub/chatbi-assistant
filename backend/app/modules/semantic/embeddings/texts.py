@@ -406,6 +406,7 @@ def build_table_catalog_document(
     *,
     domain: Domain | None,
     ds: Dataset | None = None,
+    allowed_columns: set[str] | None = None,
     source_no_egress: bool = False,
     for_external: bool = False,
 ) -> EmbeddingDocument:
@@ -451,7 +452,7 @@ def build_table_catalog_document(
             if not isinstance(col, dict):
                 continue
             c_name = str(col.get("name") or "").strip()
-            if not c_name:
+            if not c_name or not allowed_columns or c_name not in allowed_columns:
                 continue
             c_type = str(col.get("type") or col.get("data_type") or "").strip()
             comment = str(col.get("comment") or col.get("description") or "").strip()

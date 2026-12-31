@@ -657,6 +657,9 @@ function parseTwoStageSummary(raw: unknown): TraceSpanTwoStageSummary | null {
     arbitrationLevel: scoreOf(raw.arbitration_level),
     arbitrationRule: typeof raw.arbitration_rule === "string" ? raw.arbitration_rule : undefined,
     arbitrationReason: typeof raw.arbitration_reason === "string" ? raw.arbitration_reason : undefined,
+    modeledFallbackStatus:
+      raw.modeled_fallback_status === "planned" || raw.modeled_fallback_status === "blocked" ||
+      raw.modeled_fallback_status === "executed" ? raw.modeled_fallback_status : undefined,
     modeledFallback: typeof raw.modeled_fallback === "boolean" ? raw.modeled_fallback : undefined,
     strongBypass: Array.isArray(raw.strong_bypass)
       ? raw.strong_bypass.filter(isRecord).map(h => ({
@@ -904,7 +907,7 @@ function parseSelectionMeta(output: unknown): TraceSpanSelectionMeta | undefined
 
   return {
     branch: output.branch,
-    twoStageSummary: Array.isArray(output.stage1_candidates) ? parseTwoStageSummary(output) : null,
+    twoStageSummary: Array.isArray(output.stage1_candidates) || output.modeled_fallback_status ? parseTwoStageSummary(output) : null,
     selectedDataset: rawSel
       ? {
           id: rawSel.id ? String(rawSel.id) : undefined,

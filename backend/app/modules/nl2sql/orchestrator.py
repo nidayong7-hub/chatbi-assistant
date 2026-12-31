@@ -19,7 +19,9 @@ from app.core.logging import get_request_id, redact_text
 from app.db.models.audit import LLMEgressAudit, QueryTrace, QueryTraceStep
 from app.db.models.datasources import DataSource
 from app.db.models.semantic import Dataset, Dimension, Domain
+from app.modules.access.engine import extract_column_names
 from app.modules.audit.projection import can_view_dev_trace
+from app.modules.catalog_policy import column_grants
 from app.modules.datasources.connectors.base import DataSourceConnector, QueryResult
 from app.modules.llm_gateway.contracts import DlpLevel, EgressBlockedError
 from app.modules.llm_gateway.gateway import GatewayResult, LLMGateway
@@ -74,6 +76,7 @@ from app.modules.nl2sql.summarizer import generate_local_summary, recommend_char
 from app.modules.nl2sql.switch import alternatives
 from app.modules.nl2sql.table_catalog_retrieval import (
     Stage1CatalogResult,
+    business_label,
     extract_core_business_terms,
     run_stage1_catalog_retrieval,
 )
@@ -164,13 +167,6 @@ _LOCAL_UNPARSED_TIME_RE = re.compile(
     r"q[1-4]|第[一二三四]季度|近\s*\d+\s*[天周月年]|去年|前年)",
     re.IGNORECASE,
 )
-
-
-def _truncate_label(text: str, max_len: int = 48) -> str:
-    cleaned = " ".join(text.split())
-    if len(cleaned) <= max_len:
-        return cleaned
-    return cleaned[: max_len - 1].rstrip(" ,，、:：;；") + "…"
 
 
 class RewriteOutput(BaseModel):
@@ -333,15 +329,17 @@ def _detect_clarification(
             gmv_m = next(m for k, m in metric_codes.items() if "gmv" in k)
             net_m = next(m for k, m in metric_codes.items() if "net" in k)
             return ClarificationEvent(
-                question=f"“{question[:30]}”可能对应多个已认证指标口径，请选择您要查看的口径：",
+                question="存在多个已认证指标口径，请选择您要查看的口径。",
                 options=[
                     ClarificationOption(
-                        label=f"{gmv_m.name}（{gmv_m.code}，未扣退款）",
-                        value=f"{question}（按 {gmv_m.name} {gmv_m.code} 口径）",
+                        label=business_label(gmv_m.name, gmv_m.code, fallback="业务指标")
+                        + "（未扣退款）",
+                        value=str(gmv_m.id),
                     ),
                     ClarificationOption(
-                        label=f"{net_m.name}（{net_m.code}，扣减退款）",
-                        value=f"{question}（按 {net_m.name} {net_m.code} 口径）",
+                        label=business_label(net_m.name, net_m.code, fallback="业务指标")
+                        + "（扣减退款）",
+                        value=str(net_m.id),
                     ),
                 ],
             )
@@ -354,13 +352,13 @@ def _detect_clarification(
             seen_ds_ids.add(h.id)
             ds_hits.append(h)
     if len(ds_hits) >= 2 and abs(ds_hits[0].score - ds_hits[1].score) <= 0.05 and bundle is None:
-        short_q = _truncate_label(question, 40)
         return ClarificationEvent(
             question="检测到多个相关性相近的数据集，请选择要分析的目标数据集：",
             options=[
                 ClarificationOption(
-                    label=_truncate_label(f"{h.name}（{h.code or h.id}）", 60),
-                    value=f"使用数据集 {h.code or h.name}：{short_q}",
+                    label=business_label(h.name, h.code or ""),
+                    value=str(h.id),
+                    anchored_table=str(h.id),
                 )
                 for h in ds_hits[:3]
             ],
@@ -675,6 +673,14 @@ class NL2SQLOrchestrator:
                 return set()
             stmt = stmt.where(Dataset.domain_id.in_(user_ctx.allowed_domain_ids))
         rows = list((await self._session.execute(stmt)).all())
+        if user_ctx.scopes is not None:
+            grants = column_grants(user_ctx)
+            rows = [
+                row
+                for row in rows
+                if (cols := extract_column_names(row[0].column_expr))
+                and cols <= {name.casefold() for name in grants.get(row[1], set())}
+            ]
         if not rows:
             return set()
 
@@ -769,6 +775,20 @@ class NL2SQLOrchestrator:
             attributes={"include_dev": include_dev},
         )
 
+        fallback_steps: list[QueryTraceStep] = []
+
+        def finish_fallback(state: str) -> None:
+            # Reassign JSON values so SQLAlchemy persists each span independently.
+            for step in fallback_steps:
+                payload = step.output_payload_json
+                if not payload:
+                    continue
+                update = {"modeled_fallback_status": state, "modeled_fallback": state == "executed"}
+                if isinstance(payload.get("two_stage_retrieval"), dict):
+                    update = {"two_stage_retrieval": {**payload["two_stage_retrieval"], **update}}
+                step.output_payload_json = {**payload, **update}
+            fallback_steps.clear()
+
         def _finalize_root(
             status: str,
             *,
@@ -776,6 +796,7 @@ class NL2SQLOrchestrator:
             output_payload: dict[str, Any] | None = None,
             error_code: str | None = None,
         ) -> None:
+            finish_fallback("blocked")
             root_step.duration_ms = max(1, _offset())
             root_step.status = status
             if summary:
@@ -996,25 +1017,38 @@ class NL2SQLOrchestrator:
             stage1_res = Stage1CatalogResult(core_terms=core_terms)
             explicit_scope = bool(anchored_table or dataset_ref or dataset_id is not None)
             bypass: list[SemanticSearchHit] = []
-            residual_terms: list[str] = []
-            if not explicit_scope:
+            grants = column_grants(user_ctx) if user_ctx.scopes is not None else None
+            explicit_bundle = None
+            if explicit_scope:
+                # Reauthorize before any embedding, including opaque clarification choices.
+                try:
+                    explicit_bundle = await resolve_dataset_bundle(
+                        self._session,
+                        user_ctx=user_ctx,
+                        datasource_id=datasource_id,
+                        domain_id=domain_obj.id if domain_obj else None,
+                        dataset_ref=anchored_table or dataset_ref,
+                        dataset_id=None if anchored_table or dataset_ref else dataset_id,
+                        require_datasource_ready=False,
+                    )
+                    scope_no_egress |= explicit_bundle.no_egress
+                except AppError as exc:
+                    if not anchored_table or exc.code != "DATASET_NOT_FOUND":
+                        raise
+                    # Unmodeled anchors are checked locally by cold_start before planning.
+            if not explicit_scope or (clarification_selected and explicit_bundle):
                 bypass = await recall_strong_assets(
                     self._session,
                     question=rewritten_question,
                     user_ctx=user_ctx,
                     domain=domain_obj,
                     allowed_datasource_ids=allowed_ds_ids,
+                    dataset_id=explicit_bundle.dataset.id if explicit_bundle else None,
                 )
-                # Separate an explicit entity from its measure ("任务的办结率").
-                if bypass and bypass[0].entity_type == "metric":
-                    residual = (
-                        re.sub(r"\s+", "", rewritten_question)
-                        .casefold()
-                        .replace(bypass[0].metadata["matched_label"], " ")
-                    )
-                    residual_terms = extract_core_business_terms(residual)
-                    core_terms = residual_terms or core_terms
                 scope_no_egress |= any(h.no_egress for h in bypass)
+            if not explicit_scope:
+                if bypass:
+                    core_terms = bypass[0].metadata["residual_terms"] or core_terms
                 stage1_res = await run_stage1_catalog_retrieval(
                     self._session,
                     question=rewritten_question,
@@ -1030,13 +1064,16 @@ class NL2SQLOrchestrator:
                     settings=self._settings,
                     embedding_provider=self._embedding_provider,
                     query_no_egress=scope_no_egress,
+                    grants=grants,
                 )
 
             scope_no_egress |= any(e.no_egress for e in stage1_res.entries_by_dataset_id.values())
             stage2_allowed_dataset_ids = (
                 set(user_ctx.scopes) if user_ctx.scopes is not None else None
             )
-            skip_stage2_for_cold_start = False
+            if explicit_bundle:
+                stage2_allowed_dataset_ids = {explicit_bundle.dataset.id}
+            skip_stage2_for_cold_start = explicit_scope and explicit_bundle is None
             if stage1_res.catalog_available:
                 if stage1_res.preferred_route == "modeled" and stage1_res.scoped_dataset_ids:
                     if stage2_allowed_dataset_ids is None:
@@ -1092,10 +1129,9 @@ class NL2SQLOrchestrator:
                     settings=self._settings,
                     embedding_provider=self._embedding_provider,
                     query_no_egress=scope_no_egress,
+                    grants=grants,
                     core_terms=core_terms,
                 )
-            if stage1_res.preferred_route == "unmodeled_cold_start" and residual_terms:
-                bypass = []
             bypass_ids = {(h.entity_type, h.id) for h in bypass}
             hits = [
                 *bypass,
@@ -1219,43 +1255,27 @@ class NL2SQLOrchestrator:
                     "clarify_scope",
                 )
             ):
-                modeled_labels = [
-                    f"{c['display_name']}({c.get('dataset_code') or c['table_name']})"
-                    for c in stage1_res.candidates
-                    if c.get("is_modeled")
+                modeled = [
+                    c for c in stage1_res.candidates if c.get("is_modeled") and c.get("dataset_id")
                 ]
-                avail_text = "、".join(modeled_labels[:5]) or "当前域暂无可用已建模表"
-                missing_text = "、".join(core_terms) or rewritten_question[:24]
                 clar_opts = [
                     ClarificationOption(
-                        label=_truncate_label(
-                            f"{c['display_name']}（{c.get('dataset_code') or c['table_name']}）",
-                            60,
-                        ),
-                        value=(
-                            f"使用数据集 {c.get('dataset_code') or c['table_name']}："
-                            f"{_truncate_label(rewritten_question, 40)}"
-                        ),
-                        anchored_table=str(c.get("dataset_code") or c["table_name"]),
+                        label=f"{index} · {c['display_name']}",
+                        value=str(c["dataset_id"]),
+                        anchored_table=str(c["dataset_id"]),
                         datasource_id=str(c["datasource_id"]),
                     )
-                    for c in stage1_res.candidates
-                    if c.get("is_modeled")
-                ][:4]
+                    for index, c in enumerate(modeled[:4], 1)
+                ]
                 selection = TableSelectionDecision(
                     branch="clarification_scope",
                     selected_bundle=None,
                     filtered_out_summary=dict(ds_filter_stats or {}),
                     clarification=ClarificationEvent(
-                        question=(
-                            f"当前已建模数据集（{avail_text}）未覆盖“{missing_text}”。"
-                            "为避免误查无关表，请确认要查询的范围："
-                        ),
+                        question="已建模数据集未覆盖核心业务实体，请确认要查询的范围。",
                         options=clar_opts,
                     ),
-                    clarification_reason=(
-                        f"表目录两级门控阻止误选（未覆盖核心业务词: {missing_text}）"
-                    ),
+                    clarification_reason="表目录两级门控阻止误选",
                     notes=["已通过核心业务词覆盖门控阻止误选无关已建模表"],
                     core_terms=core_terms,
                     gated_out_candidates=stage1_res.gated_out_modeled,
@@ -1494,7 +1514,7 @@ class NL2SQLOrchestrator:
 
             step_num += 1
             fs_sum = search_resp.fusion_summary
-            await self._add_step(
+            fusion_step = await self._add_step(
                 trace.id,
                 parent_step_id=ret_step.id,
                 span_kind="CHAIN",
@@ -1575,6 +1595,8 @@ class NL2SQLOrchestrator:
                     "llm_assist_skipped_reason": selection.llm_assist.skipped_reason,
                 },
             )
+            if fallback:
+                fallback_steps.extend([ret_step, fusion_step, sel_step])
             for sel_gw, sel_t0 in selector_llm_records:
                 await self._enrich_llm_step(
                     sel_gw, start_offset_ms=sel_t0, parent_step_id=sel_step.id
@@ -1664,7 +1686,7 @@ class NL2SQLOrchestrator:
                     self._session,
                     bundle,
                     user_ctx,
-                    stage1_res.entries_by_dataset_id.get(bundle.dataset.id),
+                    bundle.catalog_entry,
                 )
                 if (
                     not schema.allowed
@@ -1681,6 +1703,16 @@ class NL2SQLOrchestrator:
                     clarification = ClarificationEvent(
                         question="已定位到授权数据集，但当前权限或运行模式不支持依据字段生成查询。请补充已建模指标或调整查询范围。",
                     )
+            if (
+                bundle
+                and not clarification
+                and (bundle.no_egress or scope_no_egress)
+                and not bundle.metrics
+                and not bundle.dimensions
+            ):
+                clarification = ClarificationEvent(
+                    question="当前数据集禁止出网，且没有可供本地查询的指标或维度，请调整查询范围。"
+                )
             if bundle is None and clarification is None:
                 if track_hint == "track1_spec":
                     raise BadRequestError("未匹配已建模数据集。", code="DATASET_NOT_FOUND")
@@ -2471,7 +2503,11 @@ class NL2SQLOrchestrator:
                 )
                 if fallback and plan_step:
                     # Never persist untrusted SQL or model prose in schema-fallback spans.
-                    plan_step.output_payload_json = {"modeled_fallback": True}
+                    plan_step.output_payload_json = {
+                        "modeled_fallback": False,
+                        "modeled_fallback_status": "planned",
+                    }
+                    fallback_steps.append(plan_step)
                 yield _step_event(
                     step_id=plan_step.id if plan_step else uuid.uuid4(),
                     num=step_num,
@@ -2793,6 +2829,7 @@ class NL2SQLOrchestrator:
                             timeout_seconds=min(bundle.datasource.default_timeout_seconds, 300),
                             max_rows=guarded_result.enforced_limit,
                         )
+                        finish_fallback("executed")
                         async_submitted = True
                         trace.execution_status = "async_submitted"
                         trace.duration_ms = _offset()
@@ -2835,6 +2872,7 @@ class NL2SQLOrchestrator:
                     logger.debug("Explain probe skipped: %s", type(explain_exc).__name__)
 
                 try:
+                    finish_fallback("executed")
                     qres = await connector.execute_sync(
                         guarded_result.guarded_sql,
                         timeout_seconds=min(bundle.datasource.default_timeout_seconds, 30),

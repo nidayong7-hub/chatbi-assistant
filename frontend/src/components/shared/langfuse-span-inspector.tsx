@@ -69,9 +69,12 @@ const MATCH_REASONS: Record<string, string> = {
   certified_name: "已认证指标名称",
   certified_synonym: "已认证指标同义词",
   verified_question: "已验证标准问答",
+  verified_similar_question: "高置信相似标准问答",
 };
 
-function TwoStageSummaryPanel({
+const FALLBACK_STATUS = { planned: "已计划", blocked: "已拦截", executed: "已执行" };
+
+export function TwoStageSummaryPanel({
   summary,
 }: {
   summary: TraceSpanTwoStageSummary;
@@ -112,10 +115,12 @@ function TwoStageSummaryPanel({
         <div className="mt-1.5 space-y-1 border-t border-sky-200 pt-1.5">
           <strong>第 {summary.arbitrationLevel} 级仲裁 · {summary.arbitrationRule}</strong>
           <p>{summary.arbitrationReason}</p>
-          {summary.modeledFallback !== undefined && (
-            <p>已建模表受控兜底 · {summary.modeledFallback ? "已进入" : "未进入"}</p>
-          )}
         </div>
+      )}
+      {(summary.modeledFallbackStatus || summary.modeledFallback !== undefined) && (
+        <p>已建模表受控兜底 · {summary.modeledFallbackStatus
+          ? FALLBACK_STATUS[summary.modeledFallbackStatus]
+          : summary.modeledFallback ? "已进入" : "未进入"}</p>
       )}
       {summary.stage1Candidates.length > 0 && (
         <div className="mt-1.5 space-y-1">

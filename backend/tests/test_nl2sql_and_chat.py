@@ -1792,8 +1792,8 @@ async def test_cold_start_two_stage_clarification_and_guard(
     assert len(options) == 5 and not provider.recorded_requests
     assert connector.reads == [(False, None)]
     choice = options[0]
-    assert (
-        choice["datasource_id"] == str(source.id) and choice["anchored_table"] == "dws_sales_orders"
+    assert choice["datasource_id"] == str(source.id) and choice["anchored_table"] == str(
+        uuid.uuid5(source.id, "dws_sales_orders")
     )
     result = await _wave1_ask(
         orch,

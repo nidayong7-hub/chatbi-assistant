@@ -1,5 +1,6 @@
 "use client";
 
+import { ClarificationChoices, opaqueChoice } from "./clarification-choices";
 import { DomainGate } from "./domain-gate";
 import { ResultHistory } from "./result-history";
 import { ChartRenderer } from "@/components/shared/chart-renderer";
@@ -881,7 +882,7 @@ function ChatSession({ liveDomains }: { liveDomains: SemanticDomainItem[] }) {
             {anchoredTable && (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-cb-primary-border bg-cb-primary-soft px-2.5 py-[2px] font-mono text-[11.5px] font-semibold text-cb-primary">
                 <Table2 className="h-3 w-3" />
-                锚定表: {anchoredTable}
+                {opaqueChoice(anchoredTable) ? "已确认查询范围" : `锚定表: ${anchoredTable}`}
                 <button
                   type="button"
                   onClick={() => setAnchoredTable(null)}
@@ -1180,53 +1181,42 @@ function ChatSession({ liveDomains }: { liveDomains: SemanticDomainItem[] }) {
                         <p className="mb-2.5 text-[13px] text-cb-text">
                           {msg.clarification.question}
                         </p>
-                        {msg.clarification.options.length > 0 && (
-                          <div className="flex flex-wrap gap-2">
-                            {msg.clarification.options.map((opt) => (
-                              <Button
-                                key={opt.value}
-                                variant="outline"
-                                size="sm"
-                                className="border-cb-primary-border bg-white text-cb-primary hover:bg-blue-50"
-                                onClick={() => {
-                                  if (opt.binding) {
-                                    void runLiveAsk(msg.question, {
-                                      clarificationSelected: true,
-                                      datasourceId: msg.datasourceId,
-                                      overrideTable: msg.table,
-                                      bindings: [...(msg.bindings ?? []), opt.binding],
-                                    });
-                                    return;
-                                  }
-                                  if (opt.anchored_table) {
-                                    setAnchoredTable(opt.anchored_table);
-                                    setDatasourceId(opt.datasource_id ?? null);
-                                    void runLiveAsk(msg.question, {
-                                      clarificationSelected: true,
-                                      datasourceId: opt.datasource_id,
-                                      overrideTable: opt.anchored_table,
-                                    });
-                                    return;
-                                  }
-                                  const dsMatch = opt.value.match(
-                                    /^使用数据集\s+([^\s：:]+)[：:]/
-                                  );
-                                  void runLiveAsk(
-                                    `${msg.question}（确认口径：${opt.label} / ${opt.value}）`,
-                                    {
-                                      clarificationSelected: true,
-                                      datasourceId: msg.datasourceId,
-                                      overrideTable: msg.table,
-                                      datasetRef: dsMatch ? dsMatch[1] : undefined,
-                                    }
-                                  );
-                                }}
-                              >
-                                {opt.label}
-                              </Button>
-                            ))}
-                          </div>
-                        )}
+                        <ClarificationChoices
+                          options={msg.clarification.options}
+                          onChoose={(opt) => {
+                            if (opt.binding) {
+                              void runLiveAsk(msg.question, {
+                                clarificationSelected: true,
+                                datasourceId: msg.datasourceId,
+                                overrideTable: msg.table,
+                                bindings: [...(msg.bindings ?? []), opt.binding],
+                              });
+                              return;
+                            }
+                            if (opt.anchored_table) {
+                              setAnchoredTable(opt.anchored_table);
+                              setDatasourceId(opt.datasource_id ?? null);
+                              void runLiveAsk(msg.question, {
+                                clarificationSelected: true,
+                                datasourceId: opt.datasource_id,
+                                overrideTable: opt.anchored_table,
+                              });
+                              return;
+                            }
+                            const dsMatch = opt.value.match(
+                              /^使用数据集\s+([^\s：:]+)[：:]/
+                            );
+                            void runLiveAsk(
+                              `${msg.question}（确认口径：${opaqueChoice(opt.value) ? opt.label : `${opt.label} / ${opt.value}`}）`,
+                              {
+                                clarificationSelected: true,
+                                datasourceId: msg.datasourceId,
+                                overrideTable: msg.table,
+                                datasetRef: dsMatch ? dsMatch[1] : undefined,
+                              }
+                            );
+                          }}
+                        />
                       </div>
                     )}
 

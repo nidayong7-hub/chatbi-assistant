@@ -72,6 +72,11 @@ async def modeled_schema(
         }:
             denied.add(name.casefold())
     allowed = [name for name in names if name.casefold() not in denied]
+    # Even physical drift not registered on the Dataset can occur in free-form metadata.
+    for physical in (entry.column_comments_json if entry else []) or []:
+        if isinstance(physical, dict) and physical.get("name") and physical["name"] not in allowed:
+            denied.add(str(physical["name"]).casefold())
+    allowed = [name for name in allowed if name.casefold() not in denied]
     comments = {
         str(c["name"]): str(c.get("comment") or "")
         for c in (entry.column_comments_json if entry else []) or []

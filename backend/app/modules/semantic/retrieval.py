@@ -465,20 +465,6 @@ def _fuse_three_channels_rrf(
     return ranked, stats
 
 
-def _dataset_column_extras(ds: Dataset) -> list[str]:
-    extras: list[str] = []
-    for col in ds.columns_json or []:
-        if not isinstance(col, dict):
-            continue
-        name = str(col.get("name") or "").strip()
-        comment = str(col.get("comment") or col.get("description") or "").strip()
-        if name:
-            extras.append(name)
-        if comment:
-            extras.append(comment)
-    return extras[:60]
-
-
 def _bump_stat(stats: dict[str, int] | None, key: str) -> None:
     if stats is not None:
         stats[key] = stats.get(key, 0) + 1
@@ -653,6 +639,7 @@ async def hybrid_search(
     datasource_id: uuid.UUID | None = None,
     allowed_datasource_ids: set[uuid.UUID] | None = None,
     allowed_dataset_ids: set[uuid.UUID] | None = None,
+    grants: dict[uuid.UUID, set[str]] | None = None,
     per_type_limits: dict[SearchEntityType, int] | None = None,
     filter_stats: dict[str, int] | None = None,
     settings: Settings | None = None,
@@ -739,13 +726,33 @@ async def hybrid_search(
     datasets = {d.id: d for d in (await session.execute(ds_stmt)).scalars().all()}
 
     from app.db.models.datasources import DataSource
-    from app.modules.access.engine import extract_column_names, restricted_columns_by_dataset
+    from app.modules.access.engine import (
+        extract_column_names,
+        fields,
+        restricted_columns_by_dataset,
+    )
+    from app.modules.catalog_policy import (
+        ambiguous_datasets,
+        bound_to,
+        column_terms,
+        permitted_columns,
+    )
 
     src_stmt = select(DataSource)
     if tenant_id is not None:
         src_stmt = src_stmt.where(DataSource.tenant_id == tenant_id)
     sources = {s.id: s for s in (await session.execute(src_stmt)).scalars().all()}
+    ambiguous = await ambiguous_datasets(session, tenant_id)
     restricted_by_ds = await restricted_columns_by_dataset(session, tenant_id=tenant_id)
+    visible = {
+        ds.id: permitted_columns(
+            ds,
+            grants.get(ds.id, set())
+            if grants is not None
+            else {n for n in fields(ds) if n.casefold() not in restricted_by_ds.get(ds.id, set())},
+        )
+        for ds in datasets.values()
+    }
 
     def _src_no_egress(ds_obj: Dataset | None, src_id: uuid.UUID | None = None) -> bool:
         target = ds_obj.datasource_id if ds_obj is not None else src_id
@@ -780,6 +787,8 @@ async def hybrid_search(
     )
 
     def _allowed_dataset(ds: Dataset) -> bool:
+        if ds.id in ambiguous:
+            return False
         if not ds.is_active:
             _bump_stat(local_filter_stats, "inactive_dataset")
             return False
@@ -841,7 +850,12 @@ async def hybrid_search(
                     "matched_terms": [],
                 },
             )
-            extras = [ds.code, ds.description, ds.source_table, *_dataset_column_extras(ds)]
+            extras = [
+                ds.code,
+                ds.description,
+                ds.source_table,
+                *column_terms(ds.columns_json or [], visible[ds.id])[:60],
+            ]
             records.append((hit, ds.name, extras, ds.embedding))
             eligible_ids_by_type.setdefault("dataset", set()).add(ds.id)
 
@@ -906,6 +920,10 @@ async def hybrid_search(
             col_restricted = bool(
                 dim_restricted and (dim_cols is None or dim_cols.intersection(dim_restricted))
             )
+            if grants is not None and (
+                not dim_cols or not dim_cols <= {c.casefold() for c in visible[dim.dataset_id]}
+            ):
+                continue
             sensitive_dim = bool(dim.is_sensitive or dim.no_egress or col_restricted)
             extras = [
                 dim.code,
@@ -1085,12 +1103,7 @@ async def hybrid_search(
             if ce.is_modeled != (ce.dataset_id is not None):
                 continue
             if ce.is_modeled and (
-                ce_ds is None
-                or not _allowed_dataset(ce_ds)
-                or ce_ds.datasource_id != ce.datasource_id
-                or ce_ds.domain_id != ce.domain_id
-                or ce_ds.source_table != ce.table_name
-                or (ce_ds.source_schema and ce_ds.source_schema != ce.schema_name)
+                ce_ds is None or not _allowed_dataset(ce_ds) or not bound_to(ce, ce_ds)
             ):
                 _bump_stat(local_filter_stats, "inactive_dataset")
                 continue
@@ -1105,16 +1118,11 @@ async def hybrid_search(
                 or (dom.no_egress if dom else False)
             )
             qualified = f"{ce.schema_name}.{ce.table_name}" if ce.schema_name else ce.table_name
-            col_extras: list[str] = []
-            if not no_eg:
-                for col in (ce.column_comments_json or [])[:60]:
-                    if isinstance(col, dict):
-                        cn = str(col.get("name") or "").strip()
-                        cc = str(col.get("comment") or "").strip()
-                        if cn:
-                            col_extras.append(cn)
-                        if cc:
-                            col_extras.append(cc)
+            col_extras = (
+                column_terms((ce.column_comments_json or [])[:60], visible[ce_ds.id])
+                if ce_ds and not no_eg
+                else []
+            )
             hit = SemanticSearchHit(
                 entity_type="table_catalog",
                 id=ce.id,

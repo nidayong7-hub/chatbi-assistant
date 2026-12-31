@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import uuid
 from typing import Any
 
@@ -12,12 +13,13 @@ from app.db.models import Dataset, DataSource, Domain, User
 from app.db.models.audit import QueryTrace, QueryTraceStep
 from app.db.models.semantic import BusinessRule, Dimension, GoldenSQL, Metric, TableCatalogEntry
 from app.modules.access.engine import build_context
+from app.modules.datasources.connectors.base import QueryResult
 from app.modules.llm_gateway.gateway import LLMGateway
 from app.modules.llm_gateway.providers import LLMRequest, LLMResponse
 from app.modules.nl2sql.orchestrator import NL2SQLOrchestrator
 from app.modules.nl2sql.strong_assets import recall_strong_assets
 from app.modules.nl2sql.table_catalog_retrieval import run_stage1_catalog_retrieval
-from app.modules.nl2sql.table_selector import select_candidate_table
+from app.modules.nl2sql.table_selector import Arbitration, select_candidate_table
 from app.modules.query_guard import UserSecurityContext
 from app.modules.semantic.schemas import SemanticSearchHit
 from sqlalchemy import select
@@ -162,15 +164,40 @@ async def ask(
     done = next(ev for ev in events if ev.event == "done")
     trace = await db.get(QueryTrace, uuid.UUID(done.query_trace_id))
     assert trace
-    steps = {
-        s.stage: s.output_payload_json
-        for s in await db.scalars(
-            select(QueryTraceStep).where(QueryTraceStep.query_trace_id == trace.id)
+    all_steps = list(
+        await db.scalars(
+            select(QueryTraceStep)
+            .where(QueryTraceStep.query_trace_id == trace.id)
+            .order_by(QueryTraceStep.step_order)
         )
-    }
+    )
+    grouped: dict[str, list[Any]] = {}
+    for step in all_steps:
+        grouped.setdefault(step.stage, []).append(step.output_payload_json)
+        payload = json.dumps(
+            [step.input_payload_json, step.output_payload_json], ensure_ascii=False
+        )
+        for forbidden in [
+            "hidden_task",
+            "secret_phone",
+            "new_column",
+            "masked_number",
+            "drift_key",
+            "保密字段",
+            "未分类",
+            "机密注释",
+            "受限注释",
+        ]:
+            assert forbidden not in payload, (step.stage, forbidden)
+    steps = {stage: values[0] if len(values) == 1 else values for stage, values in grouped.items()}
     assert "cold_start" not in steps
-    for stage in ("retrieve", "table_selection"):
-        assert "hidden_task" not in json.dumps(steps[stage])
+    if "table_selection" in steps:
+        choice = steps["table_selection"]
+        if choice.get("modeled_fallback_status"):
+            for key in ("retrieve", "retrieve_fusion"):
+                stage = steps[key]["two_stage_retrieval"]
+                assert stage["modeled_fallback_status"] == choice["modeled_fallback_status"]
+                assert stage["modeled_fallback"] == choice["modeled_fallback"]
     return provider, trace, steps, events
 
 
@@ -199,6 +226,8 @@ async def test_fallback_guarded_main_table(
     stage = steps["retrieve"]["two_stage_retrieval"]
     assert stage["arbitration_level"] == steps["table_selection"]["arbitration_level"] == 3
     assert stage["modeled_fallback"] and steps["table_selection"]["branch"] == "modeled_fallback"
+    assert stage["modeled_fallback_status"] == "executed"
+    assert len(steps["retrieve_channel"]) >= 2
     main, bridge = stage["stage1_candidates"][:2]
     assert main["coverage_ratio"] == bridge["coverage_ratio"] == 1
     assert main["score"] > bridge["score"] > 0
@@ -226,6 +255,7 @@ async def test_fallback_blocks_bad_model_sql(
     assert tr.guard_status == "blocked" and not tr.guarded_sql and not tr.generated_sql
     assert sql not in json.dumps(steps)
     assert provider.calls == 1 and "execute" not in steps
+    assert steps["table_selection"]["modeled_fallback_status"] == "blocked"
 
 
 @pytest.mark.parametrize("blocked", ["domain", "source", "dataset", "no_columns", "track2"])
@@ -246,7 +276,8 @@ async def test_fallback_fails_closed(
         (ds if blocked == "dataset" else catalog["domain"]).no_egress = True
     await db_session.flush()
     provider, tr, steps, _ = await ask(db_session, test_settings, catalog, "今年各地市的任务数")
-    assert steps["table_selection"]["modeled_fallback"]
+    assert not steps["table_selection"]["modeled_fallback"]
+    assert steps["table_selection"]["modeled_fallback_status"] == "blocked"
     assert tr.execution_status == "clarification_required" and not tr.generated_sql
     assert not provider.calls
 
@@ -357,6 +388,7 @@ async def test_strong_assets_and_conflict(
         ("本月办结率", "certified_name"),
         ("结办率", "certified_synonym"),
         ("有效警情转化率？", "verified_question"),
+        ("请问有效警情转化率是多少？", "verified_similar_question"),
     ]:
         hits = await recall_strong_assets(
             db, question=q, user_ctx=ctx, domain=dom, allowed_datasource_ids={src.id}
@@ -389,8 +421,8 @@ async def test_strong_assets_and_conflict(
     )
     cfg = test_settings.model_copy(update={"table_arbitration_conflict_margin": 0.0})
     _, tr, steps, _ = await ask(db, cfg, catalog, "任务的办结率")
-    assert tr.dataset_id == catalog["entity_task"].id
-    assert steps["table_selection"]["arbitration_level"] == 3
+    assert tr.execution_status == "clarification_required"
+    assert steps["table_selection"]["arbitration_level"] == 4
 
 
 async def test_zero_entity_coverage_and_stale_catalog(
@@ -439,3 +471,391 @@ async def test_zero_entity_coverage_and_stale_catalog(
     assert "private_ref" not in json.dumps(steps)
     assert steps["table_selection"]["selected_dataset"] is None
     assert not steps["table_selection"]["strong_bypass"]
+
+
+async def entry_for(db: AsyncSession, ds: Dataset) -> TableCatalogEntry:
+    return (
+        await db.scalars(select(TableCatalogEntry).where(TableCatalogEntry.dataset_id == ds.id))
+    ).one()
+
+
+@pytest.mark.parametrize("as_uuid", [True, False])
+async def test_catalog_only_egress_before_embedding(
+    db_session: AsyncSession,
+    catalog: dict[str, Any],
+    test_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    as_uuid: bool,
+) -> None:
+    from app.modules.nl2sql import orchestrator
+
+    ds = catalog["entity_task"]
+    entry = await entry_for(db_session, ds)
+    entry.no_egress = True
+    await db_session.flush()
+    flags = []
+    search = orchestrator.hybrid_search
+    cfg = test_settings.model_copy(
+        update={
+            "embedding_provider": "siliconflow",
+            "embedding_model": "Qwen/Qwen3-Embedding-4B",
+            "embedding_dim": 1024,
+            "siliconflow_api_key": "fake-key-for-local-tests",
+            "embedding_allow_external": True,
+        }
+    )
+
+    async def observe(*args: Any, **kwargs: Any) -> Any:
+        assert kwargs["query_no_egress"] is True
+        flags.append(kwargs["query_no_egress"])
+        return await search(*args, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "hybrid_search", observe)
+    provider, tr, steps, _ = await ask(
+        db_session,
+        cfg,
+        catalog,
+        "任务数",
+        anchor=str(ds.id) if as_uuid else "public.entity_task",
+    )
+    assert flags == [True] and not provider.calls and not tr.generated_sql
+    assert steps["retrieve"]["degradation_reason"] == "NO_EGRESS_POLICY"
+    assert tr.execution_status == "clarification_required"
+    if as_uuid:
+        assert steps["table_selection"]["modeled_fallback_status"] == "blocked"
+
+
+@pytest.mark.parametrize("metric", [True, False])
+async def test_missing_entity_no_silent_binding_or_physical_labels(
+    db_session: AsyncSession, catalog: dict[str, Any], test_settings: Settings, metric: bool
+) -> None:
+    case = catalog["entity_case"]
+    case.name = "案件 public.entity_case"
+    entry = await entry_for(db_session, case)
+    entry.display_name = "案件entity_case"
+    if metric:
+        db_session.add(
+            Metric(
+                dataset_id=case.id,
+                code="rate",
+                name="办结率",
+                status="certified",
+                expression_sql="COUNT(*)",
+            )
+        )
+    await db_session.flush()
+    provider, tr, steps, events = await ask(db_session, test_settings, catalog, "情报的办结率")
+    assert not provider.calls and tr.execution_status == "clarification_required"
+    if metric:
+        assert steps["table_selection"]["arbitration_level"] == 4
+    card = next(e for e in events if e.event == "clarification")
+    assert (
+        card.options
+        and "entity_" not in card.model_dump_json()
+        and "public" not in card.model_dump_json()
+    )
+    for opt in card.options:
+        assert opt.value == opt.anchored_table and uuid.UUID(opt.value) in catalog["ctx"].scopes
+
+
+@pytest.mark.parametrize("source", ["sample", "deny", "mask_partial", "unclassified"])
+async def test_untrusted_metadata_never_confers_coverage(
+    db_session: AsyncSession, catalog: dict[str, Any], test_settings: Settings, source: str
+) -> None:
+    ds = catalog["entity_case"]
+    entry = await entry_for(db_session, ds)
+    if source == "sample":
+        entry.sample_questions_json = ["今年各地市的情报数"]
+    else:
+        col = "new_column" if source == "unclassified" else "secret_phone"
+        if source == "mask_partial":
+            catalog["ctx"].scopes[ds.id]["columns"][col] = source
+        entry.column_comments_json = [{"name": col, "comment": "地市情报机密注释"}]
+        ds.columns_json = [
+            {**c, "comment": "地市情报受限注释"} if c["name"] == col else c for c in ds.columns_json
+        ]
+    await db_session.flush()
+    provider, tr, steps, _ = await ask(db_session, test_settings, catalog, "今年各地市的情报数")
+    assert tr.execution_status == "clarification_required" and not provider.calls
+    rows = steps["retrieve"]["two_stage_retrieval"]["stage1_candidates"]
+    assert all(r["coverage_ratio"] == 0 for r in rows)
+    await ask(
+        db_session,
+        test_settings,
+        catalog,
+        "今年各地市的案件数",
+        "SELECT COUNT(*) FROM public.entity_case",
+    )
+
+
+async def test_unusable_assets_and_confirmation(
+    db_session: AsyncSession, catalog: dict[str, Any], test_settings: Settings
+) -> None:
+    for key in ("entity_task", "rel_clue_task"):
+        ds = catalog[key]
+        for i in range(1 if key == "entity_task" else 4):
+            db_session.add(
+                Metric(
+                    dataset_id=ds.id,
+                    code=f"draft{i}",
+                    name="任务数",
+                    status="draft",
+                    expression_sql="COUNT(*)",
+                )
+            )
+        db_session.add(
+            Metric(
+                dataset_id=ds.id,
+                code="private",
+                name="任务数",
+                status="certified",
+                expression_sql="COUNT(secret_phone)",
+            )
+        )
+        db_session.add(
+            GoldenSQL(
+                dataset_id=ds.id,
+                question="案件办结率",
+                sql_text="SELECT COUNT(*) FROM public.entity_task"
+                if key == "entity_task"
+                else "SELECT COUNT(*) FROM public.rel_clue_task",
+                is_verified=True,
+            )
+        )
+    await db_session.flush()
+    for anchor in (None, str(catalog["entity_task"].id)):
+        _, tr, steps, _ = await ask(db_session, test_settings, catalog, "任务数", anchor=anchor)
+        assert tr.dataset_id == catalog["entity_task"].id, (
+            tr.execution_status,
+            steps["table_selection"]["branch"],
+            steps["table_selection"].get("arbitration_rule"),
+        )
+        assert steps["table_selection"]["modeled_fallback_status"] == "executed"
+
+
+async def test_physical_drift_and_ambiguous_schema(
+    db_session: AsyncSession, catalog: dict[str, Any], test_settings: Settings
+) -> None:
+    ds = catalog["entity_task"]
+    entry = await entry_for(db_session, ds)
+    entry.column_comments_json = [{"name": "drift_key", "comment": "机密注释"}]
+    entry.table_comment = "任务主表，按 drift_key 分组"
+    ds.columns_json = [
+        {**c, "comment": "参考 drift_key"} if c["name"] == "city" else c for c in ds.columns_json
+    ]
+    db_session.add(
+        BusinessRule(
+            domain_id=ds.domain_id,
+            title="任务规则",
+            rule_text="使用 drift_key",
+            triggers_json=["任务"],
+        )
+    )
+    await db_session.flush()
+    provider, tr, steps, _ = await ask(db_session, test_settings, catalog, "任务数")
+    assert tr.execution_status == "completed" and "drift_key" not in str(provider.messages)
+    ds.source_schema = None
+    db_session.add(
+        TableCatalogEntry(
+            datasource_id=ds.datasource_id,
+            domain_id=ds.domain_id,
+            schema_name="private",
+            table_name=ds.source_table,
+            display_name="任务主表",
+            is_modeled=False,
+        )
+    )
+    await db_session.flush()
+    provider, tr, steps, events = await ask(
+        db_session, test_settings, catalog, "任务数", anchor=str(ds.id)
+    )
+    assert not provider.calls and any(
+        getattr(ev, "code", None) == "AMBIGUOUS_TABLE" for ev in events
+    )
+    _, _, steps, _ = await ask(
+        db_session, test_settings, catalog, "任务数", "SELECT COUNT(*) FROM public.rel_clue_task"
+    )
+    assert str(ds.id) not in str(steps["retrieve"])
+
+
+def test_arbitration_is_only_a_plan() -> None:
+    plan = Arbitration(2, "core_entity", "核心实体", [], True).trace()
+    assert plan["modeled_fallback_status"] == "planned" and not plan["modeled_fallback"]
+
+
+@pytest.mark.parametrize("missing", [True, False])
+async def test_real_rows_multi_value_and_mask(
+    db_session: AsyncSession,
+    catalog: dict[str, Any],
+    test_settings: Settings,
+    seeded_users: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    missing: bool,
+) -> None:
+    ds = catalog["entity_task"]
+    uid = seeded_users["admin"]["id"]
+    user = await db_session.get(User, uid)
+    assert user
+    ds.columns_json = [
+        *ds.columns_json,
+        {"name": "team", "type": "text"},
+        {"name": "masked_number", "type": "text", "comment": "受限注释"},
+    ]
+    await grant_dataset_policy(
+        db_session,
+        tenant_id=ds.tenant_id,
+        role_name="admin",
+        dataset=ds,
+        mode="by_attributes",
+        filters=[("city", "region"), ("team", "group")],
+        attributes={"region": ["深圳", "广州"], "group": ["一", "二"]},
+        member_values={uid: {"region": ["深圳", "广州"], "group": [] if missing else ["一", "二"]}},
+        column_overrides={
+            "secret_phone": "deny",
+            "new_column": "deny",
+            "masked_number": "mask_partial",
+        },
+    )
+    ctx = await build_context(db_session, user, ["admin"])
+    assert ctx.scopes
+    del ctx.scopes[catalog["hidden_task"].id]
+    catalog["ctx"] = ctx
+
+    async def execute(self: Any, sql: str, **kwargs: Any) -> QueryResult:
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript("""
+                ATTACH DATABASE ':memory:' AS public;
+                CREATE TABLE public.entity_task(
+                    city TEXT,team TEXT,masked_number TEXT,secret_phone TEXT);
+                INSERT INTO public.entity_task(city,team) VALUES
+                    ('深圳','一'),('广州','二'),('广州','三'),('上海','一');
+            """)
+            rows = [list(r) for r in conn.execute(sql)]
+            return QueryResult(
+                columns=["city", "team"],
+                column_types=["text", "text"],
+                rows=rows,
+                row_count=len(rows),
+                truncated=False,
+                duration_ms=1,
+            )
+        finally:
+            conn.close()
+
+    monkeypatch.setattr(_FakeConnector, "execute_sync", execute)
+    provider, tr, steps, events = await ask(
+        db_session, test_settings, catalog, "任务列表", "SELECT city, team FROM public.entity_task"
+    )
+    assert tr.execution_status == "completed", (
+        steps["table_selection"]["branch"],
+        [e for e in events if e.event == "clarification"],
+    )
+    result = next(e for e in events if e.event == "result")
+    assert sorted(result.rows) == ([] if missing else sorted([["深圳", "一"], ["广州", "二"]]))
+    for col, sql in [
+        ("masked_number", "SELECT masked_number FROM public.entity_task"),
+        ("secret_phone", "SELECT secret_phone FROM public.entity_task"),
+    ]:
+        assert col not in str(provider.messages) and col not in str(tr.guarded_sql)
+        _, blocked, _, _ = await ask(db_session, test_settings, catalog, "任务列表", sql)
+        assert blocked.guard_status == "blocked"
+
+
+async def test_multiple_bindings_check_each_residual_and_allow_whole_question(
+    db_session: AsyncSession, catalog: dict[str, Any], test_settings: Settings
+) -> None:
+    case = catalog["entity_case"]
+    task = catalog["entity_task"]
+    for ds in (case, task):
+        db_session.add(
+            Metric(
+                dataset_id=ds.id,
+                name="办结率",
+                code="rate",
+                status="certified",
+                expression_sql="COUNT(*)",
+            )
+        )
+    await db_session.flush()
+    _, tr, steps, _ = await ask(
+        db_session,
+        test_settings,
+        catalog,
+        "任务的办结率",
+        {"dataset": "entity_task", "metrics": ["rate"]},
+    )
+    assert tr.dataset_id == task.id and steps["table_selection"]["arbitration_level"] == 1
+    db_session.add(
+        Metric(
+            dataset_id=case.id,
+            name="情报的办结率",
+            code="exact",
+            status="certified",
+            expression_sql="COUNT(*)",
+        )
+    )
+    await db_session.flush()
+    _, tr, steps, _ = await ask(
+        db_session,
+        test_settings,
+        catalog,
+        "情报的办结率",
+        {"dataset": "entity_case", "metrics": ["exact"]},
+    )
+    assert tr.dataset_id == case.id and steps["table_selection"]["arbitration_level"] == 1
+
+
+async def test_golden_near_match_requires_authorized_text_evidence(
+    db_session: AsyncSession, catalog: dict[str, Any]
+) -> None:
+    q = "今年各地市有效警情转化率"
+    for key in ("hidden_task", "entity_case"):
+        db_session.add(
+            GoldenSQL(
+                dataset_id=catalog[key].id,
+                question=q,
+                sql_text="SELECT COUNT(*) FROM public.entity_case"
+                if key == "entity_case"
+                else "SELECT COUNT(*) FROM public.hidden_task",
+                is_verified=True,
+            )
+        )
+    await db_session.flush()
+    for question, expected in [
+        ("今年各地市的有效警情转化率", True),
+        ("去年各地市有效警情转化率", False),
+        ("今年各地市有效情报转化率", False),
+        ("地市", False),
+    ]:
+        hits = await recall_strong_assets(
+            db_session,
+            question=question,
+            user_ctx=catalog["ctx"],
+            domain=catalog["domain"],
+            allowed_datasource_ids={catalog["source"].id},
+        )
+        assert [h.dataset_id for h in hits] == ([catalog["entity_case"].id] if expected else [])
+        if expected:
+            assert (
+                0.88 <= hits[0].score < 1
+                and hits[0].metadata["match_reason"] == "verified_similar_question"
+            )
+
+
+async def test_shared_catalog_embedding_excludes_stale_and_denied_columns(
+    db_session: AsyncSession, catalog: dict[str, Any]
+) -> None:
+    from app.modules.semantic.embeddings.indexer import load_embedding_documents
+
+    ds = catalog["entity_task"]
+    entry = await entry_for(db_session, ds)
+    entry.column_comments_json = [
+        {"name": "city", "comment": "公开字段"},
+        {"name": "secret_phone", "comment": "受限注释"},
+        {"name": "drift_key", "comment": "机密注释"},
+    ]
+    await db_session.flush()
+    docs = await load_embedding_documents(db_session, tenant_id=ds.tenant_id, for_external=True)
+    doc = next(d for d in docs if d.entity_id == entry.id)
+    assert "公开字段" in doc.text and "受限注释" not in doc.text and "机密注释" not in doc.text

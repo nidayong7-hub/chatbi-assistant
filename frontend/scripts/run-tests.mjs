@@ -33,6 +33,8 @@ try {
       files: [
         path.join(rootDir, "src", "components", "access", "console.tsx"),
         path.join(rootDir, "src", "components", "chat", "domain-gate.tsx"),
+        path.join(rootDir, "src", "components", "chat", "clarification-choices.tsx"),
+        path.join(rootDir, "src", "components", "shared", "langfuse-span-inspector.tsx"),
         path.join(rootDir, "src", "components", "semantic", "semantic-layer.tsx"),
         path.join(rootDir, "src", "lib", "api.ts"),
         path.join(rootDir, "src", "lib", "url-ask.ts"),

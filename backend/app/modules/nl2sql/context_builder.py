@@ -732,7 +732,7 @@ def build_planner_context(
         c_low = col["name"].casefold()
         if c_low in restricted:
             excluded_log.append(
-                ContextDecisionItem("column", col["name"], col["name"], False, "cls_restricted")
+                ContextDecisionItem("column", "[受限列]", "[受限列]", False, "cls_restricted")
             )
             continue
         if c_low == default_time_col:

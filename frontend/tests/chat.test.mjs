@@ -108,3 +108,47 @@ it("normalizes both arbitration spans, legacy traces and business-only views", (
   assert.equal(spans[3].selectionMeta.twoStageSummary, null);
   assert.ok(!JSON.stringify(normalizeAuditTraceDetail(raw)).includes("entity_task"));
 });
+
+const { createElement } = require("react");
+const { renderToStaticMarkup } = require("react-dom/server");
+const { TwoStageSummaryPanel } = require(path.join(dist, "../components/shared/langfuse-span-inspector.js"));
+const { ClarificationChoices } = require(path.join(dist, "../components/chat/clarification-choices.js"));
+
+it("renders planned, blocked, executed and legacy summaries without losing repeated spans", () => {
+  const { normalizeAuditTraceDetail } = require(path.join(dist, "api.js"));
+  const states = ["planned", "blocked", "executed", undefined, "unknown"];
+  const raw = {
+    trace: { id: "demo", track: "track2_sql", execution_status: "completed" },
+    steps: states.map((status, i) => ({
+      id: String(i), stage: "table_selection", output_payload: {
+        branch: "modeled_fallback", stage1_candidates: [], arbitration_level: 3,
+        modeled_fallback_status: status, modeled_fallback: i !== 4,
+        strong_bypass: [{ type: "golden_sql", match_reason: "verified_similar_question" }],
+      },
+    })),
+  };
+  const spans = normalizeAuditTraceDetail(raw, { includeDevFields: true }).spans;
+  assert.equal(spans.length, states.length);
+  for (const [i, text] of ["已计划", "已拦截", "已执行", "已进入", "未进入"].entries()) {
+    const summary = spans[i].selectionMeta.twoStageSummary;
+    const html = renderToStaticMarkup(createElement(TwoStageSummaryPanel, { summary }));
+    assert.ok(html.includes(text) && html.includes("高置信相似标准问答"), html);
+    if (i < 3) assert.ok(!html.includes("已进入"));
+  }
+});
+
+it("clarification choices show business labels only and pass the selected opaque anchor intact", () => {
+  const id = "a05b539b-884c-4410-b44e-9b45d7e00508";
+  const options = [
+    { label: "任务主表", value: id, anchored_table: id },
+    { label: "案件 public.entity_case", value: "entity_case", anchored_table: "entity_case" },
+  ];
+  let clicked;
+  const props = { options, onChoose: o => { clicked = o; } };
+  const html = renderToStaticMarkup(createElement(ClarificationChoices, props));
+  assert.ok(html.includes("任务主表") && html.includes("业务数据集 2"));
+  assert.ok(!html.includes(id) && !html.includes("entity_case"));
+  ClarificationChoices(props).props.children[0].props.onClick();
+  assert.equal(clicked.anchored_table, id);
+  assert.equal(ClarificationChoices({ ...props, options: [] }), null);
+});

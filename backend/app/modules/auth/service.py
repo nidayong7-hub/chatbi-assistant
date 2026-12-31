@@ -518,9 +518,7 @@ class AuthService:
                 g_label = g.get("group_name") or g["role"]
                 if g["mode"] == "all_rows":
                     note = (
-                        "（该表不含过滤字段，默认放行）"
-                        if g.get("absent_columns_allowed")
-                        else ""
+                        "（该表不含过滤字段，默认放行）" if g.get("absent_columns_allowed") else ""
                     )
                     summaries.append(f"{g_label} · 全部行{note}")
                 elif g["mode"] == "by_attributes":

@@ -306,7 +306,9 @@ def upgrade() -> None:
         # 3. Built-in preset migration for police_bureau & retail_corp tenants.
         if tcode == "police_bureau" and "case_situation" in dom_by_code:
             dom_id = dom_by_code["case_situation"]
-            attrs.setdefault("belong_city", {"name": "belong_city", "label": "所属地市", "options": []})
+            attrs.setdefault(
+                "belong_city", {"name": "belong_city", "label": "所属地市", "options": []}
+            )
             attrs.setdefault(
                 "belong_district", {"name": "belong_district", "label": "所属区县", "options": []}
             )
@@ -324,7 +326,11 @@ def upgrade() -> None:
                     }
                 ],
                 "extra_datasets": [],
-                "row_rule": {"mode": "all_rows", "conditions": [], "when_column_absent": "allow_all"},
+                "row_rule": {
+                    "mode": "all_rows",
+                    "conditions": [],
+                    "when_column_absent": "allow_all",
+                },
                 "column_rule": {"sensitive_action": "allow", "match_columns": []},
                 "overrides": {},
             }
@@ -384,9 +390,15 @@ def upgrade() -> None:
                 "overrides": {},
             }
             for uid_str, uname in tenant_users.items():
-                if uname in ("case_prov_analyst", "case_dev") or "v2_case_prov" in user_custom_roles[uid_str]:
+                if (
+                    uname in ("case_prov_analyst", "case_dev")
+                    or "v2_case_prov" in user_custom_roles[uid_str]
+                ):
                     member_groups[uid_str].append("case_prov_group")
-                elif uname in ("case_sz_analyst", "case_no_city") or "v2_case_city" in user_custom_roles[uid_str]:
+                elif (
+                    uname in ("case_sz_analyst", "case_no_city")
+                    or "v2_case_city" in user_custom_roles[uid_str]
+                ):
                     member_groups[uid_str].append("case_city_group")
                 elif uname == "case_zh_xiangzhou":
                     member_groups[uid_str].append("case_district_group")
@@ -412,7 +424,11 @@ def upgrade() -> None:
                     }
                 ],
                 "extra_datasets": [],
-                "row_rule": {"mode": "all_rows", "conditions": [], "when_column_absent": "allow_all"},
+                "row_rule": {
+                    "mode": "all_rows",
+                    "conditions": [],
+                    "when_column_absent": "allow_all",
+                },
                 "column_rule": {"sensitive_action": "allow", "match_columns": []},
                 "overrides": {},
             }
@@ -483,7 +499,11 @@ def upgrade() -> None:
                     }
                 ],
                 "extra_datasets": [],
-                "row_rule": {"mode": "all_rows", "conditions": [], "when_column_absent": "allow_all"},
+                "row_rule": {
+                    "mode": "all_rows",
+                    "conditions": [],
+                    "when_column_absent": "allow_all",
+                },
                 "column_rule": {
                     "sensitive_action": "deny",
                     "match_columns": _RETAIL_SENSITIVE_PATTERNS,
@@ -491,11 +511,20 @@ def upgrade() -> None:
                 "overrides": {},
             }
             for uid_str, uname in tenant_users.items():
-                if uname in ("retail_hq", "retail_dev") or "v2_retail_hq" in user_custom_roles[uid_str]:
+                if (
+                    uname in ("retail_hq", "retail_dev")
+                    or "v2_retail_hq" in user_custom_roles[uid_str]
+                ):
                     member_groups[uid_str].append("retail_hq_group")
-                elif uname in ("retail_east_mgr", "retail_no_region") or "v2_retail_region" in user_custom_roles[uid_str]:
+                elif (
+                    uname in ("retail_east_mgr", "retail_no_region")
+                    or "v2_retail_region" in user_custom_roles[uid_str]
+                ):
                     member_groups[uid_str].append("retail_region_group")
-                elif uname == "retail_south_mini" or "v2_retail_channel" in user_custom_roles[uid_str]:
+                elif (
+                    uname == "retail_south_mini"
+                    or "v2_retail_channel" in user_custom_roles[uid_str]
+                ):
                     member_groups[uid_str].append("retail_channel_group")
                 elif uname in ("retail_finance_view", "viewer_finance"):
                     member_groups[uid_str].append("retail_finance_group")
@@ -504,7 +533,9 @@ def upgrade() -> None:
         else:
             # Generic conversion for any other tenant custom roles & legacy policies.
             for rname in sorted(custom_role_names):
-                rdef = old_role_defs.get(rname) if isinstance(old_role_defs.get(rname), dict) else {}
+                rdef = (
+                    old_role_defs.get(rname) if isinstance(old_role_defs.get(rname), dict) else {}
+                )
                 can_export = bool(rdef.get("can_export", False))
                 extra_ds: list[str] = []
                 overrides: dict[str, dict[str, Any]] = {}
@@ -520,9 +551,15 @@ def upgrade() -> None:
                     p_filters = pol.get("filters") if isinstance(pol.get("filters"), list) else []
                     p_cols = pol.get("columns") if isinstance(pol.get("columns"), dict) else {}
                     overrides[ds_id_str] = {
-                        "row_mode": "by_attributes" if (p_mode == "by_attributes" and p_filters) else "all_rows",
+                        "row_mode": "by_attributes"
+                        if (p_mode == "by_attributes" and p_filters)
+                        else "all_rows",
                         "filters": p_filters if p_mode == "by_attributes" else [],
-                        "columns": {str(k): str(v) for k, v in p_cols.items() if v in ("allow", "mask_partial", "deny")},
+                        "columns": {
+                            str(k): str(v)
+                            for k, v in p_cols.items()
+                            if v in ("allow", "mask_partial", "deny")
+                        },
                     }
                 data_groups[rname] = {
                     "id": rname,
@@ -531,7 +568,11 @@ def upgrade() -> None:
                     "can_export": can_export,
                     "domains": [],
                     "extra_datasets": extra_ds,
-                    "row_rule": {"mode": "all_rows", "conditions": [], "when_column_absent": "allow_all"},
+                    "row_rule": {
+                        "mode": "all_rows",
+                        "conditions": [],
+                        "when_column_absent": "allow_all",
+                    },
                     "column_rule": {"sensitive_action": "mask_partial", "match_columns": []},
                     "overrides": overrides,
                 }

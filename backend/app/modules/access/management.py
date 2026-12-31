@@ -595,9 +595,7 @@ async def apply(db: AsyncSession, ctx: UserSecurityContext, edit: Edit) -> int:
         src = cfg.data_groups.get(spec.source_id)
         check(src is not None, "来源数据权限组不存在")
         assert src is not None
-        new_id = spec.id or _slugify_group_id(
-            spec.name, {k.casefold() for k in cfg.data_groups}
-        )
+        new_id = spec.id or _slugify_group_id(spec.name, {k.casefold() for k in cfg.data_groups})
         check(new_id not in cfg.data_groups, "权限组标识已存在")
         copied = src.model_copy(deep=True, update={"id": new_id, "name": spec.name})
         await _validate_group(db, tenant_id=tenant_id, cfg=cfg, grp=copied)
@@ -652,9 +650,7 @@ async def apply(db: AsyncSession, ctx: UserSecurityContext, edit: Edit) -> int:
 
     if affected_group_ids:
         uid_rows = [
-            UUID(uid)
-            for uid, mb in cfg.members.items()
-            if set(mb.groups) & affected_group_ids
+            UUID(uid) for uid, mb in cfg.members.items() if set(mb.groups) & affected_group_ids
         ]
         await _revoke_user_sessions(db, tenant_id, uid_rows)
 

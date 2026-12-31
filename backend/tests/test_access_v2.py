@@ -418,9 +418,7 @@ async def test_access_v3_http_crud_and_sync_member_attributes(
     # 1. Admin immediately sees dataset in /auth/me/permissions even with empty access_state!
     perms = (await client.get("/api/v1/auth/me/permissions", headers=headers)).json()
     assert any(
-        d["dataset_code"] == "sales_orders_v3"
-        for dom in perms["domains"]
-        for d in dom["datasets"]
+        d["dataset_code"] == "sales_orders_v3" for dom in perms["domains"] for d in dom["datasets"]
     )
 
     # 2. Create attribute `region`
@@ -743,9 +741,7 @@ def test_alembic_0014_upgrade_and_downgrade_roundtrip(
                     {"id": uid.hex, "tid": pb_tid.hex, "u": uname, "e": f"{uname}@pb.local"},
                 )
             conn.execute(
-                sa.text(
-                    "INSERT INTO user_roles (id, user_id, role_id) VALUES (:id, :uid, :rid)"
-                ),
+                sa.text("INSERT INTO user_roles (id, user_id, role_id) VALUES (:id, :uid, :rid)"),
                 {"id": uuid.uuid4().hex, "uid": u_sz_id.hex, "rid": custom_role_id.hex},
             )
             conn.execute(

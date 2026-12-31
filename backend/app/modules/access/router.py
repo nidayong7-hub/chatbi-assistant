@@ -107,9 +107,7 @@ async def preview(
         bundle = await resolve_dataset_bundle(db, user_ctx=target, dataset_id=dataset)
     except AppError as exc:
         return {**result, "reason": f"资源不可用（{exc.code}）"}
-    result["protection"] = [
-        {"column": c.column_name, "action": c.action} for c in bundle.cls_rules
-    ]
+    result["protection"] = [{"column": c.column_name, "action": c.action} for c in bundle.cls_rules]
     result["policies"] = [p.policy_name for p in bundle.rls_rules]
     if scope.get("row_mode") == "empty":
         missing = "、".join(scope.get("missing_attrs") or [])

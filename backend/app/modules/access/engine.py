@@ -135,11 +135,7 @@ def merged_capabilities(
 
     group_export = bool(
         member
-        and any(
-            cfg.data_groups[gid].can_export
-            for gid in member.groups
-            if gid in cfg.data_groups
-        )
+        and any(cfg.data_groups[gid].can_export for gid in member.groups if gid in cfg.data_groups)
     )
     can_export = (best_tier == "admin") or group_export
     ops = set(TIER_OPS[best_tier])
@@ -234,9 +230,7 @@ def group_dataset_row_match(group: DataGroup, ds: Dataset) -> dict[str, Any]:
         return {
             "source": "override",
             "row_mode": ov.row_mode,
-            "matched_columns": [
-                field_by_cf.get(f.column.casefold(), f.column) for f in ov.filters
-            ],
+            "matched_columns": [field_by_cf.get(f.column.casefold(), f.column) for f in ov.filters],
             "absent_attributes": [],
         }
     if group.row_rule.mode == "all_rows":
@@ -326,9 +320,7 @@ def decision(
     known_raw = cfg.known_columns.get(str(ds.id))
     known_cf = {c.casefold() for c in known_raw} if known_raw is not None else None
     unreviewed_columns = (
-        [col for col in ds_fields if col.casefold() not in known_cf]
-        if known_cf is not None
-        else []
+        [col for col in ds_fields if col.casefold() not in known_cf] if known_cf is not None else []
     )
 
     grants: list[dict[str, Any]] = []
@@ -613,11 +605,7 @@ def rules_for(scope: dict[str, Any] | None) -> tuple[list[RLSPredicateRule], lis
         ]
     else:
         missing = "、".join(scope.get("missing_attrs") or [])
-        label = (
-            f"缺少标签「{missing}」（受控返回 0 行）"
-            if missing
-            else "受控空范围（0 行）"
-        )
+        label = f"缺少标签「{missing}」（受控返回 0 行）" if missing else "受控空范围（0 行）"
         rls = [
             RLSPredicateRule(
                 policy_name=label,
@@ -765,11 +753,7 @@ async def invalidate_dataset_policies(
     )
     if affected_group_ids:
         uid_rows = sorted(
-            {
-                UUID(uid)
-                for uid, m in cfg.members.items()
-                if set(m.groups) & affected_group_ids
-            }
+            {UUID(uid) for uid, m in cfg.members.items() if set(m.groups) & affected_group_ids}
         )
         if uid_rows:
             await db.execute(

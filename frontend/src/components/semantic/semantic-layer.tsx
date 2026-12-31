@@ -72,7 +72,6 @@ export function SemanticLayer() {
   const [domains, setDomains] = React.useState<SemanticDomainItem[]>([]);
   const [activeDomainCode, setActiveDomainCode] = React.useState<string>("");
   const activeDomainCodeRef = React.useRef<string>("");
-  activeDomainCodeRef.current = activeDomainCode;
   const [loadingWorkspace, setLoadingWorkspace] = React.useState<boolean>(!USE_MOCK);
   const [workspaceError, setWorkspaceError] = React.useState<string | null>(null);
   const [editingDim, setEditingDim] = React.useState<SemanticDimension | null>(null);
@@ -100,22 +99,27 @@ export function SemanticLayer() {
       const reqEpoch = getSessionEpoch();
       setLoadingWorkspace(true);
       setWorkspaceError(null);
-      if (!USE_MOCK) {
-        // Invalidate actions and close editors before either request can settle.
-        setReadySeq(null);
+      setReadySeq(null);
+      setPendingRuleIds(new Set());
+      // Refreshing the same workspace must preserve open editors and drafts.
+      // Also handle a domain that disappears from the authorized list mid-refresh.
+      const selectDomain = (code: string) => {
+        if (code && code === activeDomainCodeRef.current) return;
+        activeDomainCodeRef.current = code;
+        setActiveDomainCode(code);
+        if (USE_MOCK) return;
         setMetrics([]);
         setDimensions([]);
         setRules([]);
         setGoldenSqls([]);
         setConflicts([]);
-        setPendingRuleIds(new Set());
         setEditing(null);
         setEditingDim(null);
         setDetailDim(null);
         setCreateMode(null);
         setYamlOpen(false);
-        if (domainCode) setActiveDomainCode(domainCode);
-      }
+      };
+      if (domainCode) selectDomain(domainCode);
       try {
         const domainList = await api.getSemanticDomains(controller.signal);
         if (
@@ -132,12 +136,8 @@ export function SemanticLayer() {
             : domainList.some((d) => d.code === activeDomainCode)
             ? activeDomainCode
             : domainList[0]?.code;
-        if (!targetCode) {
-          setActiveDomainCode("");
-          return;
-        }
-        setActiveDomainCode(targetCode);
-        if (USE_MOCK) return;
+        selectDomain(targetCode ?? "");
+        if (!targetCode || USE_MOCK) return;
         const ws = await api.getSemanticWorkspace(targetCode, controller.signal);
         if (
           seq !== loadSeqRef.current ||
@@ -192,6 +192,12 @@ export function SemanticLayer() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const refreshCurrentDomain = () => {
+    if (!USE_MOCK && activeDomainCodeRef.current === activeDomainCode) {
+      void loadSemanticWorkspace(activeDomainCode);
+    }
+  };
 
   // LIVE workspaces contain one domain. Load its data before filtering by name.
   const filterDomain = (name: string, setFilter: (name: string) => void) => {
@@ -1106,9 +1112,7 @@ export function SemanticLayer() {
         onOpenChange={setYamlOpen}
         domainCode={activeDomainCode}
         domains={domains}
-        onImported={() => {
-          if (!USE_MOCK) void loadSemanticWorkspace(activeDomainCode);
-        }}
+        onImported={refreshCurrentDomain}
       />
       {detailDim && (
         <DimensionDetail
@@ -1128,7 +1132,7 @@ export function SemanticLayer() {
             setEditingDim(null);
             setCreateMode(null);
           }}
-          reload={() => void loadSemanticWorkspace(activeDomainCode)}
+          reload={refreshCurrentDomain}
         />
       ) : createMode === "metrics" ? (
         <MetricDialog
@@ -1138,7 +1142,7 @@ export function SemanticLayer() {
             setEditing(null);
             setCreateMode(null);
           }}
-          onSaved={() => void loadSemanticWorkspace(activeDomainCode)}
+          onSaved={refreshCurrentDomain}
         />
       ) : (
         <SemanticCreateModal domains={domains} domainCode={activeDomainCode} mode={createMode} onClose={() => setCreateMode(null)} />

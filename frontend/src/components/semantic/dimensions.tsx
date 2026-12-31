@@ -240,17 +240,18 @@ export function DimensionDialog({
   function patch(changes: Partial<Dim>) {
     set((old) => ({ ...old, ...changes }));
   }
+  const domainId = domain?.id;
   React.useEffect(() => {
-    if (USE_MOCK || !domain) return;
+    if (USE_MOCK || !domainId) return;
     const controller = new AbortController();
     api
-      .getMetricDatasets(domain.id, controller.signal)
+      .getMetricDatasets(domainId, controller.signal)
       .then(setDatasets)
       .catch(() => {
         if (!controller.signal.aborted) setError("无法加载数据集");
       });
     return () => controller.abort();
-  }, [domain]);
+  }, [domainId]);
   const [persisted, setPersisted] = React.useState(initial);
   const saved = Boolean(d.recordId || (USE_MOCK && initial));
   const canSync =
@@ -365,7 +366,6 @@ export function DimensionDialog({
     } catch (err) {
       if (epoch === getSessionEpoch()) {
         setError(formatSafeErrorForUser(err, canViewDevTrace, "操作失败，请检查数据源和管理权限"));
-        reload();
       }
     } finally {
       setBusy(false);

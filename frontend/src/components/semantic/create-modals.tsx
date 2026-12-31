@@ -39,15 +39,16 @@ export function SemanticCreateModal({
   );
   const [synonymsText, setSynonymsText] = React.useState("");
 
+  const domainName = domains.find((d) => d.code === domainCode)?.name ?? "";
   React.useEffect(() => {
     if (mode) {
-      setDomain(domains.find((d) => d.code === domainCode)?.name ?? "");
+      setDomain(domainName);
       setName("");
       setDesc("");
       setSqlExpr("");
       setSynonymsText("");
     }
-  }, [mode, domains, domainCode]);
+  }, [mode, domainName, domainCode]);
 
   const titles: Record<Exclude<CreateModalMode, null>, string> = {
     business_rules: "新建业务规则",

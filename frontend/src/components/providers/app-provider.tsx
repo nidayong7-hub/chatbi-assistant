@@ -190,6 +190,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     delegated: ActiveTenantContext | null;
   }>({ user: null, delegated: null });
   const switchSeqRef = React.useRef(0);
+  const profileRefresh = React.useRef(new AbortController());
   const pendingSwitch = React.useRef<number | null>(null);
   const tenantListSeq = React.useRef(0);
 
@@ -241,6 +242,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         };
       }
       resetUserScopedState();
+      if (!nextUser || prevUserIdRef.current !== nextUser.id) setToasts([]);
       prevUserIdRef.current = nextUser?.id ?? null;
 
       if (!nextUser) {
@@ -298,7 +300,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const seq = switchSeqRef.current;
       const reqEpoch = getSessionEpoch();
       try {
-        const profile = await api.getMe(abort.signal);
+        const signal = AbortSignal.any([abort.signal, profileRefresh.current.signal]);
+        const profile = await api.getMe(signal);
         if (abort.signal.aborted || reqEpoch !== getSessionEpoch() || seq !== switchSeqRef.current) return;
         if (profile.id !== user?.id ||
             profile.access_revision !== user?.access_revision ||
@@ -560,7 +563,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const seq = switchSeqRef.current;
     const epoch = getSessionEpoch();
     try {
-      const profile = await api.getMe();
+      const profile = await api.getMe(profileRefresh.current.signal);
       if (getSessionEpoch() === epoch && seq === switchSeqRef.current) {
         setUser(profile);
         return profile;
@@ -580,6 +583,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // workspace and storage stay intact until the new profile is confirmed.
       const seq = ++switchSeqRef.current;
       pendingSwitch.current = seq;
+      // Invalidate old profile requests before apiFetch can dispatch revocation.
+      profileRefresh.current.abort();
+      profileRefresh.current = new AbortController();
       const epoch = getSessionEpoch();
       const nextDelegated: ActiveTenantContext | null =
         !target || target.id === user?.tenant_id

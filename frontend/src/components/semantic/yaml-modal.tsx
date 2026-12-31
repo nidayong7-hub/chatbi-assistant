@@ -13,7 +13,7 @@ import { Button } from "@/components/ui/button";
 import { TrustBadge } from "@/components/shared/trust-badge";
 import { useApp } from "@/components/providers/app-provider";
 import { parse, stringify } from "yaml";
-import { api, USE_MOCK } from "@/lib/api";
+import { api, getSessionEpoch, USE_MOCK } from "@/lib/api";
 import { formatSafeErrorForUser } from "@/lib/authz";
 import {
   generateSemanticYaml,
@@ -98,6 +98,17 @@ export function YamlModal({
   const [liveExportYaml, setLiveExportYaml] = React.useState<string>("");
   const [exportError, setExportError] = React.useState("");
   const [submitting, setSubmitting] = React.useState(false);
+  const importSeq = React.useRef(0);
+  const invalidateImport = React.useCallback(() => { ++importSeq.current; }, []);
+  React.useEffect(() => {
+    setSubmitting(false);
+    return invalidateImport;
+  }, [open, domainCode, invalidateImport]);
+
+  const changeOpen = (next: boolean) => {
+    if (!next) invalidateImport();
+    onOpenChange(next);
+  };
 
   React.useEffect(() => {
     if (!open || USE_MOCK) return;
@@ -158,23 +169,27 @@ export function YamlModal({
   const handleApply = async () => {
     if (!preview || preview.error) return;
     if (!USE_MOCK) {
+      const seq = ++importSeq.current;
+      const epoch = getSessionEpoch();
+      const current = () => seq === importSeq.current && epoch === getSessionEpoch();
       setSubmitting(true);
       try {
         const res = await api.importSemanticYaml({
           yaml_content: importText,
           dry_run: false,
         });
+        if (!current()) return;
         toast(
           `已导入域 ${res.domain_code}（新增 ${Object.values(res.created).reduce((a, b) => a + b, 0)} · 更新 ${Object.values(res.updated).reduce((a, b) => a + b, 0)}）`
         );
         onImported?.();
         setPreview(null);
         setImportText("");
-        onOpenChange(false);
+        changeOpen(false);
       } catch (err) {
-        toast(formatSafeErrorForUser(err, canViewDevTrace, "导入 YAML 失败"));
+        if (current()) toast(formatSafeErrorForUser(err, canViewDevTrace, "导入 YAML 失败"));
       } finally {
-        setSubmitting(false);
+        if (current()) setSubmitting(false);
       }
       return;
     }
@@ -307,11 +322,11 @@ export function YamlModal({
     );
     setPreview(null);
     setImportText("");
-    onOpenChange(false);
+    changeOpen(false);
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={changeOpen}>
       <DialogContent widthClass="w-[780px]" aria-describedby={undefined}>
         <DialogHeader>
           <DialogTitle className="flex items-center gap-1.5 text-[15px] font-bold text-cb-text">

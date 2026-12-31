@@ -264,3 +264,123 @@ it("LIVE YAML reports export failure and hides the demo sample", async (t) => {
   const { parseSemanticYaml } = require(path.join(dist, "yaml-utils.js"));
   assert.equal(parseSemanticYaml("metrics:\n  - code: amount").metrics[0].domain, undefined);
 });
+
+for (const [status, code] of [[403, "TENANT_SUSPENDED"], [404, "TENANT_NOT_FOUND"], [403, "DELEGATION_REVOKED"]]) {
+  for (const oldFirst of [true, false]) {
+    it(`late ${code} from A cannot revoke B when A returns ${oldFirst ? "first" : "last"}`, async (t) => {
+      const { app } = await mount(t);
+      const next = { ...tenant, id: "B" };
+      const profile = (id) => Response.json({ ...admin, acting_tenant_id: id });
+      fetch.mock.mockImplementation(async () => profile(tenant.id));
+      await act(async () => { await app().switchActiveTenant(tenant); });
+      const old = Promise.withResolvers();
+      const target = Promise.withResolvers();
+      const requests = [];
+      // Deliberately deliver the old response even if its signal was cancelled.
+      fetch.mock.mockImplementation(async (_, { headers }) => {
+        const id = headers.get("X-Tenant-Id");
+        requests.push(id);
+        if (!id) return Response.json(admin);
+        return id === tenant.id ? old.promise : target.promise;
+      });
+      window.dispatchEvent(new Event("focus"));
+      const switching = app().switchActiveTenant(next);
+      const invalidate = () => act(async () => old.resolve(Response.json({ code }, { status })));
+      if (oldFirst) await invalidate();
+      await act(async () => {
+        target.resolve(profile(next.id));
+        await switching;
+      });
+      if (!oldFirst) await invalidate();
+      assert.deepEqual(requests, [tenant.id, next.id]);
+      assert.equal(client.getActiveTenantId(), next.id);
+      assert.deepEqual(app().activeTenant, next);
+      assert.deepEqual(readDelegation(admin), next);
+    });
+  }
+}
+
+it("changing accounts and signing out immediately clear queued toasts", async (t) => {
+  const { app, tree } = await mount(t);
+  for (const user of [{ id: "other", roles: ["viewer"] }, null]) {
+    await act(async () => app().toast("旧租户提示"));
+    assert.match(JSON.stringify(tree.toJSON()), /旧租户提示/);
+    await act(async () => app().switchUser(user));
+    assert.doesNotMatch(JSON.stringify(tree.toJSON()), /旧租户提示/);
+  }
+});
+
+const { DimensionDialog } = component("semantic/dimensions.js");
+function button(tree, text) {
+  const result = tree.root.findAllByType("button").find((node) =>
+    node.children.some((child) => typeof child === "string" && child.includes(text)));
+  assert.ok(result, `missing button ${text}`);
+  return result;
+}
+
+async function mountWorkspace(t) {
+  const second = { id: "d2", code: "B", name: "域 B" };
+  t.mock.method(client.api, "getSemanticDomains", async () => [{ ...domains[0] }, { ...second }]);
+  t.mock.method(client.api, "getSemanticWorkspace", async () => ({
+    rules: [], metrics: [], dimensions: [], goldenSqls: [],
+  }));
+  t.mock.method(client.api, "getMetricDatasets", async () => [
+    { id: "ds", name: "数据集", source_table: "orders", columns_json: [] },
+  ]);
+  const { tree } = await mount(t, h(SemanticLayer));
+  await act(async () => tree.root.findAllByProps({ role: "tab" })[1].props.onClick());
+  return {
+    tree,
+    click: (label) => act(async () => button(tree, label).props.onClick()),
+    switchDomain: () => act(async () =>
+      tree.root.findAllByType("select")[0].props.onChange({ target: { value: "B" } })),
+  };
+}
+
+it("same-domain save and sample preserves the dimension draft, errors and samples until domain changes", async (t) => {
+  const { tree, click, switchDomain } = await mountWorkspace(t);
+  const save = t.mock.method(client.api, "saveDimension", async () => ({ id: "saved" }));
+  t.mock.method(client.api, "syncDimension", async () => ({ sample: ["自提"], truncated: false }));
+  await click("新建维度");
+  const editor = tree.root.findByType(DimensionDialog);
+  const fields = editor.findAllByType("input");
+  await act(async () => {
+    for (const [index, value] of ["渠道草稿", "channel", "channel_col"].entries()) {
+      fields[index].props.onChange({ target: { value } });
+    }
+  });
+  await click("从表采样");
+  assert.equal(tree.root.findByType(DimensionDialog), editor);
+  assert.equal(client.api.getSemanticWorkspace.mock.callCount(), 2);
+  assert.match(JSON.stringify(tree.toJSON()), /自提/);
+  await click("确认追加");
+  save.mock.mockImplementation(async () => { throw new client.ApiError(403, "denied"); });
+  await click("保存维度");
+  await click("刷新语义索引");
+  assert.equal(tree.root.findByType(DimensionDialog), editor);
+  assert.equal(editor.findAllByType("input")[0].props.value, "渠道草稿");
+  assert.equal(editor.findByProps({ placeholder: "存储值" }).props.value, "自提");
+  assert.match(editor.findByProps({ role: "alert" }).children.join(""), /无权/);
+  await switchDomain();
+  assert.equal(tree.root.findAllByType(DimensionDialog).length, 0);
+});
+
+it("closing YAML import before switching domains discards the late A import callback", async (t) => {
+  const { tree, click, switchDomain } = await mountWorkspace(t);
+  const pending = Promise.withResolvers();
+  t.mock.method(client.api, "exportSemanticYaml", async () => ({ yaml_content: "metrics: []" }));
+  const importer = t.mock.method(client.api, "importSemanticYaml", () => pending.promise);
+  await click("YAML 导入");
+  await click("导入 YAML 配置");
+  await act(async () => tree.root.findByType("textarea").props.onChange({ target: { value: "metrics: []" } }));
+  await click("解析并预览变更");
+  await click("确认合并并生效");
+  assert.equal(importer.mock.callCount(), 1);
+  await act(async () => tree.root.findByType(YamlModal).findByType(dialog.Dialog).props.onOpenChange(false));
+  await switchDomain();
+  await click("新建维度");
+  await act(async () => pending.resolve({ domain_code: domains[0].code, created: {}, updated: {} }));
+  assert.equal(tree.root.findByType(DimensionDialog).props.domain.code, "B");
+  assert.equal(client.api.getSemanticWorkspace.mock.callCount(), 2);
+  assert.doesNotMatch(JSON.stringify(tree.toJSON()), /已导入域/);
+});

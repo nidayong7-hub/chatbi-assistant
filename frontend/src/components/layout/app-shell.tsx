@@ -26,7 +26,7 @@ import {
   GlobalMetricDetailSheet,
   MetricQuickPopover,
 } from "@/components/shared/metric-quick-popover";
-import { USE_MOCK } from "@/lib/api";
+import { getSessionEpoch, USE_MOCK } from "@/lib/api";
 import { isSuperAdminUser } from "@/lib/authz";
 import {
   canAccessRoute,
@@ -206,12 +206,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       ) {
                         router.replace(pathname);
                       }
-                      await switchActiveTenant({
-                        id: next.id,
-                        code: next.code,
-                        name: next.name,
-                      });
-                      toast(`已切换当前操作租户：${next.name} (${next.code})`);
+                      const epoch = getSessionEpoch();
+                      try {
+                        const profile = await switchActiveTenant(next);
+                        if (profile) toast(`已切换当前操作租户：${next.name} (${next.code})`);
+                      } catch {
+                        if (epoch === getSessionEpoch()) {
+                          toast(`切换至「${next.name}」失败，请检查租户状态和管理权限后重试。`);
+                        }
+                      }
                     }
                   }}
                   className="max-w-[160px] cursor-pointer truncate bg-transparent text-[12px] font-semibold outline-none"

@@ -475,10 +475,17 @@ export interface TraceSpanRetrievalChannel {
 }
 
 export interface TraceSpanTwoStageCandidate {
+  datasetId?: string;
   tableRef: string;
   displayName: string;
   isModeled: boolean;
   score: number;
+  keywordScore?: number;
+  fuzzyScore?: number;
+  vectorScore?: number;
+  fusedScore?: number;
+  tableRole?: string;
+  matchReason?: string;
   coverageRatio: number;
   coveredTerms: string[];
   missingTerms: string[];
@@ -487,6 +494,16 @@ export interface TraceSpanTwoStageCandidate {
 }
 
 export interface TraceSpanTwoStageSummary {
+  arbitrationLevel?: number;
+  arbitrationRule?: string;
+  arbitrationReason?: string;
+  modeledFallback?: boolean;
+  strongBypass?: {
+    type: string;
+    matchReason: string;
+    datasetId?: string;
+    score?: number;
+  }[];
   catalogAvailable: boolean;
   coreTerms: string[];
   preferredRoute: string;
@@ -555,6 +572,7 @@ export interface TraceSpanCandidateScore {
 }
 
 export interface TraceSpanSelectionMeta {
+  twoStageSummary?: TraceSpanTwoStageSummary | null;
   branch: string;
   selectedDataset?: {
     id?: string;

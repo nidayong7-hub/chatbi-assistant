@@ -63,6 +63,14 @@ const CHANNEL_STATUS_CLS: Record<string, string> = {
   error: "border-rose-300 bg-rose-50 text-rose-800",
 };
 
+const MATCH_REASONS: Record<string, string> = {
+  core_name: "核心词匹配表名或别名",
+  core_metadata: "核心词匹配表或字段说明",
+  certified_name: "已认证指标名称",
+  certified_synonym: "已认证指标同义词",
+  verified_question: "已验证标准问答",
+};
+
 function TwoStageSummaryPanel({
   summary,
 }: {
@@ -76,7 +84,7 @@ function TwoStageSummaryPanel({
           {summary.catalogAvailable ? "目录已启用" : "目录为空（回退旧路径）"}
         </span>
         <span className="rounded border border-indigo-200 bg-white px-1.5 py-[0.5px] font-mono text-[10px]">
-          route={summary.preferredRoute}
+          目录建议 · {summary.preferredRoute}
         </span>
         {summary.coreTerms.length > 0 && (
           <span className="text-sky-800">
@@ -84,6 +92,31 @@ function TwoStageSummaryPanel({
           </span>
         )}
       </div>
+      {summary.strongBypass && (
+        <div className="mt-1.5 flex flex-wrap gap-2">
+          <strong>强语义旁路</strong>
+          {summary.strongBypass.length === 0 ? "无命中" : summary.strongBypass.map((h, i) => {
+            const target = h.datasetId && summary.stage1Candidates.find(
+              (candidate) => candidate.datasetId === h.datasetId
+            )?.displayName;
+            return (
+              <span key={i}>
+                {MATCH_REASONS[h.matchReason] ?? h.type} {h.score?.toFixed(2)}
+                {target && ` · ${target}`}
+              </span>
+            );
+          })}
+        </div>
+      )}
+      {summary.arbitrationLevel !== undefined && (
+        <div className="mt-1.5 space-y-1 border-t border-sky-200 pt-1.5">
+          <strong>第 {summary.arbitrationLevel} 级仲裁 · {summary.arbitrationRule}</strong>
+          <p>{summary.arbitrationReason}</p>
+          {summary.modeledFallback !== undefined && (
+            <p>已建模表受控兜底 · {summary.modeledFallback ? "已进入" : "未进入"}</p>
+          )}
+        </div>
+      )}
       {summary.stage1Candidates.length > 0 && (
         <div className="mt-1.5 space-y-1">
           {summary.stage1Candidates.slice(0, 6).map((c, idx) => (
@@ -103,7 +136,15 @@ function TwoStageSummaryPanel({
               </span>
               <strong className="text-cb-text">{c.displayName}</strong>
               <span className="text-cb-text-3">({c.tableRef})</span>
-              <span className="text-sky-700">score={c.score.toFixed(2)}</span>
+              {c.tableRole && <span>{c.tableRole === "bridge" ? "关系表" : "实体表"}</span>}
+              <span className="font-bold text-sky-700">综合分 {c.score.toFixed(2)}</span>
+              {c.keywordScore !== undefined && <span>关键词 {c.keywordScore.toFixed(2)}</span>}
+              {c.fuzzyScore !== undefined && <span>模糊 {c.fuzzyScore.toFixed(2)}</span>}
+              {c.vectorScore !== undefined && <span>向量 {c.vectorScore.toFixed(2)}</span>}
+              {c.fusedScore !== undefined && <span>融合 {c.fusedScore.toFixed(2)}</span>}
+              {c.matchReason && c.matchReason !== "none" && (
+                <span>{MATCH_REASONS[c.matchReason] ?? c.matchReason}</span>
+              )}
               <span className="text-indigo-700">
                 覆盖={(c.coverageRatio * 100).toFixed(0)}%
               </span>
@@ -227,6 +268,7 @@ function SelectionDecisionPanel({ meta }: { meta: TraceSpanSelectionMeta }) {
         <span className="text-sky-700">· 评估候选 {meta.candidateCount} 张</span>
       </div>
 
+      {meta.twoStageSummary && <TwoStageSummaryPanel summary={meta.twoStageSummary} />}
       {meta.clarificationReason && (
         <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-[11.5px] font-medium text-amber-900">
           ⚠ 触发澄清/降级原因：{meta.clarificationReason}
@@ -328,7 +370,7 @@ function SelectionDecisionPanel({ meta }: { meta: TraceSpanSelectionMeta }) {
       {meta.candidates.length > 0 && (
         <div className="space-y-2">
           <div className="text-[11.5px] font-bold text-cb-text-2">
-            候选表分项评分与依据（缺失证据记 0，不虚增分数）
+            第二级语义证据评分（缺失证据记 0）
           </div>
           {meta.candidates.map((c, idx) => {
             const isSelected = c.status === "selected";
@@ -365,7 +407,7 @@ function SelectionDecisionPanel({ meta }: { meta: TraceSpanSelectionMeta }) {
                     </span>
                   </div>
                   <span className="tabular font-mono text-[12px] font-bold text-slate-800">
-                    总分 {c.totalScore.toFixed(3)}
+                    语义总分 {c.totalScore.toFixed(3)}
                   </span>
                 </div>
 

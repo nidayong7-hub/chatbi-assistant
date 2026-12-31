@@ -56,6 +56,7 @@ from app.modules.nl2sql.entities import (
     resolve_entities,
 )
 from app.modules.nl2sql.execution import execute_inputs, guard_inputs
+from app.modules.nl2sql.modeled_fallback import modeled_schema
 from app.modules.nl2sql.policy_loader import (
     ResolvedDatasetBundle,
     resolve_dataset_bundle,
@@ -68,6 +69,7 @@ from app.modules.nl2sql.prompts import (
     build_track1_spec_messages,
     build_track2_sql_messages,
 )
+from app.modules.nl2sql.strong_assets import recall_strong_assets
 from app.modules.nl2sql.summarizer import generate_local_summary, recommend_chart_spec
 from app.modules.nl2sql.switch import alternatives
 from app.modules.nl2sql.table_catalog_retrieval import (
@@ -993,10 +995,30 @@ class NL2SQLOrchestrator:
             core_terms = extract_core_business_terms(rewritten_question)
             stage1_res = Stage1CatalogResult(core_terms=core_terms)
             explicit_scope = bool(anchored_table or dataset_ref or dataset_id is not None)
+            bypass: list[SemanticSearchHit] = []
+            residual_terms: list[str] = []
             if not explicit_scope:
+                bypass = await recall_strong_assets(
+                    self._session,
+                    question=rewritten_question,
+                    user_ctx=user_ctx,
+                    domain=domain_obj,
+                    allowed_datasource_ids=allowed_ds_ids,
+                )
+                # Separate an explicit entity from its measure ("任务的办结率").
+                if bypass and bypass[0].entity_type == "metric":
+                    residual = (
+                        re.sub(r"\s+", "", rewritten_question)
+                        .casefold()
+                        .replace(bypass[0].metadata["matched_label"], " ")
+                    )
+                    residual_terms = extract_core_business_terms(residual)
+                    core_terms = residual_terms or core_terms
+                scope_no_egress |= any(h.no_egress for h in bypass)
                 stage1_res = await run_stage1_catalog_retrieval(
                     self._session,
                     question=rewritten_question,
+                    entity_terms=core_terms,
                     tenant_id=user_ctx.effective_tenant_id,
                     domain_obj=domain_obj,
                     allowed_dataset_ids=set(user_ctx.scopes)
@@ -1010,6 +1032,7 @@ class NL2SQLOrchestrator:
                     query_no_egress=scope_no_egress,
                 )
 
+            scope_no_egress |= any(e.no_egress for e in stage1_res.entries_by_dataset_id.values())
             stage2_allowed_dataset_ids = (
                 set(user_ctx.scopes) if user_ctx.scopes is not None else None
             )
@@ -1054,7 +1077,6 @@ class NL2SQLOrchestrator:
                         "reranked_count": 0,
                         "final_hits": 0,
                     },
-                    two_stage_retrieval=stage1_res.to_trace_dict(),
                 )
             else:
                 search_resp = await hybrid_search(
@@ -1072,9 +1094,13 @@ class NL2SQLOrchestrator:
                     query_no_egress=scope_no_egress,
                     core_terms=core_terms,
                 )
-                if stage1_res.catalog_available:
-                    search_resp.two_stage_retrieval = stage1_res.to_trace_dict()
-            hits = search_resp.hits
+            if stage1_res.preferred_route == "unmodeled_cold_start" and residual_terms:
+                bypass = []
+            bypass_ids = {(h.entity_type, h.id) for h in bypass}
+            hits = [
+                *bypass,
+                *(h for h in search_resp.hits if (h.entity_type, h.id) not in bypass_ids),
+            ]
             metric_hits = [h for h in hits if h.entity_type == "metric"]
             dim_hits = [h for h in hits if h.entity_type == "dimension"]
             rule_hits = [h for h in hits if h.entity_type == "business_rule"]
@@ -1090,6 +1116,9 @@ class NL2SQLOrchestrator:
                     datasource_id=datasource_id,
                     allowed_datasource_ids=allowed_ds_ids,
                 )
+
+            if stage1_res.scoped_dataset_ids is not None:
+                open_entity_ds_ids.intersection_update(stage1_res.scoped_dataset_ids)
 
             selector_llm_records: list[tuple[GatewayResult, int]] = []
             selector_enabled = (
@@ -1167,7 +1196,8 @@ class NL2SQLOrchestrator:
                 return sel_out, None, None
 
             if (
-                stage1_res.catalog_available
+                not bypass
+                and stage1_res.catalog_available
                 and stage1_res.preferred_route == "unmodeled_cold_start"
                 and allow_unmodeled_fallback
             ):
@@ -1180,9 +1210,14 @@ class NL2SQLOrchestrator:
                     gated_out_candidates=stage1_res.gated_out_modeled,
                     unmodeled_matches=stage1_res.unmodeled_matches,
                 )
-            elif stage1_res.catalog_available and stage1_res.preferred_route in (
-                "unmodeled_cold_start",
-                "clarify_scope",
+            elif (
+                not bypass
+                and stage1_res.catalog_available
+                and stage1_res.preferred_route
+                in (
+                    "unmodeled_cold_start",
+                    "clarify_scope",
+                )
             ):
                 modeled_labels = [
                     f"{c['display_name']}({c.get('dataset_code') or c['table_name']})"
@@ -1217,9 +1252,7 @@ class NL2SQLOrchestrator:
                             "为避免误查无关表，请确认要查询的范围："
                         ),
                         options=clar_opts,
-                    )
-                    if clar_opts
-                    else None,
+                    ),
                     clarification_reason=(
                         f"表目录两级门控阻止误选（未覆盖核心业务词: {missing_text}）"
                     ),
@@ -1250,7 +1283,10 @@ class NL2SQLOrchestrator:
                     clarification_selected=clarification_selected,
                     ds_filter_stats=ds_filter_stats,
                     llm_assist_enabled=bool(
-                        selector_enabled and self._llm is not None and self._llm_configured
+                        not scope_no_egress
+                        and selector_enabled
+                        and self._llm is not None
+                        and self._llm_configured
                     ),
                     llm_assist_margin=selector_margin,
                     llm_assist_min_score=selector_min_score,
@@ -1261,10 +1297,31 @@ class NL2SQLOrchestrator:
                     else None,
                     reliable_vector_threshold=eff_reliable_vec,
                     core_terms=core_terms,
+                    conflict_margin=self._settings.table_arbitration_conflict_margin
+                    if self._settings
+                    else 0.10,
+                    catalog_rows=stage1_res.scoped_rows if stage1_res.catalog_available else None,
                     catalog_entries_by_ds_id=stage1_res.entries_by_dataset_id or None,
                     catalog_unmodeled_matches=stage1_res.unmodeled_matches or None,
                     allow_unmodeled_fallback=allow_unmodeled_fallback,
                 )
+            arbitration = selection.arbitration
+            fallback = bool(arbitration and arbitration.modeled_fallback)
+            bypass_summary = [
+                {
+                    "type": h.entity_type,
+                    "dataset_id": str(h.dataset_id),
+                    "match_reason": h.metadata["match_reason"],
+                    "score": h.score,
+                }
+                for h in bypass[:8]
+            ]
+            if stage1_res.catalog_available or bypass or arbitration:
+                search_resp.two_stage_retrieval = {
+                    **stage1_res.to_trace_dict(),
+                    "strong_bypass": bypass_summary,
+                    **(arbitration.trace() if arbitration else {}),
+                }
             bundle = selection.selected_bundle
             s2_dur = max(1, _offset() - s2_start)
 
@@ -1339,7 +1396,7 @@ class NL2SQLOrchestrator:
                     "datasource_id": str(datasource_id) if datasource_id else None,
                     "per_type_limits": dict(per_type_limits),
                     "open_entity_candidate_count": len(open_entity_ds_ids),
-                    "query_no_egress": bool(domain_obj and domain_obj.no_egress),
+                    "query_no_egress": scope_no_egress,
                 }
                 if include_dev
                 else None,
@@ -1477,6 +1534,13 @@ class NL2SQLOrchestrator:
             # Nested table selection decision & candidate breakdown span
             step_num += 1
             sel_trace = selection.to_trace_dict()
+            if search_resp.two_stage_retrieval:
+                sel_trace.update(
+                    strong_bypass=bypass_summary,
+                    catalog_available=stage1_res.catalog_available,
+                    preferred_route=stage1_res.preferred_route,
+                    stage1_candidates=stage1_res.candidates[:10],
+                )
             sel_step = await self._add_step(
                 trace.id,
                 parent_step_id=ret_step.id,
@@ -1588,6 +1652,35 @@ class NL2SQLOrchestrator:
                     "query_masked": trace.question[:500],
                 }
             clarification = selection.clarification
+            schema = None
+            if fallback and bundle:
+                bundle = await resolve_dataset_bundle(
+                    self._session,
+                    user_ctx=user_ctx,
+                    dataset_id=bundle.dataset.id,
+                    require_datasource_ready=True,
+                )
+                schema = await modeled_schema(
+                    self._session,
+                    bundle,
+                    user_ctx,
+                    stage1_res.entries_by_dataset_id.get(bundle.dataset.id),
+                )
+                if (
+                    not schema.allowed
+                    or not schema.safe(question)
+                    or scope_no_egress
+                    or bundle.no_egress
+                    or not bundle.dataset.allow_track2_sql
+                    or track_hint == "track1_spec"
+                    or not self._llm_configured
+                    or self._llm is None
+                    or literals
+                    or resolution.choices
+                ):
+                    clarification = ClarificationEvent(
+                        question="已定位到授权数据集，但当前权限或运行模式不支持依据字段生成查询。请补充已建模指标或调整查询范围。",
+                    )
             if bundle is None and clarification is None:
                 if track_hint == "track1_spec":
                     raise BadRequestError("未匹配已建模数据集。", code="DATASET_NOT_FOUND")
@@ -1652,6 +1745,8 @@ class NL2SQLOrchestrator:
                     clarification = cold_result
                 else:
                     bundle = cold_result
+            elif clarification is None and fallback:
+                clarification = resolution.card
             elif clarification is None:
                 clarification = resolution.card or _detect_clarification(
                     question=rewritten_question,
@@ -1683,7 +1778,7 @@ class NL2SQLOrchestrator:
 
             if bundle is None:
                 raise BadRequestError("未找到授权数据集。", code="DATASET_NOT_FOUND")
-            if not bundle.unmodeled:
+            if not bundle.unmodeled and not fallback:
                 bundle = await resolve_dataset_bundle(
                     self._session,
                     user_ctx=user_ctx,
@@ -1707,6 +1802,10 @@ class NL2SQLOrchestrator:
             trace.datasource_id = bundle.datasource.id
             trace.dialect = bundle.dialect
             track = "track1_spec" if resolution.choices else _initial_track(bundle, track_hint)
+            if fallback:
+                if bundle.no_egress or not bundle.dataset.allow_track2_sql:
+                    raise ForbiddenError("数据集不允许受控 SQL 生成", code="TRACK2_DISABLED")
+                track = "track2_sql"
             trace.track = track
             if bundle.unmodeled:
                 trace.caliber_badge = "unmodeled_sql"
@@ -1724,6 +1823,8 @@ class NL2SQLOrchestrator:
             restricted = {
                 rule.column_name.casefold() for rule in bundle.cls_rules if rule.action != "allow"
             }
+            if schema:
+                restricted.update(schema.restricted)
             rewritten_question = trace.question.strip()
             if history:
                 history = [
@@ -1744,6 +1845,7 @@ class NL2SQLOrchestrator:
             used_rewrite_llm = False
             if (
                 history
+                and not fallback
                 and self._llm is not None
                 and self._llm_configured
                 and not bundle.no_egress
@@ -2268,10 +2370,14 @@ class NL2SQLOrchestrator:
                     mode="track2",
                     question=rewritten_question,
                     dataset=bundle.dataset,
-                    metrics=bundle.metrics,
-                    dimensions=bundle.dimensions,
-                    rules=bundle.business_rules,
-                    golden_sqls=bundle.golden_sqls,
+                    metrics=[] if fallback else bundle.metrics,
+                    dimensions=[] if fallback else bundle.dimensions,
+                    rules=[
+                        r
+                        for r in bundle.business_rules
+                        if not schema or schema.safe(f"{r.title} {r.rule_text}")
+                    ],
+                    golden_sqls=[] if fallback else bundle.golden_sqls,
                     restricted_columns=restricted,
                     metric_hits=metric_hits,
                     dim_hits=dim_hits,
@@ -2279,6 +2385,8 @@ class NL2SQLOrchestrator:
                     golden_hits=golden_hits,
                     dialect=bundle.dialect,
                 )
+                if schema:
+                    schema.prepare_context(t2_ctx)
                 ctx_step_t0 = _offset()
                 step_num += 1
                 ctx_counts = t2_ctx.summary_counts
@@ -2329,6 +2437,7 @@ class NL2SQLOrchestrator:
                 step_num += 1
                 s3_start = _offset()
                 msgs = build_track2_sql_messages(
+                    table_comment=schema.comment if schema else "",
                     question=rewritten_question,
                     dataset=bundle.dataset,
                     dialect=bundle.dialect,
@@ -2354,10 +2463,15 @@ class NL2SQLOrchestrator:
                     request_id=req_id,
                 )
                 raw_sql = t2_out.sql.strip()
-                explanation = t2_out.explanation
+                explanation = (
+                    "已根据授权字段及业务规则生成受控查询。" if fallback else t2_out.explanation
+                )
                 plan_step = await self._enrich_llm_step(
                     gw_res, start_offset_ms=s3_start, parent_step_id=root_step.id
                 )
+                if fallback and plan_step:
+                    # Never persist untrusted SQL or model prose in schema-fallback spans.
+                    plan_step.output_payload_json = {"modeled_fallback": True}
                 yield _step_event(
                     step_id=plan_step.id if plan_step else uuid.uuid4(),
                     num=step_num,
@@ -2399,12 +2513,14 @@ class NL2SQLOrchestrator:
             def trace_sql(sql: str) -> str:
                 return "[已隐藏本地筛选条件]" if private_sql else sql
 
-            trace.generated_sql = trace_sql(raw_sql)
+            trace.generated_sql = None if fallback else trace_sql(raw_sql)
 
             # --------------------------------------------------------------
             # STAGE 4 & 5: Mandatory QueryGuardrail + Controlled Self-Repair
             # --------------------------------------------------------------
-            guard_cfg = bundle.build_guard_config()
+            guard_cfg = bundle.build_guard_config(
+                allowed_columns=schema.allowed if schema else None
+            )
             connector = self._connector_resolver(bundle.datasource)
             guarded_result = None
             qres: QueryResult | None = None
@@ -2413,6 +2529,7 @@ class NL2SQLOrchestrator:
             multi = compiled is not None and bool(compiled.inputs)
             if (
                 multi
+                or fallback
                 or private_sql
                 or resolution.choices
                 or (
@@ -2439,6 +2556,8 @@ class NL2SQLOrchestrator:
                             dataset_cfg=guard_cfg,
                             source_dialect=bundle.dialect,
                         )
+                    if fallback:
+                        trace.generated_sql = trace_sql(current_sql)
                     gr_dur = max(1, _offset() - gr_start)
                     gr_step = await self._add_step(
                         trace.id,
@@ -2510,7 +2629,7 @@ class NL2SQLOrchestrator:
                             start_offset_ms=gr_start,
                             duration_ms=gr_dur,
                             summary=f"Blocked: {gr_exc.reason_code}",
-                            before_sql=trace_sql(current_sql),
+                            before_sql=None if fallback else trace_sql(current_sql),
                             error_code=gr_exc.reason_code,
                             error_message="Query blocked by AST security guardrail",
                             attributes={"private_sql": private_sql},

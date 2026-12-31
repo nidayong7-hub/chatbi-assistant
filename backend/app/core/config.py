@@ -122,6 +122,7 @@ class Settings(BaseSettings):
     table_catalog_scoped_dataset_limit: int = Field(default=5, ge=1, le=15)
 
     # Bounded LLM-assisted table selection (only for complex, close-score compliant candidates)
+    table_arbitration_conflict_margin: float = Field(default=0.10, ge=0.0, le=1.0)
     table_selector_llm_enabled: bool = True
     table_selector_llm_margin: float = Field(default=0.10, ge=0.0, le=0.5)
     table_selector_llm_min_score: float = Field(default=0.15, ge=0.0, le=1.0)

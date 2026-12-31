@@ -188,6 +188,7 @@ def build_track1_spec_messages(
 def build_track2_sql_messages(
     *,
     question: str,
+    table_comment: str = "",
     dataset: Dataset,
     dialect: str,
     dimensions: list[Dimension] | None = None,
@@ -231,6 +232,7 @@ def build_track2_sql_messages(
     ctx = {
         "question": question,
         "table": table_ref,
+        "table_comment": table_comment,
         "dialect": dialect,
         "columns": pctx.columns,
         "dimensions": _dimension_context(pctx.dimensions, restricted_columns or set()),

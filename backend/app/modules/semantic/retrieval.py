@@ -1082,7 +1082,16 @@ async def hybrid_search(
                 _bump_stat(local_filter_stats, "unauthorized_domain")
                 continue
             ce_ds = datasets.get(ce.dataset_id) if ce.dataset_id else None
-            if ce.is_modeled and (ce_ds is None or not ce_ds.is_active):
+            if ce.is_modeled != (ce.dataset_id is not None):
+                continue
+            if ce.is_modeled and (
+                ce_ds is None
+                or not _allowed_dataset(ce_ds)
+                or ce_ds.datasource_id != ce.datasource_id
+                or ce_ds.domain_id != ce.domain_id
+                or ce_ds.source_table != ce.table_name
+                or (ce_ds.source_schema and ce_ds.source_schema != ce.schema_name)
+            ):
                 _bump_stat(local_filter_stats, "inactive_dataset")
                 continue
             if allowed_dataset_ids is not None and ce.dataset_id not in allowed_dataset_ids:

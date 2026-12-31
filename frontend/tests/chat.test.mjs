@@ -71,3 +71,40 @@ for (const [frame, code] of [
     assert.equal(events.at(-1).code, code);
   });
 }
+
+it("normalizes both arbitration spans, legacy traces and business-only views", () => {
+  const { normalizeAuditTraceDetail } = require(path.join(dist, "api.js"));
+  const summary = {
+    catalog_available: true, preferred_route: "modeled", core_terms: ["任务"],
+    arbitration_level: 3, arbitration_rule: "entity_priority",
+    arbitration_reason: "主表优先", modeled_fallback: true,
+    strong_bypass: [null, { type: "metric", dataset_id: "task", match_reason: "certified_synonym", score: 0.96 }],
+    stage1_candidates: [{
+      dataset_id: "task", table_ref: "public.entity_task", display_name: "任务主表", score: 0.94,
+      coverage_ratio: 1, keyword_score: 0, fuzzy_score: 0.1, vector_score: 0.2,
+      fused_score: 0.15, match_reason: "core_name", table_role: "entity",
+    }],
+  };
+  const raw = {
+    trace: { id: "demo", track: "track2_sql", execution_status: "completed" },
+    steps: [
+      { span_kind: "RETRIEVER", output_payload: { two_stage_retrieval: summary } },
+      { stage: "table_selection", output_payload: { branch: "modeled_fallback", ...summary } },
+      { span_kind: "RETRIEVER", output_payload: { two_stage_retrieval: { stage1_candidates: [{ score: 0 }] } } },
+      { stage: "table_selection", output_payload: { branch: "scored_selection" } },
+    ],
+  };
+  const spans = normalizeAuditTraceDetail(raw, { includeDevFields: true }).spans;
+  const detail = spans[0].retrieverMeta.twoStageSummary;
+  assert.deepEqual(detail, spans[1].selectionMeta.twoStageSummary);
+  assert.equal(detail.arbitrationLevel, 3);
+  assert.equal(detail.modeledFallback, true);
+  assert.equal(detail.strongBypass[0].matchReason, "certified_synonym");
+  assert.equal(detail.strongBypass[0].datasetId, detail.stage1Candidates[0].datasetId);
+  assert.equal(detail.stage1Candidates[0].keywordScore, 0);
+  assert.equal(detail.stage1Candidates[0].fusedScore, 0.15);
+  assert.equal(detail.stage1Candidates[0].tableRole, "entity");
+  assert.equal(spans[2].retrieverMeta.twoStageSummary.stage1Candidates[0].vectorScore, undefined);
+  assert.equal(spans[3].selectionMeta.twoStageSummary, null);
+  assert.ok(!JSON.stringify(normalizeAuditTraceDetail(raw)).includes("entity_task"));
+});

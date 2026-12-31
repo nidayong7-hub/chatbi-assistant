@@ -290,7 +290,11 @@ async def resolve_dataset_bundle(
     metrics = list(
         (
             await session.execute(
-                select(Metric).where(Metric.dataset_id == dataset.id, Metric.is_active.is_(True))
+                select(Metric).where(
+                    Metric.tenant_id == tenant_id,
+                    Metric.dataset_id == dataset.id,
+                    Metric.is_active.is_(True),
+                )
             )
         )
         .scalars()
@@ -300,6 +304,7 @@ async def resolve_dataset_bundle(
         (
             await session.execute(
                 select(SemanticDimension).where(
+                    SemanticDimension.tenant_id == tenant_id,
                     SemanticDimension.dataset_id == dataset.id,
                     SemanticDimension.is_active.is_(True),
                 )
@@ -313,6 +318,7 @@ async def resolve_dataset_bundle(
             await session.execute(
                 select(BusinessRule)
                 .where(
+                    BusinessRule.tenant_id == tenant_id,
                     BusinessRule.domain_id == domain.id,
                     BusinessRule.is_active.is_(True),
                     or_(
@@ -330,6 +336,7 @@ async def resolve_dataset_bundle(
         (
             await session.execute(
                 select(GoldenSQL).where(
+                    GoldenSQL.tenant_id == tenant_id,
                     GoldenSQL.dataset_id == dataset.id,
                     GoldenSQL.is_verified.is_(True),
                 )

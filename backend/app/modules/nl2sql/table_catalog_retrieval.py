@@ -93,6 +93,7 @@ _CORE_STOPWORDS: frozenset[str] = frozenset(
         "变化",
         "对比",
         "分析",
+        "状态",
         "地市",
         "城市",
         "地区",
@@ -294,10 +295,6 @@ def build_catalog_entry_corpus(
     entry: TableCatalogEntry,
     *,
     dataset: Dataset | None = None,
-    metrics: list[Metric] | None = None,
-    dimensions: list[Dimension] | None = None,
-    rules: list[BusinessRule] | None = None,
-    goldens: list[GoldenSQL] | None = None,
 ) -> str:
     """Assemble safe searchable metadata corpus for core business term coverage checks."""
     parts: list[str] = [
@@ -320,18 +317,6 @@ def build_catalog_entry_corpus(
                 if isinstance(col, dict):
                     parts.append(str(col.get("name") or ""))
                     parts.append(str(col.get("comment") or col.get("description") or ""))
-    for m in metrics or []:
-        if m.is_active:
-            parts.extend([m.code, m.name, m.description, *(m.synonyms_json or [])])
-    for d in dimensions or []:
-        if d.is_active:
-            parts.extend([d.code, d.name, d.description, *(d.synonyms_json or [])])
-    for r in rules or []:
-        if r.is_active:
-            parts.extend([r.code or "", r.title, *(r.triggers_json or [])])
-    for g in goldens or []:
-        if g.is_verified:
-            parts.extend([g.code or "", g.question, *(g.variants_json or [])])
     return "\n".join(p for p in parts if p)
 
 
@@ -371,6 +356,7 @@ class Stage1CatalogResult:
 
     catalog_available: bool = False
     core_terms: list[str] = field(default_factory=list)
+    scoped_rows: dict[uuid.UUID, dict[str, Any]] = field(default_factory=dict)
     catalog_hits: list[SemanticSearchHit] = field(default_factory=list)
     candidates: list[dict[str, Any]] = field(default_factory=list)
     scoped_dataset_ids: set[uuid.UUID] | None = None
@@ -416,10 +402,11 @@ async def run_stage1_catalog_retrieval(
     settings: Settings | None = None,
     embedding_provider: EmbeddingProvider | None = None,
     query_no_egress: bool = False,
+    entity_terms: list[str] | None = None,
 ) -> Stage1CatalogResult:
     """Stage 1: Three-channel RRF recall over table_catalog_entries + core-term coverage gate."""
     cfg = settings or get_settings()
-    core_terms = extract_core_business_terms(question)
+    core_terms = entity_terms if entity_terms is not None else extract_core_business_terms(question)
     res = Stage1CatalogResult(core_terms=core_terms)
 
     # Check if catalog has any active entries within the caller's authorized tenant & scope
@@ -435,6 +422,8 @@ async def run_stage1_catalog_retrieval(
     else:
         return res
     if domain_obj is not None:
+        if allowed_domain_ids is not None and domain_obj.id not in allowed_domain_ids:
+            return res
         cat_stmt = cat_stmt.where(TableCatalogEntry.domain_id == domain_obj.id)
     elif allowed_domain_ids is not None:
         if not allowed_domain_ids:
@@ -448,44 +437,34 @@ async def run_stage1_catalog_retrieval(
     # Cross-check live Dataset status so deactivated datasets never leak between syncs
     ds_ids = {e.dataset_id for e in all_entries if e.dataset_id is not None}
     datasets_map: dict[uuid.UUID, Dataset] = {}
-    metrics_by_ds: dict[uuid.UUID, list[Metric]] = {}
-    dims_by_ds: dict[uuid.UUID, list[Dimension]] = {}
-    rules_by_ds: dict[uuid.UUID, list[BusinessRule]] = {}
-    goldens_by_ds: dict[uuid.UUID, list[GoldenSQL]] = {}
     if ds_ids:
-        ds_q = select(Dataset).where(Dataset.id.in_(ds_ids))
-        m_q = select(Metric).where(Metric.dataset_id.in_(ds_ids), Metric.is_active.is_(True))
-        d_q = select(Dimension).where(
-            Dimension.dataset_id.in_(ds_ids), Dimension.is_active.is_(True)
-        )
-        r_q = select(BusinessRule).where(
-            BusinessRule.dataset_id.in_(ds_ids), BusinessRule.is_active.is_(True)
-        )
-        g_q = select(GoldenSQL).where(
-            GoldenSQL.dataset_id.in_(ds_ids), GoldenSQL.is_verified.is_(True)
+        ds_q = (
+            select(Dataset)
+            .join(Domain, Domain.id == Dataset.domain_id)
+            .where(
+                Dataset.id.in_(ds_ids),
+                Dataset.is_active.is_(True),
+                Domain.is_active.is_(True),
+                Domain.tenant_id == Dataset.tenant_id,
+            )
         )
         if tenant_id is not None:
             ds_q = ds_q.where(Dataset.tenant_id == tenant_id)
-            m_q = m_q.where(Metric.tenant_id == tenant_id)
-            d_q = d_q.where(Dimension.tenant_id == tenant_id)
-            r_q = r_q.where(BusinessRule.tenant_id == tenant_id)
-            g_q = g_q.where(GoldenSQL.tenant_id == tenant_id)
-        datasets_map = {d.id: d for d in (await session.execute(ds_q)).scalars().all()}
-        for m in (await session.execute(m_q)).scalars():
-            metrics_by_ds.setdefault(m.dataset_id, []).append(m)
-        for dim in (await session.execute(d_q)).scalars():
-            dims_by_ds.setdefault(dim.dataset_id, []).append(dim)
-        for r in (await session.execute(r_q)).scalars():
-            if r.dataset_id is not None:
-                rules_by_ds.setdefault(r.dataset_id, []).append(r)
-        for g in (await session.execute(g_q)).scalars():
-            goldens_by_ds.setdefault(g.dataset_id, []).append(g)
+        datasets_map = {d.id: d for d in (await session.execute(ds_q)).scalars()}
 
     eligible_entries: list[TableCatalogEntry] = []
     for e in all_entries:
+        if e.is_modeled != (e.dataset_id is not None):
+            continue
         if e.is_modeled:
             ds_obj = datasets_map.get(e.dataset_id) if e.dataset_id else None
-            if ds_obj is None or not ds_obj.is_active:
+            if (
+                ds_obj is None
+                or ds_obj.domain_id != e.domain_id
+                or ds_obj.datasource_id != e.datasource_id
+                or ds_obj.source_table != e.table_name
+                or (ds_obj.source_schema and ds_obj.source_schema != e.schema_name)
+            ):
                 continue
             res.entries_by_dataset_id[ds_obj.id] = e
         eligible_entries.append(e)
@@ -525,14 +504,8 @@ async def run_stage1_catalog_retrieval(
     for e in eligible_entries:
         h = hit_by_id.get(e.id)
         ds_obj = datasets_map.get(e.dataset_id) if (e.is_modeled and e.dataset_id) else None
-        corpus = build_catalog_entry_corpus(
-            e,
-            dataset=ds_obj,
-            metrics=metrics_by_ds.get(ds_obj.id) if ds_obj else None,
-            dimensions=dims_by_ds.get(ds_obj.id) if ds_obj else None,
-            rules=rules_by_ds.get(ds_obj.id) if ds_obj else None,
-            goldens=goldens_by_ds.get(ds_obj.id) if ds_obj else None,
-        )
+        # Asset text must not confer entity coverage on an unrelated table.
+        corpus = build_catalog_entry_corpus(e, dataset=ds_obj)
         covered, missing, cov_ratio = check_core_term_coverage(core_terms, corpus)
         # Also evaluate direct lexical score on table name/comment/business_description/aliases
         # so unmodeled tables with exact term match are never missed even if vector was low.
@@ -548,10 +521,37 @@ async def run_stage1_catalog_retrieval(
         )
         hit_score = h.score if h is not None else direct_kw
         ch_scores = (h.metadata.get("channel_scores") or {}) if h is not None else {}
-        kw_s = float(ch_scores.get("keyword") or direct_kw)
+        kw_s = float(ch_scores.get("keyword", direct_kw))
         fz_s = float(ch_scores.get("fuzzy") or 0.0)
         vec_s = float(ch_scores.get("vector") or 0.0)
         has_high_conf = kw_s >= 0.40 or fz_s >= 0.45 or vec_s >= reliable_vec_thr
+
+        labels = [e.display_name, e.table_name, e.table_comment, *(e.aliases_json or [])]
+        if ds_obj:
+            labels.append(ds_obj.name)
+        role = (
+            "bridge"
+            if re.search(
+                r"(?:^|[ _])(?:rel|relation|bridge|map|xref)_|关系表|关联表|桥表|映射表",
+                " ".join(labels),
+                re.I,
+            )
+            else "entity"
+        )
+        # Keep the RRF score intact. Empty queries have vacuous coverage, never evidence.
+        quality = 0.0
+        for label in labels:
+            stem = re.sub(r"(?:主表|基础表|关系表|关联表|表)$", "", label.casefold())
+            matched = sum(len(t) for t in covered if t in stem)
+            quality = max(quality, min(1.0, matched / max(len(stem), 1)))
+        reason = str(h.metadata.get("match_reason") or "none") if h else direct_reason
+        score = hit_score
+        if not core_terms:
+            cov_ratio = 0.0
+        if covered:
+            reliable = 0.0 if h and h.metadata.get("weak_vector_only") else hit_score
+            score = 0.72 * cov_ratio + 0.22 * quality + 0.06 * reliable
+            reason = "core_name" if quality else "core_metadata"
 
         qualified = f"{e.schema_name}.{e.table_name}" if e.schema_name else e.table_name
         row_info: dict[str, Any] = {
@@ -563,23 +563,26 @@ async def run_stage1_catalog_retrieval(
             "dataset_id": str(e.dataset_id) if e.dataset_id else None,
             "dataset_code": ds_obj.code if ds_obj else None,
             "display_name": e.display_name or e.table_name,
-            "table_comment": e.table_comment,
+            "table_role": role,
+            "name_quality": round(quality, 4),
+            "keyword_score": round(kw_s, 4),
+            "fuzzy_score": round(fz_s, 4),
+            "vector_score": round(vec_s, 4),
+            "fused_score": round(hit_score, 4),
             "is_modeled": e.is_modeled,
-            "score": round(hit_score, 4),
+            "score": round(score, 4),
             "channel_scores": {
                 "keyword": round(kw_s, 4),
                 "fuzzy": round(fz_s, 4),
                 "vector": round(vec_s, 4),
             },
-            "match_reason": (
-                str(h.metadata.get("match_reason")) if h is not None else direct_reason
-            ),
+            "match_reason": reason,
             "covered_terms": covered,
             "missing_terms": missing,
             "coverage_ratio": cov_ratio,
             "high_confidence_semantic": has_high_conf,
         }
-        if h is not None or cov_ratio > 0 or direct_kw >= 0.15:
+        if e.is_modeled or h is not None or cov_ratio > 0 or direct_kw >= 0.15:
             scored_rows.append(row_info)
 
     # Sort: highest coverage first, then modeled preference on equal coverage, then score
@@ -598,10 +601,10 @@ async def run_stage1_catalog_retrieval(
 
     passing_modeled: list[dict[str, Any]] = []
     for mr in modeled_rows:
-        if core_terms and float(mr["coverage_ratio"]) == 0.0 and not mr["high_confidence_semantic"]:
+        if core_terms and float(mr["coverage_ratio"]) == 0.0:
             mr["gated_out"] = True
             mr["gate_reason"] = (
-                f"核心业务词零覆盖（未覆盖: {', '.join(mr['missing_terms'])}）且缺乏高置信语义证据"
+                f"核心业务词零覆盖（未覆盖: {', '.join(mr['missing_terms'])}），须经精确资产绑定"
             )
             res.gated_out_modeled.append(mr)
         else:
@@ -618,17 +621,14 @@ async def run_stage1_catalog_retrieval(
 
     if passing_modeled and (not core_terms or best_modeled_cov >= best_unmodeled_cov):
         scoped_limit = cfg.table_catalog_scoped_dataset_limit
-        res.scoped_dataset_ids = {
-            uuid.UUID(str(r["dataset_id"]))
-            for r in passing_modeled[:scoped_limit]
-            if r.get("dataset_id")
-        }
+        res.scoped_rows = {uuid.UUID(r["dataset_id"]): r for r in passing_modeled[:scoped_limit]}
+        res.scoped_dataset_ids = set(res.scoped_rows)
         res.preferred_route = "modeled"
     elif covering_unmodeled:
         # Unmodeled physical table strictly out-covers modeled datasets
         res.scoped_dataset_ids = set()
         res.preferred_route = "unmodeled_cold_start"
-    elif res.gated_out_modeled:
+    elif res.gated_out_modeled or (core_terms and res.entries_by_dataset_id):
         # Modeled tables exist but none covers the core business terms
         res.scoped_dataset_ids = set()
         res.preferred_route = "clarify_scope"

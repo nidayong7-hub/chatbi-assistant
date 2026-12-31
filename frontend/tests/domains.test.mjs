@@ -24,7 +24,7 @@ it("LIVE only mounts the chat session after receiving real domains", () => {
     [{ loading: true }, /加载主题域/],
     [{ error: true }, /重试/],
     [{}, /暂无可用主题域.*联系管理员/],
-    [{ superAdmin: true }, /暂无可用主题域.*顶部租户切换器/],
+    [{ superAdmin: true }, /当前账号暂无业务域问数权限，请使用已授权的业务租户账号登录/],
   ]) {
     const html = view(props);
     assert.match(html, expected);
@@ -122,4 +122,145 @@ it("restore verifies the tenant with a request-scoped header before activating i
   await client.api.getMe(undefined, "refreshed", readDelegation(home).id);
   assert.deepEqual(headers, [null, tenant.id]);
   assert.equal(client.getActiveTenantId(), null);
+});
+
+// Exercise the real providers and component handlers without a browser or a database.
+const { act, create } = require("react-test-renderer");
+const component = (name) => require(path.join(dist, "../components", name));
+const { AppProvider, useApp } = component("providers/app-provider.js");
+const params = new URLSearchParams("tab=business_rules");
+const navigation = require("next/navigation");
+require.cache[require.resolve("next/navigation")].exports = {
+  ...navigation, useRouter: () => ({}), useSearchParams: () => params,
+};
+const dialog = component("ui/dialog-sheet.js");
+dialog.Dialog = function Dialog({ open, children }) { return open ? children : null; };
+dialog.DialogContent = dialog.DialogHeader = dialog.DialogTitle = function Content({ children }) { return children; };
+const { SemanticLayer } = component("semantic/semantic-layer.js");
+const { YamlModal } = component("semantic/yaml-modal.js");
+function Switch() { return null; }
+component("ui/switch.js").Switch = Switch;
+
+async function mount(t, child = null) {
+  storage(t);
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  globalThis.window = Object.assign(new EventTarget(), { setInterval, clearInterval });
+  globalThis.document = { hidden: false };
+  t.mock.method(client.api, "refreshSession", async () => ({ response: { access_token: "token" } }));
+  t.mock.method(client.api, "getPlatformTenants", async () => ({ items: [] }));
+  t.mock.method(globalThis, "fetch", async () => Response.json(admin));
+  let app, tree;
+  function Probe() {
+    app = useApp();
+    return app.user ? child : null;
+  }
+  t.after(async () => {
+    await act(async () => tree?.unmount());
+    delete globalThis.window;
+    delete globalThis.document;
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+  });
+  await act(async () => { tree = create(h(AppProvider, null, h(Probe))); });
+  return { tree, app: () => app };
+}
+
+it("focus refresh cannot supersede a switch, and a failed switch keeps the confirmed tenant", async (t) => {
+  const { app } = await mount(t);
+  const next = { ...tenant, id: "B" };
+  const profile = (id) => Response.json({ ...admin, acting_tenant_id: id, access_revision: id });
+  fetch.mock.mockImplementation(async () => profile(tenant.id));
+  await act(async () => { await app().switchActiveTenant(tenant); });
+  const poll = Promise.withResolvers();
+  const change = Promise.withResolvers();
+  fetch.mock.mockImplementation(async (_, { headers }) =>
+    headers.get("X-Tenant-Id") === "B" ? change.promise : poll.promise);
+  let switching;
+  await act(async () => {
+    window.dispatchEvent(new Event("focus"));
+    switching = app().switchActiveTenant(next);
+    window.dispatchEvent(new Event("focus"));
+    poll.resolve(profile("stale"));
+  });
+  assert.equal(client.getActiveTenantId(), tenant.id);
+  assert.deepEqual(readDelegation(admin), tenant);
+  await act(async () => { change.resolve(profile("B")); await switching; });
+  assert.equal(app().activeTenant.id, "B");
+  assert.equal(client.getActiveTenantId(), "B");
+  assert.deepEqual(readDelegation(admin), next);
+  fetch.mock.mockImplementation(async () => new Response("", { status: 403 }));
+  await assert.rejects(app().switchActiveTenant(tenant), { status: 403 });
+  assert.deepEqual(readDelegation(admin), next);
+  assert.equal(client.getActiveTenantId(), "B");
+  fetch.mock.mockImplementation(async (_, { headers }) => {
+    assert.equal(headers.has("X-Tenant-Id"), false);
+    return Response.json(admin);
+  });
+  await act(async () => { await app().switchActiveTenant(null); });
+  assert.equal(client.getActiveTenantId(), null);
+  assert.equal(readDelegation(admin), null);
+});
+
+it("business 403 preserves delegation, delegated profile 403 clears it and reloads home permissions", async (t) => {
+  const { app } = await mount(t);
+  fetch.mock.mockImplementation(async () => Response.json({ ...admin, acting_tenant_id: tenant.id }));
+  await act(async () => { await app().switchActiveTenant(tenant); });
+  fetch.mock.mockImplementation(async (_, { headers }) => headers.has("X-Tenant-Id")
+    ? new Response("", { status: 403 }) : Response.json({ ...admin, roles: ["viewer"] }));
+  await assert.rejects(client.api.getSemanticDomains(), { status: 403 });
+  assert.deepEqual(readDelegation(admin), tenant);
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  assert.equal(client.getActiveTenantId(), null);
+  assert.equal(readDelegation(admin), null);
+  assert.deepEqual(app().user.roles, ["viewer"]);
+  assert.equal(app().activeTenant.id, "home");
+});
+
+it("late managed tenant lists cannot populate a different account", async (t) => {
+  const { app } = await mount(t);
+  const list = Promise.withResolvers();
+  client.api.getPlatformTenants.mock.mockImplementation(() => list.promise);
+  const request = app().refreshManagedTenants();
+  await act(async () => app().switchUser({ id: "other", roles: ["viewer"] }));
+  await act(async () => { list.resolve({ items: [tenant] }); await request; });
+  assert.deepEqual(app().managedTenants, []);
+});
+
+it("changing workspace clears old rules, blocks stale handlers on failure and resets conflicts", async (t) => {
+  const second = { code: "B", id: "d2", name: "业务域 B" };
+  t.mock.method(client.api, "getSemanticDomains", async () => [...domains, second]);
+  const pending = Promise.withResolvers();
+  t.mock.method(client.api, "getSemanticWorkspace", async (code) => code === "B" ? pending.promise : {
+    rules: [{ id: "old", priority: "P0", enabled: true, domain: domains[0].name }],
+    value_conflicts: [{ term: "旧冲突", dimensions: [] }],
+    metrics: [], dimensions: [], goldenSqls: [],
+  });
+  const update = t.mock.method(client.api, "updateSemanticRule", async () => {});
+  const { tree, app } = await mount(t, h(SemanticLayer));
+  const oldHandler = tree.root.findByType(Switch).props.onCheckedChange;
+  const select = () => tree.root.findAllByType("select")[0];
+  await act(async () => select().props.onChange({ target: { value: "B" } }));
+  assert.deepEqual(app().rules, []);
+  await act(async () => oldHandler(false));
+  await act(async () => pending.reject(new Error("offline")));
+  await act(async () => oldHandler(false));
+  assert.equal(update.mock.callCount(), 0);
+  assert.equal(tree.root.findAllByType(Switch).length, 0);
+  await act(async () => select().props.onChange({ target: { value: domains[0].code } }));
+  await act(async () => tree.root.findAllByProps({ role: "tab" })[1].props.onClick());
+  assert.match(JSON.stringify(tree.toJSON()), /旧冲突/);
+  client.api.getSemanticDomains.mock.mockImplementation(async () => []);
+  await act(async () => select().props.onChange({ target: { value: "B" } }));
+  assert.doesNotMatch(JSON.stringify(tree.toJSON()), /旧冲突/);
+});
+
+it("LIVE YAML reports export failure and hides the demo sample", async (t) => {
+  t.mock.method(client.api, "exportSemanticYaml", async () => { throw new client.ApiError(403, "denied"); });
+  const { tree } = await mount(t, h(YamlModal, { open: true, domains, domainCode: domains[0].code }));
+  assert.match(tree.root.findByType("pre").children.join(""), /导出 YAML 失败.*无权/);
+  assert.doesNotMatch(JSON.stringify(tree.toJSON()), /正在加载/);
+  const button = tree.root.findAllByType("button").find((b) => b.children.includes("导入 YAML 配置"));
+  await act(async () => button.props.onClick());
+  assert.doesNotMatch(JSON.stringify(tree.toJSON()), /载入示例 YAML|销售分析域/);
+  const { parseSemanticYaml } = require(path.join(dist, "yaml-utils.js"));
+  assert.equal(parseSemanticYaml("metrics:\n  - code: amount").metrics[0].domain, undefined);
 });

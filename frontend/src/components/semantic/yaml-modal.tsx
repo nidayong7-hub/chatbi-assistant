@@ -96,6 +96,7 @@ export function YamlModal({
   const [importText, setImportText] = React.useState("");
   const [preview, setPreview] = React.useState<ParsedYamlPreview | null>(null);
   const [liveExportYaml, setLiveExportYaml] = React.useState<string>("");
+  const [exportError, setExportError] = React.useState("");
   const [submitting, setSubmitting] = React.useState(false);
 
   React.useEffect(() => {
@@ -107,19 +108,22 @@ export function YamlModal({
     if (!open || mode !== "export" || USE_MOCK) return;
     const targetDomain = exportDomain && exportDomain !== "all" ? exportDomain : domainCode;
     setLiveExportYaml("");
+    setExportError("");
     if (!domains.some((d) => d.code === targetDomain)) return;
     const controller = new AbortController();
     api
       .exportSemanticYaml(targetDomain, "json", controller.signal)
       .then((res) => {
-        if (!controller.signal.aborted) setLiveExportYaml(res.yaml_content);
+        if (controller.signal.aborted) return;
+        if (!res.yaml_content?.trim()) setExportError("导出 YAML 失败，服务端未返回内容。");
+        else setLiveExportYaml(res.yaml_content);
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
-        toast(formatSafeErrorForUser(err, canViewDevTrace, "导出 YAML 失败"));
+        setExportError(`导出 YAML 失败：${formatSafeErrorForUser(err, canViewDevTrace)}`);
       });
     return () => controller.abort();
-  }, [canViewDevTrace, domainCode, domains, exportDomain, mode, open, toast]);
+  }, [canViewDevTrace, domainCode, domains, exportDomain, mode, open]);
 
   const localYamlOutput = React.useMemo(
     () =>
@@ -138,14 +142,14 @@ export function YamlModal({
       !USE_MOCK
         ? liveExportYaml
           ? filterYamlByScopes(liveExportYaml, scopes)
-          : domains.length ? "# 正在加载所选主题域的 YAML 配置..." : "# 暂无可用主题域"
+          : exportError || (domains.length ? "# 正在加载所选主题域的 YAML 配置..." : "# 暂无可用主题域")
         : localYamlOutput,
-    [domains.length, liveExportYaml, localYamlOutput, scopes]
+    [domains.length, exportError, liveExportYaml, localYamlOutput, scopes]
   );
 
   const handleParse = () => {
     if (!importText.trim()) {
-      toast("请先粘贴或载入示例 YAML 配置");
+      toast("请先粘贴或上传 YAML 配置");
       return;
     }
     setPreview(parseSemanticYaml(importText));
@@ -385,7 +389,7 @@ export function YamlModal({
                 </select>
               </div>
 
-              <pre className="max-h-[420px] overflow-auto rounded-lg bg-slate-900 p-3.5 font-mono text-[11.5px] leading-[1.55] text-slate-200">
+              <pre role={exportError ? "alert" : undefined} className="max-h-[420px] overflow-auto rounded-lg bg-slate-900 p-3.5 font-mono text-[11.5px] leading-[1.55] text-slate-200">
                 {yamlOutput}
               </pre>
             </div>
@@ -416,7 +420,7 @@ export function YamlModal({
                       }}
                     />
                   </label>
-                  <Button
+                  {USE_MOCK && <Button
                     variant="outline"
                     size="xs"
                     onClick={() => {
@@ -425,7 +429,7 @@ export function YamlModal({
                     }}
                   >
                     载入示例 YAML
-                  </Button>
+                  </Button>}
                 </div>
               </div>
 

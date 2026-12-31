@@ -73,7 +73,7 @@ export function SemanticLayer() {
   const [activeDomainCode, setActiveDomainCode] = React.useState<string>("");
   const activeDomainCodeRef = React.useRef<string>("");
   activeDomainCodeRef.current = activeDomainCode;
-  const [loadingWorkspace, setLoadingWorkspace] = React.useState<boolean>(false);
+  const [loadingWorkspace, setLoadingWorkspace] = React.useState<boolean>(!USE_MOCK);
   const [workspaceError, setWorkspaceError] = React.useState<string | null>(null);
   const [editingDim, setEditingDim] = React.useState<SemanticDimension | null>(null);
   const [conflicts, setConflicts] = React.useState<ValueConflict[]>([]);
@@ -87,6 +87,8 @@ export function SemanticLayer() {
     () => new Set()
   );
   const loadSeqRef = React.useRef(0);
+  const [readySeq, setReadySeq] = React.useState<number | null>(null);
+  const workspaceReady = USE_MOCK || (readySeq !== null && !loadingWorkspace && !workspaceError);
   const workspaceAbortRef = React.useRef<AbortController | null>(null);
 
   const loadSemanticWorkspace = React.useCallback(
@@ -98,6 +100,22 @@ export function SemanticLayer() {
       const reqEpoch = getSessionEpoch();
       setLoadingWorkspace(true);
       setWorkspaceError(null);
+      if (!USE_MOCK) {
+        // Invalidate actions and close editors before either request can settle.
+        setReadySeq(null);
+        setMetrics([]);
+        setDimensions([]);
+        setRules([]);
+        setGoldenSqls([]);
+        setConflicts([]);
+        setPendingRuleIds(new Set());
+        setEditing(null);
+        setEditingDim(null);
+        setDetailDim(null);
+        setCreateMode(null);
+        setYamlOpen(false);
+        if (domainCode) setActiveDomainCode(domainCode);
+      }
       try {
         const domainList = await api.getSemanticDomains(controller.signal);
         if (
@@ -116,10 +134,6 @@ export function SemanticLayer() {
             : domainList[0]?.code;
         if (!targetCode) {
           setActiveDomainCode("");
-          setMetrics([]);
-          setDimensions([]);
-          setRules([]);
-          setGoldenSqls([]);
           return;
         }
         setActiveDomainCode(targetCode);
@@ -137,6 +151,7 @@ export function SemanticLayer() {
         setConflicts(ws.value_conflicts ?? []);
         setRules(ws.rules);
         setGoldenSqls(ws.goldenSqls);
+        setReadySeq(seq);
       } catch (err) {
         if (
           seq !== loadSeqRef.current ||
@@ -340,7 +355,6 @@ export function SemanticLayer() {
                 value={activeDomainCode}
                 onChange={(e) => {
                   const code = e.target.value;
-                  setActiveDomainCode(code);
                   void loadSemanticWorkspace(code);
                 }}
                 className="rounded-[7px] border border-cb-border-strong bg-cb-surface px-2.5 py-1 text-[12.5px] outline-none"
@@ -368,12 +382,13 @@ export function SemanticLayer() {
               variant="outline"
               size="sm"
               className="border-cb-indigo-border bg-cb-indigo-bg font-semibold text-cb-indigo hover:bg-indigo-100"
+              disabled={!workspaceReady}
               onClick={() => setYamlOpen(true)}
             >
               <ArrowUpDown className="h-3.5 w-3.5" />
               YAML 导入 / 导出
             </Button>
-            <Button size="sm" disabled={!domains.length} onClick={() => setCreateMode(tab)}>
+            <Button size="sm" disabled={!domains.length || !workspaceReady} onClick={() => setCreateMode(tab)}>
               <Plus className="h-3.5 w-3.5" />
               {primaryBtnLabel[tab]}
             </Button>
@@ -381,6 +396,7 @@ export function SemanticLayer() {
         </div>
 
         {/* 4-Tab Bar */}
+        {loadingWorkspace && <p role="status">正在加载语义层工作台…</p>}
         {workspaceError && (
           <div className="mb-3 rounded-[9px] border border-cb-rose-border bg-cb-rose-bg px-3.5 py-2 text-[12.5px] text-rose-900">
             {workspaceError}
@@ -879,7 +895,7 @@ export function SemanticLayer() {
                       <Switch
                         tone="indigo"
                         checked={r.enabled}
-                        disabled={pendingRuleIds.has(r.recordId ?? r.id)}
+                        disabled={!workspaceReady || pendingRuleIds.has(r.recordId ?? r.id)}
                         onCheckedChange={async (checked) => {
                           if (USE_MOCK) {
                             setRules((prev) =>
@@ -890,6 +906,7 @@ export function SemanticLayer() {
                             toast(`规则 ${r.id} 已${checked ? "启用" : "停用"}`);
                             return;
                           }
+                          if (!workspaceReady || readySeq !== loadSeqRef.current) return;
                           const targetDomain = activeDomainCodeRef.current;
                           const targetId = r.recordId ?? r.id;
                           const targetSeq = loadSeqRef.current;
@@ -927,7 +944,7 @@ export function SemanticLayer() {
                               )
                             );
                           } finally {
-                            setPendingRuleIds((prev) => {
+                            if (targetSeq === loadSeqRef.current) setPendingRuleIds((prev) => {
                               const next = new Set(prev);
                               next.delete(targetId);
                               return next;
@@ -1084,6 +1101,7 @@ export function SemanticLayer() {
       </div>
 
       <YamlModal
+        key={activeDomainCode}
         open={yamlOpen}
         onOpenChange={setYamlOpen}
         domainCode={activeDomainCode}

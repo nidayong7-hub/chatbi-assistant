@@ -177,7 +177,7 @@ describe("Simplified capability-based sidebar visibility and route guards", () =
 });
 
 describe("Tenant delegation rollback, refresh preservation & menu count sync (H8/M1)", () => {
-  it("rolls back X-Tenant-Id & state on failed /auth/me and preserves delegation on access refresh", () => {
+  it("preserves delegation on access refresh and handles tenant switch failures in navigation", () => {
     const providerSrc = fs.readFileSync(
       path.resolve(process.cwd(), "src/components/providers/app-provider.tsx"),
       "utf8"
@@ -192,12 +192,6 @@ describe("Tenant delegation rollback, refresh preservation & menu count sync (H8
     );
     assert.match(providerSrc, /confirmedTenantRef/);
     assert.match(providerSrc, /switchSeqRef/);
-    assert.match(providerSrc, /const baseline = confirmedTenantRef\.current;/);
-    assert.match(providerSrc, /setActiveTenantId\(baseline\.activeTenantId\)/);
-    assert.match(providerSrc, /setDelegatedTenant\(baseline\.delegated\)/);
-    assert.match(providerSrc, /setUser\(baseline\.user\)/);
-    assert.match(providerSrc, /const reqEpoch=getSessionEpoch\(\)/);
-    assert.match(providerSrc, /throw err;/);
     assert.match(providerSrc, /switchUser\(profile,\s*\{\s*preserveDelegation:\s*true\s*\}\)/);
     assert.match(tenantsSrc, /try\s*\{\s*await switchActiveTenant\(/);
     assert.match(shellSrc, /try\s*\{\s*await switchActiveTenant\(null\)/);

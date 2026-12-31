@@ -209,6 +209,7 @@ export function isEndpointUnavailable(err: unknown): boolean {
   return err instanceof ApiError && (err.status === 404 || err.status === 501 || err.status === 405);
 }
 
+export const DELEGATION_REVOKED = "chatbi:delegation-revoked";
 export const SESSION_EXPIRED = "chatbi:session-expired";
 
 async function sessionFetch(url: string, options: RequestInit) {
@@ -223,8 +224,10 @@ async function sessionFetch(url: string, options: RequestInit) {
 
 export async function apiFetch<T>(
   path: string,
-  options: RequestInit = {}
+  options: RequestInit = {},
+  tenantId = activeTenantIdMemory
 ): Promise<T> {
+  const epoch = sessionEpoch;
   const headers = new Headers(options.headers);
   const isFormData =
     typeof FormData !== "undefined" && options.body instanceof FormData;
@@ -235,11 +238,11 @@ export async function apiFetch<T>(
     headers.set("Authorization", `Bearer ${accessTokenMemory}`);
   }
   if (
-    activeTenantIdMemory &&
+    tenantId &&
     !headers.has("X-Tenant-Id") &&
     !path.startsWith("/platform/")
   ) {
-    headers.set("X-Tenant-Id", activeTenantIdMemory);
+    headers.set("X-Tenant-Id", tenantId);
   }
   const res = await sessionFetch(`${API_BASE_URL}${path}`, {
     ...options,
@@ -261,6 +264,19 @@ export async function apiFetch<T>(
       if (parsed.code) code = parsed.code;
     } catch {
       // Keep raw text strictly in rawDetail for privileged views only
+    }
+    // A business endpoint can legitimately deny delegated admins. Only an
+    // identity failure or an explicit tenant error invalidates delegation.
+    const revoked = res.status === 403 && code === "CROSS_TENANT_FORBIDDEN";
+    const invalidTenant = headers.get("X-Tenant-Id") === activeTenantIdMemory && (
+      (res.status === 403 && (path === "/auth/me" || code === "TENANT_SUSPENDED")) ||
+      (res.status === 404 && code === "TENANT_NOT_FOUND")
+    );
+    if (epoch === sessionEpoch && !options.signal?.aborted && activeTenantIdMemory &&
+        (revoked || invalidTenant)) {
+      setActiveTenantId(null);
+      clearDelegation();
+      if (typeof window !== "undefined") window.dispatchEvent(new Event(DELEGATION_REVOKED));
     }
     const error = new ApiError(res.status, safeStatusMessage(res.status), code, rawDetail);
     error.requestId = res.headers.get("X-Request-ID") ?? undefined;
@@ -1339,16 +1355,15 @@ export const api = {
   async getMe(
     signal?: AbortSignal,
     bearerTokenOverride?: string,
-    tenantIdOverride?: string
+    tenantIdOverride?: string | null
   ): Promise<UserProfile> {
     if (!USE_MOCK) {
       return apiFetch<UserProfile>("/auth/me", {
         signal,
         headers: {
           ...(bearerTokenOverride ? { Authorization: `Bearer ${bearerTokenOverride}` } : {}),
-          ...(tenantIdOverride ? { "X-Tenant-Id": tenantIdOverride } : {}),
         },
-      });
+      }, tenantIdOverride);
     }
     return DEMO_USER;
   },

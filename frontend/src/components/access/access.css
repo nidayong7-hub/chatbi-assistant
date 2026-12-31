@@ -546,3 +546,74 @@
   background: #edf3ff;
   color: #315dc1;
 }
+
+.access-v2 .role-panel {
+  display: grid;
+  grid-template-columns: clamp(266px, 28%, 340px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.access-v2 .role-list {
+  display: grid;
+  gap: 8px;
+  max-height: 65vh;
+  overflow: auto;
+  padding: 2px;
+}
+.access-v2 .role-list button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+  padding: 12px;
+}
+.access-v2 .role-list .between + .between {
+  margin-top: 8px;
+  gap: 4px;
+}
+.access-v2 .role-list button[aria-pressed="true"] {
+  color: #2359db;
+  background: #f4f8ff;
+  border-color: #305fe9;
+  box-shadow: inset 3px 0 #305fe9;
+}
+.access-v2 .role-settings {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: 16px;
+  align-items: start;
+}
+.access-v2 .role-dialog {
+  margin: auto;
+  width: min(520px, 94vw);
+  max-height: 88vh;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  color: inherit;
+}
+.access-v2 .role-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.45);
+}
+.access-v2 .role-dialog .card {
+  margin: 0;
+}
+.access-v2 .role-dialog .role-field {
+  display: grid;
+  border: 0;
+  padding: 0;
+}
+.access-v2 .role-dialog fieldset label {
+  margin-top: 8px;
+}
+.access-v2 .role-actions {
+  justify-content: flex-end;
+}
+@media (max-width: 820px) {
+  .access-v2 .role-panel {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+  .access-v2 .role-list {
+    max-height: 32vh;
+  }
+}

@@ -8,15 +8,11 @@ import { useApp } from "@/components/providers/app-provider";
 import {
   type Account,
   type State,
-  type Tier,
-  TIER_LABELS,
-  TIER_OPTIONS,
   blank,
   labels,
-  roleName,
 } from "./model";
 import { MemberForm } from "./account";
-import { PolicyEditor } from "./policy";
+import { RolesPanel } from "./roles";
 import { PreviewResult } from "./preview";
 import "./access.css";
 
@@ -54,9 +50,6 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
   const [member, setMember] = useState<Account>();
   const [roleNameSel, setRoleNameSel] = useState("");
   const [datasetId, setDatasetId] = useState("");
-  const [newRoleName, setNewRoleName] = useState("");
-  const [newRoleTier, setNewRoleTier] = useState<Tier>("viewer");
-  const [newRoleExport, setNewRoleExport] = useState(false);
   const [attrName, setAttrName] = useState("");
   const [attrOptions, setAttrOptions] = useState("");
   const [search, setSearch] = useState("");
@@ -108,12 +101,6 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
   }
 
   const s = state;
-  const activeRoleObj =
-    s.roles.find((r) => r.name === roleNameSel) ??
-    s.roles.find((r) => r.custom) ??
-    s.roles.find((r) => r.name !== "super_admin") ??
-    s.roles[0];
-  const activeRoleName = activeRoleObj?.name ?? "";
   const activeDatasetId =
     s.datasets.find((d) => d.id === datasetId)?.id ?? s.datasets[0]?.id ?? "";
 
@@ -125,7 +112,11 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
     top.current?.scrollTo(0, 0);
   }
 
-  async function save(body: object, after?: (next: State) => void) {
+  async function save(
+    body: object,
+    after?: (next: State) => void,
+    onError?: (message: string) => void
+  ) {
     if (busy) return;
     setBusy(true);
     setError("");
@@ -141,6 +132,7 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
       after?.(next);
       setNote(`已保存 · 配置版本 ${next.revision}`);
     } catch (e) {
+      if (onError) return onError(errorMessage(e));
       setError(errorMessage(e));
       top.current?.scrollTo(0, 0);
     } finally {
@@ -153,8 +145,6 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
     setPreviewDatasetId(preferredDs ?? activeDatasetId);
   }
 
-  const rolePolicies = s.policies.filter((p) => p.role === activeRoleName);
-  const roleUsers = s.users.filter((u) => u.roles.includes(activeRoleName));
   const previewUser = s.users.find((u) => u.id === previewUserId) ?? null;
 
   return (
@@ -302,221 +292,16 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
 
             {/* TAB 2: 角色与数据权限 */}
             {tab === "roles" && (
-              <>
-                <section className="card">
-                  <div className="between">
-                    <div className="row">
-                      <b>当前角色</b>
-                      <select
-                        value={activeRoleName}
-                        onChange={(e) => setRoleNameSel(e.target.value)}
-                      >
-                        {s.roles
-                          .filter((r) => r.name !== "super_admin")
-                          .map((r) => (
-                            <option key={r.name} value={r.name}>
-                              {roleName(r.name)}
-                              {r.custom ? "（自定义）" : "（内置）"}
-                            </option>
-                          ))}
-                      </select>
-                      <span className="tag gray">
-                        {roleUsers.length} 名成员
-                      </span>
-                      {roleUsers[0]?.id && (
-                        <button
-                          type="button"
-                          className="link"
-                          onClick={() => openPreview(roleUsers[0].id!)}
-                        >
-                          预览角色成员权限
-                        </button>
-                      )}
-                    </div>
-
-                    <div className="row">
-                      <input
-                        placeholder="新业务角色名（如：华东销售）"
-                        value={newRoleName}
-                        onChange={(e) => setNewRoleName(e.target.value)}
-                      />
-                      <select
-                        value={newRoleTier}
-                        onChange={(e) => setNewRoleTier(e.target.value as Tier)}
-                      >
-                        {TIER_OPTIONS.map((t) => (
-                          <option key={t.value} value={t.value}>
-                            {t.label}
-                          </option>
-                        ))}
-                      </select>
-                      <label>
-                        <input
-                          type="checkbox"
-                          checked={newRoleExport}
-                          onChange={(e) => setNewRoleExport(e.target.checked)}
-                        />
-                        允许导出
-                      </label>
-                      <button
-                        type="button"
-                        disabled={!newRoleName.trim()}
-                        onClick={() =>
-                          save(
-                            {
-                              role: {
-                                name: newRoleName.trim(),
-                                tier: newRoleTier,
-                                can_export: newRoleExport,
-                              },
-                            },
-                            () => {
-                              setRoleNameSel(newRoleName.trim());
-                              setNewRoleName("");
-                            }
-                          )
-                        }
-                      >
-                        ＋ 新建角色
-                      </button>
-                    </div>
-                  </div>
-
-                  {activeRoleObj && (
-                    <div className="space">
-                      <hr />
-                      <div className="between">
-                        <div>
-                          <b>功能档位：</b>
-                          {activeRoleObj.custom ? (
-                            <span className="row">
-                              <select
-                                value={activeRoleObj.tier ?? "viewer"}
-                                onChange={(e) =>
-                                  save({
-                                    role: {
-                                      name: activeRoleObj.name,
-                                      tier: e.target.value as Tier,
-                                      can_export: activeRoleObj.can_export,
-                                    },
-                                  })
-                                }
-                              >
-                                {TIER_OPTIONS.map((t) => (
-                                  <option key={t.value} value={t.value}>
-                                    {t.label}（{t.desc}）
-                                  </option>
-                                ))}
-                              </select>
-                              <label>
-                                <input
-                                  type="checkbox"
-                                  checked={activeRoleObj.can_export}
-                                  onChange={(e) =>
-                                    save({
-                                      role: {
-                                        name: activeRoleObj.name,
-                                        tier: activeRoleObj.tier ?? "viewer",
-                                        can_export: e.target.checked,
-                                      },
-                                    })
-                                  }
-                                />
-                                允许导出结果（results:export）
-                              </label>
-                            </span>
-                          ) : (
-                            <span>
-                              <span className="tag">
-                                {activeRoleObj.tier
-                                  ? TIER_LABELS[activeRoleObj.tier]
-                                  : activeRoleObj.name}
-                              </span>{" "}
-                              <span
-                                className={
-                                  "tag " +
-                                  (activeRoleObj.can_export ||
-                                  activeRoleObj.tier === "admin"
-                                    ? "green"
-                                    : "gray")
-                                }
-                              >
-                                {activeRoleObj.can_export ||
-                                activeRoleObj.tier === "admin"
-                                  ? "允许导出"
-                                  : "不可导出"}
-                              </span>
-                            </span>
-                          )}
-                        </div>
-                        {activeRoleObj.custom && (
-                          <button
-                            type="button"
-                            className="link"
-                            disabled={roleUsers.length > 0}
-                            onClick={() =>
-                              save(
-                                { delete_role: activeRoleObj.name },
-                                () => setRoleNameSel("")
-                              )
-                            }
-                          >
-                            {roleUsers.length > 0
-                              ? "有成员绑定不可删除"
-                              : "删除角色"}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </section>
-
-                <section className="card space">
-                  <div className="between">
-                    <h2>数据集授权与行列规则</h2>
-                    <div className="row">
-                      <span className="tag gray">
-                        已授权 {rolePolicies.length} 个数据集
-                      </span>
-                      <select
-                        aria-label="选择数据集"
-                        value={activeDatasetId}
-                        onChange={(e) => setDatasetId(e.target.value)}
-                      >
-                        {!s.datasets.length && (
-                          <option value="">暂无已登记数据集</option>
-                        )}
-                        {s.datasets.map((d) => {
-                          const hasPol = rolePolicies.some(
-                            (p) => p.dataset === d.id
-                          );
-                          return (
-                            <option value={d.id} key={d.id}>
-                              {hasPol ? "✓ " : ""}
-                              {d.domain} / {d.name}
-                            </option>
-                          );
-                        })}
-                      </select>
-                    </div>
-                  </div>
-                  <PolicyEditor
-                    key={`${activeRoleName}-${activeDatasetId}-${s.revision}`}
-                    state={s}
-                    role={activeRoleName}
-                    dataset={activeDatasetId}
-                    save={(policy) => save({ policy })}
-                    remove={() =>
-                      save({
-                        delete_policy: {
-                          role: activeRoleName,
-                          dataset: activeDatasetId,
-                        },
-                      })
-                    }
-                  />
-                </section>
-              </>
+              <RolesPanel
+                state={s}
+                selected={roleNameSel}
+                selectRole={setRoleNameSel}
+                dataset={activeDatasetId}
+                selectDataset={setDatasetId}
+                preview={openPreview}
+                save={save}
+                busy={busy}
+              />
             )}
 
             {/* TAB 3: 用户属性 */}

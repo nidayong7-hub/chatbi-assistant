@@ -31,6 +31,7 @@ try {
         outDir,
       },
       files: [
+        path.join(rootDir, "src", "components", "access", "roles.tsx"),
         path.join(rootDir, "src", "components", "chat", "domain-gate.tsx"),
         path.join(rootDir, "src", "components", "semantic", "semantic-layer.tsx"),
         path.join(rootDir, "src", "lib", "api.ts"),
@@ -52,7 +53,7 @@ try {
 
   execFileSync(
     process.execPath,
-    ["--test", path.join(rootDir, "tests", "navigation.test.mjs"), path.join(rootDir, "tests", "chat.test.mjs"), path.join(rootDir, "tests", "domains.test.mjs")],
+    ["--test", path.join(rootDir, "tests", "roles.test.mjs"), path.join(rootDir, "tests", "navigation.test.mjs"), path.join(rootDir, "tests", "chat.test.mjs"), path.join(rootDir, "tests", "domains.test.mjs")],
     {
       cwd: rootDir,
       stdio: "inherit",

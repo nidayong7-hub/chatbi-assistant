@@ -53,6 +53,7 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
   const [attrName, setAttrName] = useState("");
   const [attrOptions, setAttrOptions] = useState("");
   const [search, setSearch] = useState("");
+  const [pending, setPending] = useState<{ after?: (next: State) => void }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
@@ -70,6 +71,7 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
     if (!admin || USE_MOCK) return;
     let alive = true;
     set(undefined);
+    setPending(undefined);
     setError("");
     setNote("");
     setMember(undefined);
@@ -117,7 +119,7 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
     after?: (next: State) => void,
     onError?: (message: string) => void
   ) {
-    if (busy) return;
+    if (busy || pending) return;
     setBusy(true);
     setError("");
     setNote("");
@@ -127,18 +129,50 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
         body: JSON.stringify({ ...body, revision: s.revision }),
         signal: getSessionSignal(),
       });
-      const next = await get();
-      set(next);
-      after?.(next);
-      setNote(`已保存 · 配置版本 ${next.revision}`);
     } catch (e) {
+      setBusy(false);
       if (onError) return onError(errorMessage(e));
       setError(errorMessage(e));
       top.current?.scrollTo(0, 0);
+      return;
+    }
+    await refreshSaved(after);
+  }
+
+  async function refreshSaved(after?: (next: State) => void) {
+    setBusy(true);
+    const signal = getSessionSignal();
+    let next: State;
+    try {
+      next = await get();
+    } catch {
+      if (signal.aborted) return;
+      setPending({ after });
+      top.current?.scrollTo(0, 0);
+      return;
     } finally {
       setBusy(false);
     }
+    if (signal.aborted) return;
+    setPending(undefined);
+    set(next);
+    after?.(next);
+    setNote(`已保存 · 配置版本 ${next.revision}`);
   }
+
+  const recovery = pending && (
+    <div role="alert" className="notice error">
+      变更已保存，但刷新最新权限状态失败，请点击重新加载，勿重复提交
+      <button
+        type="button"
+        className="link"
+        disabled={busy}
+        onClick={() => refreshSaved(pending.after)}
+      >
+        仅重新加载
+      </button>
+    </div>
+  );
 
   function openPreview(uid: string, preferredDs?: string) {
     setPreviewUserId(uid);
@@ -158,6 +192,7 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
               return (
                 <button
                   key={item.id}
+                  disabled={busy || !!pending}
                   className={tab === item.id ? "on" : ""}
                   onClick={() => go(item.id)}
                 >
@@ -170,6 +205,7 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
         </aside>
 
         <main>
+          {recovery}
           {error && (
             <div role="alert" className="notice error">
               {error}{" "}
@@ -193,13 +229,17 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
                 : TABS.find((t) => t.id === tab)?.label}
             </h1>
             {tab === "users" && !member && (
-              <button className="primary" onClick={() => setMember(blank)}>
+              <button className="primary" disabled={!!pending || busy} onClick={() => setMember(blank)}>
                 ＋ 新建用户
               </button>
             )}
           </div>
 
-          <fieldset disabled={busy} style={{ minWidth: 0 }}>
+          {/* RolesPanel disables its own fields so the dialog can still reload. */}
+          <fieldset
+            disabled={busy || (!!pending && tab !== "roles")}
+            style={{ minWidth: 0 }}
+          >
             {/* TAB 1: 用户 */}
             {tab === "users" &&
               (member ? (
@@ -301,6 +341,7 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
                 preview={openPreview}
                 save={save}
                 busy={busy}
+                recovery={recovery}
               />
             )}
 
@@ -443,7 +484,7 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
 
           <small className="space">
             配置版本 {s.revision}
-            {busy ? " · 正在保存…" : ""}
+            {busy ? pending ? " · 正在重新加载…" : " · 正在保存…" : ""}
           </small>
         </main>
       </div>

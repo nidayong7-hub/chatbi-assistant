@@ -1,3 +1,5 @@
+import { caseFold } from "unicode-case-folding";
+
 export type Tier = "viewer" | "analyst" | "admin";
 export type Level = "allow" | "mask_partial" | "deny";
 export type RowMode = "all_rows" | "by_attributes";
@@ -46,16 +48,31 @@ export const opName = (s: string) =>
     } as Record<string, string>
   )[s] ?? s;
 
-export const roleName = (r: string) =>
-  r === "super_admin"
-    ? "平台超管"
-    : r === "admin"
-      ? "企业管理员"
-      : r === "analyst"
-        ? "分析师"
-        : r === "viewer"
-          ? "业务用户"
-          : r;
+const builtInNames = new Map([
+  ["super_admin", "平台超管"],
+  ...Object.entries(TIER_LABELS),
+]);
+
+export const roleName = (code: string) => builtInNames.get(code) ?? code;
+
+export function roleLabel(code: string) {
+  return builtInNames.has(code)
+    ? `${roleName(code)}（内置 · ${code}）`
+    : `${code}（自定义）`;
+}
+
+// Compare compatibility forms (including full-width codes) without altering the submitted name.
+const roleKey = (name: string) => caseFold(name.trim().normalize("NFKC"));
+
+export function roleNameError(name: string, roles: RoleItem[]) {
+  const trimmed = name.trim();
+  if ([...trimmed].length > 64) return "角色名称不能超过 64 个字符。";
+  const key = roleKey(trimmed);
+  if (builtInNames.has(key)) return "该名称为系统保留角色码，请更换名称。";
+  if (roles.some((item) => roleKey(item.name) === key))
+    return "该角色名称已存在，请更换名称。";
+  return "";
+}
 
 export const levels: Record<Level, string> = {
   allow: "可见",
@@ -163,4 +180,4 @@ export const blank: Account = {
 export const changeList = (a: string[], s: string) =>
   a.includes(s) ? a.filter((x) => x !== s) : [...a, s];
 
-export const labels = (a: string[]) => a.map(roleName).join("、") || "未分配";
+export const labels = (a: string[]) => a.map(roleLabel).join("、") || "未分配";

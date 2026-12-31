@@ -6,6 +6,7 @@ import {
   TIER_LABELS,
   TIER_OPTIONS,
   roleName,
+  roleNameError,
 } from "./model";
 import { PolicyEditor } from "./policy";
 
@@ -24,6 +25,7 @@ type Props = {
     onError?: (message: string) => void,
   ) => void;
   busy: boolean;
+  recovery?: React.ReactNode;
 };
 
 function allowsExport(role: Pick<RoleItem, "tier" | "can_export">) {
@@ -60,10 +62,11 @@ function ExportOption({
 function CreateRoleDialog({
   roles,
   busy,
+  recovery,
   save,
   close,
   selectRole,
-}: Pick<Props, "busy" | "save" | "selectRole"> & {
+}: Pick<Props, "busy" | "recovery" | "save" | "selectRole"> & {
   roles: RoleItem[];
   close: () => void;
 }) {
@@ -74,9 +77,7 @@ function CreateRoleDialog({
   const [error, setError] = useState("");
   const role = { name: name.trim(), tier, can_export: canExport };
   // /access also updates an existing role when its name matches.
-  const duplicate = roles.some(
-    (r) => r.name.toLowerCase() === role.name.toLowerCase(),
-  );
+  const validationError = roleNameError(role.name, roles);
 
   useEffect(() => {
     const element = dialog.current!;
@@ -103,7 +104,7 @@ function CreateRoleDialog({
         className="card"
         onSubmit={(e) => {
           e.preventDefault();
-          if (busy || !role.name || duplicate) return;
+          if (busy || recovery || !role.name || validationError) return;
           setError("");
           save(
             { role },
@@ -116,44 +117,47 @@ function CreateRoleDialog({
         }}
       >
         <h2 id="create-role-title">新建角色</h2>
-        <label className="role-field space">
-          角色名称（必填）
-          <input
-            required
-            placeholder="如：华东销售"
-            value={name}
-            onChange={(e) => {
-              setName(e.target.value);
-              setError("");
-            }}
-          />
-        </label>
-        {duplicate && (
-          <p className="red" role="alert">
-            该角色名称已存在，请更换名称。
-          </p>
-        )}
-        <fieldset className="space">
-          <legend>功能档位</legend>
-          {TIER_OPTIONS.map((option) => (
-            <label key={option.value}>
-              <input
-                type="radio"
-                name="tier"
-                value={option.value}
-                checked={tier === option.value}
-                onChange={() => setTier(option.value)}
-              />
-              <span>
-                {option.label}
-                <small>{option.desc}</small>
-              </span>
-            </label>
-          ))}
+        <fieldset disabled={!!recovery} className="min-w-0">
+          <label className="role-field space">
+            角色名称（必填）
+            <input
+              required
+              placeholder="如：华东销售"
+              value={name}
+              onChange={(e) => {
+                setName(e.target.value);
+                setError("");
+              }}
+            />
+          </label>
+          {validationError && (
+            <p className="red" role="alert">
+              {validationError}
+            </p>
+          )}
+          <fieldset className="space">
+            <legend>功能档位</legend>
+            {TIER_OPTIONS.map((option) => (
+              <label key={option.value}>
+                <input
+                  type="radio"
+                  name="tier"
+                  value={option.value}
+                  checked={tier === option.value}
+                  onChange={() => setTier(option.value)}
+                />
+                <span>
+                  {option.label}
+                  <small>{option.desc}</small>
+                </span>
+              </label>
+            ))}
+          </fieldset>
+          <div className="space">
+            <ExportOption role={role} change={setCanExport} />
+          </div>
         </fieldset>
-        <div className="space">
-          <ExportOption role={role} change={setCanExport} />
-        </div>
+        {recovery}
         {error && (
           <div className="notice error space" role="alert">
             {error}
@@ -166,9 +170,9 @@ function CreateRoleDialog({
           <button
             className="primary"
             type="submit"
-            disabled={!role.name || duplicate || busy}
+            disabled={!role.name || !!validationError || !!recovery || busy}
           >
-            {busy ? "正在创建…" : "创建角色"}
+            {recovery ? "已保存" : busy ? "正在创建…" : "创建角色"}
           </button>
         </div>
       </form>
@@ -243,6 +247,7 @@ export function RolesPanel({
   preview,
   save,
   busy,
+  recovery,
 }: Props) {
   const [creating, setCreating] = useState(false);
   const roles = state.roles.filter((item) => item.name !== "super_admin");
@@ -265,125 +270,143 @@ export function RolesPanel({
   const users = members.get(role?.name) ?? [];
   const firstId = users[0]?.id;
   const policies = state.policies.filter((p) => p.role === role?.name);
+  const adminTier = role?.tier === "admin";
+  const configured = new Set(policies.map((policy) => policy.dataset));
+  const status = (id: string) =>
+    configured.has(id)
+      ? "✓ 已配置规则"
+      : adminTier
+        ? "管理员默认访问"
+        : "未授权";
   return (
-    <div className="role-panel">
-      <section className="card">
-        <div className="between">
-          <h2>角色列表</h2>
-          <button className="primary" onClick={() => setCreating(true)}>
-            ＋ 新建角色
-          </button>
-        </div>
-        <div className="role-list space">
-          {roles.map((item) => (
-            <button
-              key={item.name}
-              ref={item === role ? activeButton : undefined}
-              aria-pressed={item === role}
-              onClick={() => selectRole(item.name)}
-            >
-              <span className="between">
-                <b>{roleName(item.name)}</b>
-                <span className="tag gray">
-                  {item.custom ? "自定义" : "内置"}
-                </span>
-              </span>
-              <span className="between">
-                <span className="muted">
-                  {item.tier ? TIER_LABELS[item.tier] : "未设置档位"} ·{" "}
-                  {members.get(item.name)?.length ?? 0} 名成员
-                </span>
-                <span className={allowsExport(item) ? "tag green" : "tag gray"}>
-                  {allowsExport(item) ? "允许导出" : "不可导出"}
-                </span>
-              </span>
+    <>
+      <fieldset className="role-panel min-w-0" disabled={!!recovery}>
+        <section className="card">
+          <div className="between">
+            <h2>角色列表</h2>
+            <button className="primary" onClick={() => setCreating(true)}>
+              ＋ 新建角色
             </button>
-          ))}
-        </div>
-      </section>
-      {role ? (
-        <div className="wrap">
-          <section className="card between">
-            <div className="row">
-              <h2>{roleName(role.name)}</h2>
-              <span className="tag">{role.custom ? "自定义" : "内置"}</span>
-              <span className="muted">{users.length} 名成员</span>
-            </div>
-            <div className="row">
-              {firstId && (
-                <button className="link" onClick={() => preview(firstId)}>
-                  预览角色成员权限
-                </button>
-              )}
-              {role.custom && (
-                <button
-                  className="red"
-                  disabled={users.length > 0}
-                  onClick={() =>
-                    save({ delete_role: role.name }, () => selectRole(""))
-                  }
-                >
-                  删除角色
-                </button>
-              )}
-              {role.custom && users.length > 0 && (
-                <small>请先解除成员绑定再删除</small>
-              )}
-            </div>
-          </section>
-          <BasicPermissions
-            role={role}
-            update={(settings) => save({ role: settings })}
-          />
-          <section className="card">
-            <div className="between">
-              <h2>数据集授权与行列规则</h2>
-              <span className="tag gray">
-                已授权 {policies.length} 个数据集
-              </span>
-            </div>
-            <select
-              className="space"
-              aria-label="选择数据集"
-              value={dataset}
-              onChange={(e) => selectDataset(e.target.value)}
-            >
-              {!state.datasets.length && (
-                <option value="">暂无已登记数据集</option>
-              )}
-              {state.datasets.map((d) => (
-                <option value={d.id} key={d.id}>
-                  {policies.some((p) => p.dataset === d.id)
-                    ? "✓ 已授权"
-                    : "未授权"}{" "}
-                  · {d.domain} / {d.name}
-                </option>
-              ))}
-            </select>
-            <PolicyEditor
-              key={JSON.stringify([role.name, dataset, state.revision])}
-              state={state}
-              role={role.name}
-              dataset={dataset}
-              save={(policy) => save({ policy })}
-              remove={() =>
-                save({ delete_policy: { role: role.name, dataset } })
-              }
+          </div>
+          <div className="role-list space">
+            {roles.map((item) => (
+              <button
+                key={item.name}
+                ref={item === role ? activeButton : undefined}
+                aria-pressed={item === role}
+                onClick={() => selectRole(item.name)}
+              >
+                <span className="between">
+                  <b>{roleName(item.name)}</b>
+                  <span className="tag gray">
+                    {item.custom ? "自定义" : "内置"}
+                  </span>
+                </span>
+                <span className="between">
+                  <span className="muted">
+                    {item.tier ? TIER_LABELS[item.tier] : "未设置档位"} ·{" "}
+                    {members.get(item.name)?.length ?? 0} 名成员
+                  </span>
+                  <span
+                    className={allowsExport(item) ? "tag green" : "tag gray"}
+                  >
+                    {allowsExport(item) ? "允许导出" : "不可导出"}
+                  </span>
+                </span>
+              </button>
+            ))}
+          </div>
+        </section>
+        {role ? (
+          <div className="wrap">
+            <section className="card between">
+              <div className="row">
+                <h2>{roleName(role.name)}</h2>
+                <span className="tag">{role.custom ? "自定义" : "内置"}</span>
+                <span className="muted">{users.length} 名成员</span>
+              </div>
+              <div className="row">
+                {firstId && (
+                  <button className="link" onClick={() => preview(firstId)}>
+                    预览角色成员权限
+                  </button>
+                )}
+                {role.custom && (
+                  <button
+                    className="red"
+                    disabled={users.length > 0}
+                    onClick={() =>
+                      save({ delete_role: role.name }, () => selectRole(""))
+                    }
+                  >
+                    删除角色
+                  </button>
+                )}
+                {role.custom && users.length > 0 && (
+                  <small>请先解除成员绑定再删除</small>
+                )}
+              </div>
+            </section>
+            <BasicPermissions
+              role={role}
+              update={(settings) => save({ role: settings })}
             />
-          </section>
-        </div>
-      ) : (
-        <div className="card empty">暂无可配置的业务角色，请先新建角色。</div>
-      )}
+            <section className="card">
+              <div className="between">
+                <h2>数据集授权与行列规则</h2>
+                <span className="tag gray">
+                  已配置 {policies.length} 条显式规则
+                </span>
+              </div>
+              {adminTier && (
+                <p className="muted">
+                  无显式规则的数据集按管理员默认访问生效：可访问全部行和已分类列，未分类列不可见。
+                </p>
+              )}
+              <div className="row space">
+                <select
+                  aria-label="选择数据集"
+                  value={dataset}
+                  onChange={(e) => selectDataset(e.target.value)}
+                >
+                  {!state.datasets.length && (
+                    <option value="">暂无已登记数据集</option>
+                  )}
+                  {state.datasets.map((d) => (
+                    <option value={d.id} key={d.id}>
+                      {status(d.id)} · {d.domain} / {d.name}
+                    </option>
+                  ))}
+                </select>
+                {dataset && <span className="tag">{status(dataset)}</span>}
+              </div>
+              <PolicyEditor
+                adminTier={adminTier}
+                key={JSON.stringify([role.name, dataset, state.revision])}
+                state={state}
+                role={role.name}
+                dataset={dataset}
+                save={(policy) => save({ policy })}
+                remove={() =>
+                  save({ delete_policy: { role: role.name, dataset } })
+                }
+              />
+            </section>
+          </div>
+        ) : (
+          <div className="card empty">暂无可配置的业务角色，请先新建角色。</div>
+        )}
+      </fieldset>
       {creating && (
         <CreateRoleDialog
           roles={state.roles}
           busy={busy}
+          recovery={recovery}
           save={save}
           selectRole={selectRole}
           close={() => setCreating(false)}
         />
       )}
-    </div>
+    </>
   );
 }

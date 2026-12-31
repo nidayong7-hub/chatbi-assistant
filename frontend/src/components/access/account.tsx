@@ -4,7 +4,7 @@ import {
   type State,
   TIER_LABELS,
   changeList,
-  roleName,
+  roleLabel,
 } from "./model";
 
 export function MemberForm({
@@ -108,7 +108,7 @@ export function MemberForm({
               checked={a.roles.includes(r.name)}
               onChange={() => set({ ...a, roles: changeList(a.roles, r.name) })}
             />
-            {roleName(r.name)}
+            {roleLabel(r.name)}
             {r.tier && (
               <span className="tag gray" style={{ marginLeft: 4 }}>
                 {TIER_LABELS[r.tier]}

@@ -6,7 +6,7 @@ import {
   labels,
   levels,
   opName,
-  roleName,
+  roleLabel,
 } from "./model";
 
 export function PreviewResult({
@@ -121,7 +121,7 @@ export function PreviewResult({
           {result.grants?.length ? (
             result.grants.map((g) => (
               <p key={g.role}>
-                {roleName(g.role)} ·{" "}
+                {roleLabel(g.role)} ·{" "}
                 {g.mode === "all_rows"
                   ? "全部行"
                   : g.mode === "empty"

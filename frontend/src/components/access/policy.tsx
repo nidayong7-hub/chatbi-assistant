@@ -6,19 +6,21 @@ import {
   type RowMode,
   type State,
   levels,
-  roleName,
+  roleLabel,
 } from "./model";
 
 export function PolicyEditor({
   state,
   role,
   dataset,
+  adminTier,
   save,
   remove,
 }: {
   state: State;
   role: string;
   dataset: string;
+  adminTier: boolean;
   save: (p: Policy) => void;
   remove: () => void;
 }) {
@@ -69,7 +71,12 @@ export function PolicyEditor({
 
   return (
     <div className="space">
-      <h3>行级范围（{roleName(role)} · {resource.name}）</h3>
+      {adminTier && !found && (
+        <p className="muted">
+          以下是新规则草稿，保存后才会替代管理员默认访问。
+        </p>
+      )}
+      <h3>行级范围（{roleLabel(role)} · {resource.name}）</h3>
       <div className="choices">
         <button
           type="button"
@@ -220,9 +227,16 @@ export function PolicyEditor({
       <div className="between">
         <div>
           {found && (
-            <button type="button" className="link" onClick={remove}>
-              取消此数据集授权
-            </button>
+            <>
+              {adminTier && (
+                <p className="red">
+                  清除后，此角色将恢复访问全部行和已分类列，未分类列仍不可见。
+                </p>
+              )}
+              <button type="button" className="link wrap" style={{ whiteSpace: "normal" }} onClick={remove}>
+                {adminTier ? "清除显式限制（恢复管理员默认访问）" : "取消此数据集授权"}
+              </button>
+            </>
           )}
         </div>
         <button

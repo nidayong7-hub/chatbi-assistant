@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from app.db.models.semantic import BusinessRule, Dataset, Dimension, GoldenSQL, Metric
+from app.modules.catalog_policy import authorized_names, metric_key, safe_text
 from app.modules.nl2sql.context_builder import PlannerContext, build_planner_context
 from app.modules.semantic.schemas import SemanticSearchHit
 
@@ -44,18 +45,17 @@ def _dimension_context(dimensions: list[Dimension], restricted: set[str]) -> lis
     return result
 
 
-def _schema_columns_summary(dataset: Dataset) -> list[dict[str, str]]:
+def _schema_columns_summary(dataset: Dataset, allowed: set[str]) -> list[dict[str, str]]:
     """Return strictly schema-only metadata (compatible with DLP content_kind='schema')."""
     out: list[dict[str, str]] = []
     for col in dataset.columns_json or []:
-        if not isinstance(col, dict) or not col.get("name"):
+        if not isinstance(col, dict) or str(col.get("name") or "").casefold() not in allowed:
             continue
         out.append(
             {
                 "name": str(col["name"]),
                 "type": str(col.get("type") or col.get("data_type") or "unknown"),
                 "role": str(col.get("role") or ""),
-                "comment": str(col.get("comment") or col.get("description") or ""),
             }
         )
     return out
@@ -232,14 +232,17 @@ def build_track2_sql_messages(
     ctx = {
         "question": question,
         "table": table_ref,
-        "table_comment": table_comment,
+        "table_comment": safe_text(table_comment, restricted_columns or set()),
         "dialect": dialect,
         "columns": pctx.columns,
         "dimensions": _dimension_context(pctx.dimensions, restricted_columns or set()),
         "metrics_ref": [
             {"code": m.code, "name": m.name, "expression": m.expression_sql}
             for m in pctx.metrics
-            if m.is_active and not m.no_egress and m.compute_mode != "python"
+            if m.is_active
+            and not m.no_egress
+            and m.compute_mode != "python"
+            and metric_key(m, authorized_names(dataset, restricted_columns or set()))
         ],
         "business_rules": [
             {"title": r.title, "rule_text": r.rule_text} for r in pctx.rules if r.is_active
@@ -260,6 +263,7 @@ def build_repair_messages(
     failed_sql: str,
     safe_error_code: str,
     safe_error_hint: str,
+    restricted_columns: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Prompt for controlled SQL self-repair using strictly sanitized error codes/hints."""
     table_ref = (
@@ -276,8 +280,10 @@ def build_repair_messages(
         "question": question,
         "table": table_ref,
         "dialect": dialect,
-        "columns": _schema_columns_summary(dataset),
-        "failed_sql": failed_sql,
+        "columns": _schema_columns_summary(
+            dataset, authorized_names(dataset, restricted_columns or set())
+        ),
+        "failed_sql": safe_text(failed_sql, restricted_columns or set()),
         "error_code": safe_error_code,
         "error_hint": safe_error_hint,
     }

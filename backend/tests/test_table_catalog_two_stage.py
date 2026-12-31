@@ -706,6 +706,9 @@ async def test_weak_vector_anti_inflation_and_configurable_floor(
     test_settings: Settings,
 ) -> None:
     fx = await _seed_police_and_sales(db_session, test_settings)
+    # Use a public calculation here. The original case_number is masked.
+    fx["m_case_cnt"].expression_sql = "COUNT(*)"
+    await db_session.flush()
     dim = 16
     # Construct unit vectors giving exact cosine similarity ~0.50 between query and case_cnt
     v_query = _unit_vec(dim, (0, 1.0))

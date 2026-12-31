@@ -377,6 +377,7 @@ function ChatSession({ liveDomains }: { liveDomains: SemanticDomainItem[] }) {
         overrideTable?: string | null;
         datasetRef?: string | null;
         clarificationSelected?: boolean;
+        selectedMetricId?: string;
         bindings?: DimensionBinding[];
       }
     ) => {
@@ -431,6 +432,7 @@ function ChatSession({ liveDomains }: { liveDomains: SemanticDomainItem[] }) {
           anchoredTable: activeTbl,
           datasetRef: opts?.datasetRef,
           clarificationSelected: opts?.clarificationSelected,
+          selectedMetricId: opts?.selectedMetricId,
           bindings: opts?.bindings,
           mockDimensions: USE_MOCK ? dimensions : undefined,
           simulateError: opts?.simulateError,
@@ -1183,6 +1185,14 @@ function ChatSession({ liveDomains }: { liveDomains: SemanticDomainItem[] }) {
                         </p>
                         <ClarificationChoices
                           options={msg.clarification.options}
+                          onMetric={(selection) => {
+                            void runLiveAsk(msg.question, {
+                              ...selection,
+                              datasourceId: msg.datasourceId,
+                              overrideTable: msg.table,
+                              bindings: msg.bindings,
+                            });
+                          }}
                           onChoose={(opt) => {
                             if (opt.binding) {
                               void runLiveAsk(msg.question, {

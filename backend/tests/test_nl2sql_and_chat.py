@@ -2080,3 +2080,77 @@ async def test_explicit_raw_source_scopes_semantic_retrieval_over_sse(
     assert not any(e["event"] == "result" for e in events)
     assert events[-1]["data"]["status"] != "completed"
     assert not provider.recorded_requests
+
+
+async def test_same_name_metric_uuid_binds_compiler(
+    db_session: AsyncSession,
+    test_settings: Settings,
+    seeded_users: dict[str, Any],
+    client: AsyncClient,
+    test_app: FastAPI,
+) -> None:
+    data = await _seed_sales_semantic(
+        db_session, test_settings, sales_domain_id=seeded_users["viewer"]["domain_id"]
+    )
+    ds = data["dataset"]
+    metrics = [
+        Metric(dataset_id=ds.id, name="订单统计", code=code, status="certified", expression_sql=sql)
+        for code, sql in [("row_total", "COUNT(*)"), ("region_total", "COUNT(DISTINCT region)")]
+    ]
+    metrics[0].description = "全部有效订单"
+    metrics[1].description = "按region去重"
+    db_session.add_all(metrics)
+    await db_session.commit()
+    conn = _InMemorySQLiteConnector(_build_sales_sqlite())
+    # The planner deliberately emits the first metric even when the second was chosen.
+    orch, provider = _wave1_pipeline(
+        db_session,
+        test_settings,
+        conn,
+        [{"dataset": ds.code, "metrics": ["row_total"]} for _ in range(2)],
+    )
+    test_app.dependency_overrides[get_nl2sql_orchestrator] = lambda: orch
+    token = await _login(client, "admin", "AdminPass!2026")
+
+    async def send(**extra: Any) -> list[dict[str, Any]]:
+        resp = await client.post(
+            "/api/v1/chat/ask",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"question": "订单统计", "domain": "sales", **extra},
+        )
+        assert resp.status_code == 200
+        return _parse_sse(resp.text)
+
+    events = await send()
+    opts = next(e["data"]["options"] for e in events if e["event"] == "clarification")
+    assert {o["value"] for o in opts} == {str(m.id) for m in metrics}
+    assert all(o["value"] == o["metric_id"] for o in opts)
+    labels = " ".join(o["label"] for o in opts)
+    assert "记录总数" in labels and "去重计数" in labels and "city" not in labels
+    assert "全部有效订单" in labels and "region" not in labels
+    repeated = await send(clarification_selected=True)
+    assert any(e["event"] == "clarification" for e in repeated)
+    assert not provider.recorded_requests
+    for metric, expected in zip(metrics, [4, 2], strict=True):
+        events = await send(selected_metric_id=str(metric.id), clarification_selected=True)
+        result = next(e["data"] for e in events if e["event"] == "result")
+        assert result["rows"] == [[expected]]
+        assert ("DISTINCT" in conn.executed_sqls[-1].upper()) == (expected == 2)
+    # Revoke only the chosen dependency after the card was issued.
+    await grant_dataset_policy(
+        db_session,
+        tenant_id=ds.tenant_id,
+        role_name="admin",
+        dataset=ds,
+        mode="all_rows",
+        column_overrides={"region": "deny", "customer_phone": "mask_partial"},
+    )
+    await db_session.commit()
+    revoked = await send(selected_metric_id=str(metrics[1].id), clarification_selected=True)
+    assert revoked[-1]["data"]["status"] == "failed"
+    metrics[1].expression_sql = "COUNT(customer_phone)"
+    await db_session.commit()
+    for bad_id in [metrics[1].id, uuid.uuid4()]:
+        events = await send(selected_metric_id=str(bad_id), clarification_selected=True)
+        assert events[-1]["data"]["status"] == "failed"
+    assert len(conn.executed_sqls) == len(provider.recorded_requests) == 2

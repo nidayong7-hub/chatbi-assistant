@@ -7,8 +7,10 @@ export const opaqueChoice = (value: string) =>
 export function ClarificationChoices({
   options,
   onChoose,
+  onMetric,
 }: {
   options: ClarificationOption[];
+  onMetric: (selection: { selectedMetricId: string; clarificationSelected: true }) => void;
   onChoose: (option: ClarificationOption) => void;
 }) {
   if (!options.length) return null;
@@ -20,7 +22,12 @@ export function ClarificationChoices({
           variant="outline"
           size="sm"
           className="border-cb-primary-border bg-white text-cb-primary hover:bg-blue-50"
-          onClick={() => onChoose(option)}
+          onClick={() => {
+            const metricId = option.metric_id ?? (!option.binding && !option.anchored_table &&
+              opaqueChoice(option.value) ? option.value : null);
+            if (metricId) return onMetric({ selectedMetricId: metricId, clarificationSelected: true });
+            onChoose(option);
+          }}
         >
           {option.anchored_table && /[a-z_]/i.test(option.label)
             ? `业务数据集 ${i + 1}`

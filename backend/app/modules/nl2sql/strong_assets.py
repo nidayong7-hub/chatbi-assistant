@@ -6,16 +6,21 @@ import re
 import uuid
 from difflib import SequenceMatcher
 
-import sqlglot
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
-from sqlglot import exp
 
 from app.db.models.semantic import Dataset, Dimension, Domain, GoldenSQL, Metric
-from app.modules.catalog_policy import ambiguous_datasets, column_grants, permitted_columns
+from app.modules.access.engine import extract_column_names
+from app.modules.catalog_policy import (
+    ambiguous_datasets,
+    authorized_names,
+    column_grants,
+    field_names,
+    permitted_columns,
+    usable_metric,
+)
 from app.modules.nl2sql.context_builder import (
-    _extract_python_deps,
     _validate_track1_golden,
     _validate_track2_golden,
 )
@@ -51,24 +56,6 @@ def _golden_score(query: str, candidate: str) -> float:
         return 0.0
     ratio = SequenceMatcher(None, a, b, autojunk=False).ratio()
     return min(0.98, ratio) if ratio >= GOLDEN_MIN_SIMILARITY else 0.0
-
-
-def usable_metric(metric: Metric, allowed: set[str] | None) -> bool:
-    if not metric.is_active or metric.status != "certified":
-        return False
-    if metric.compute_mode == "python":
-        deps = _extract_python_deps(metric)
-        return bool(deps) and (allowed is None or deps <= allowed)
-    try:
-        expressions = sqlglot.parse(metric.expression_sql)
-        if len(expressions) != 1 or expressions[0] is None:
-            return False
-        expr = expressions[0]
-    except (sqlglot.errors.SqlglotError, ValueError, TypeError):
-        return False
-    if expr.find(exp.Table, exp.Query, exp.DDL, exp.DML):
-        return False
-    return allowed is None or all(c.name.casefold() in allowed for c in expr.find_all(exp.Column))
 
 
 async def recall_strong_assets(
@@ -114,6 +101,24 @@ async def recall_strong_assets(
         did: {x.casefold() for x in permitted_columns(ds, grants.get(did, set()))}
         for did, ds in datasets.items()
     }
+    dims_by_ds: dict[uuid.UUID, list[Dimension]] = {}
+    for dim in await session.scalars(
+        select(Dimension).where(
+            Dimension.tenant_id == tenant,
+            Dimension.dataset_id.in_(datasets),
+            Dimension.is_active.is_(True),
+        )
+    ):
+        dims_by_ds.setdefault(dim.dataset_id, []).append(dim)
+
+    sensitive: dict[uuid.UUID, set[str]] = {did: set() for did in datasets}
+    for did, ds in datasets.items():
+        if user_ctx.scopes is None:
+            visible[did] = authorized_names(ds, set())
+        for dim in dims_by_ds.get(did, []):
+            if dim.no_egress or dim.is_sensitive:
+                sensitive[did].update(extract_column_names(dim.column_expr) or visible[did])
+        visible[did] -= sensitive[did]
     query = _normalize(question)
     hits: list[SemanticSearchHit] = []
     metrics = (
@@ -150,9 +155,7 @@ async def recall_strong_assets(
             key=len,
             default="",
         )
-        if not match or not usable_metric(
-            metric, visible[did] if user_ctx.scopes is not None else None
-        ):
+        if not match or not usable_metric(metric, visible[did]):
             continue
         hits.append(
             SemanticSearchHit(
@@ -202,35 +205,18 @@ async def recall_strong_assets(
             continue
         did = golden.dataset_id
         dataset = datasets[did]
-        restricted = (
-            {
-                str(c["name"]).casefold()
-                for c in dataset.columns_json or []
-                if isinstance(c, dict) and c.get("name")
-            }
-            - visible[did]
-            if user_ctx.scopes is not None
-            else set()
-        )
+        restricted = field_names(dataset) - visible[did]
         sql, _ = _validate_track2_golden(
             golden,
             dataset=dataset,
             dialect=golden.dialect,
             restricted=restricted,
-            sensitive_cols=set(),
+            sensitive_cols=sensitive[did],
         )
         if not sql:
-            if not golden.spec_json or not visible[did]:
+            if golden.sql_text.strip() or not golden.spec_json or not visible[did]:
                 continue
-            dims = list(
-                await session.scalars(
-                    select(Dimension).where(
-                        Dimension.tenant_id == tenant,
-                        Dimension.dataset_id == did,
-                        Dimension.is_active.is_(True),
-                    )
-                )
-            )
+            dims = dims_by_ds.get(did, [])
             spec, _ = _validate_track1_golden(
                 golden,
                 dataset=dataset,
@@ -242,7 +228,7 @@ async def recall_strong_assets(
                 dims_by_code={d.code.casefold(): d for d in dims},
                 allowed_col_names=visible[did],
                 restricted=restricted,
-                sensitive_dim_keys=set(),
+                sensitive_dim_keys=sensitive[did],
                 protected_filter_keys={
                     d.code.casefold() for d in dims if d.value_mode == "open_entity"
                 },

@@ -72,7 +72,7 @@ const MATCH_REASONS: Record<string, string> = {
   verified_similar_question: "高置信相似标准问答",
 };
 
-const FALLBACK_STATUS = { planned: "已计划", blocked: "已拦截", executed: "已执行" };
+const FALLBACK_STATUS = { planned: "已计划", blocked: "已拦截", submitted: "已提交，待完成", failed: "执行失败", executed: "已执行" };
 
 export function TwoStageSummaryPanel({
   summary,

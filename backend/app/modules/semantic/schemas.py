@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.modules.python_metrics.config import PythonConfig
 
@@ -644,6 +644,12 @@ class TableCatalogEntryResponse(BaseModel):
     display_name: str
     table_comment: str
     column_comments_json: list[dict[str, Any]] = Field(default_factory=list)
+
+    @field_validator("column_comments_json")
+    @classmethod
+    def public_columns(cls, value: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [c for c in value if c.get("name") and "_physical_columns" not in c]
+
     business_description: str = ""
     aliases_json: list[str] = Field(default_factory=list)
     sample_questions_json: list[str] = Field(default_factory=list)

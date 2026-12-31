@@ -61,8 +61,13 @@ def _sanitize_column_comments(
     no_egress: bool,
 ) -> list[dict[str, Any]]:
     """Build sanitized column metadata respecting CLS/PII roles and no_egress policy."""
+    inventory = (
+        [{"name": "", "_physical_columns": [c.name.strip() for c in physical_table.columns]}]
+        if dataset and physical_table and physical_table.columns
+        else []
+    )
     if no_egress:
-        return []
+        return inventory
 
     ds_col_map: dict[str, dict[str, Any]] = {}
     if dataset is not None:
@@ -76,12 +81,12 @@ def _sanitize_column_comments(
     result: list[dict[str, Any]] = []
     seen: set[str] = set()
     if physical_table is not None and physical_table.columns:
-        for pcol in physical_table.columns[:120]:
+        for pcol in physical_table.columns:
             cname = pcol.name.strip()
             if not cname:
                 continue
             ckey = cname.casefold()
-            if ckey in restricted_cols:
+            if ckey in restricted_cols or (dataset and ckey not in ds_col_map):
                 continue
             ds_col = ds_col_map.get(ckey, {})
             role = str(ds_col.get("role") or "").strip().lower()
@@ -100,7 +105,7 @@ def _sanitize_column_comments(
             seen.add(ckey)
 
     if dataset is not None:
-        for col in (dataset.columns_json or [])[:120]:
+        for col in dataset.columns_json or []:
             if not isinstance(col, dict):
                 continue
             cname = str(col.get("name") or "").strip()
@@ -117,7 +122,7 @@ def _sanitize_column_comments(
             result.append({"name": cname, "type": ctype, "comment": comment})
             seen.add(ckey)
 
-    return result
+    return result + inventory
 
 
 @dataclass
@@ -326,6 +331,7 @@ async def sync_table_catalog(
                 restricted = restricted_by_ds.get(matched_ds.id, set())
                 no_egress = bool(
                     src_no_egress
+                    or (existing and existing.no_egress)
                     or matched_ds.no_egress
                     or (dom_obj.no_egress if dom_obj is not None else False)
                 )

@@ -735,7 +735,11 @@ async def hybrid_search(
         ambiguous_datasets,
         bound_to,
         column_terms,
+        field_names,
+        metric_key,
         permitted_columns,
+        physical_inventory,
+        safe_text,
     )
 
     src_stmt = select(DataSource)
@@ -754,7 +758,34 @@ async def hybrid_search(
         for ds in datasets.values()
     }
 
+    catalog = {
+        e.dataset_id: e
+        for e in await session.scalars(
+            select(TableCatalogEntry).where(
+                TableCatalogEntry.dataset_id.in_(datasets), TableCatalogEntry.is_active.is_(True)
+            )
+        )
+        if e.dataset_id in datasets and bound_to(e, datasets[e.dataset_id])
+    }
+    permissions = {did: {n.casefold() for n in cols} for did, cols in visible.items()}
+    dimensions = list(
+        await session.scalars(
+            select(Dimension).where(
+                Dimension.dataset_id.in_(datasets), Dimension.is_active.is_(True)
+            )
+        )
+    )
+    for dim in dimensions:
+        if dim.tenant_id == datasets[dim.dataset_id].tenant_id and (
+            dim.no_egress or dim.is_sensitive
+        ):
+            permissions[dim.dataset_id] -= (
+                extract_column_names(dim.column_expr) or permissions[dim.dataset_id]
+            )
+
     def _src_no_egress(ds_obj: Dataset | None, src_id: uuid.UUID | None = None) -> bool:
+        if ds_obj and ds_obj.id in catalog and catalog[ds_obj.id].no_egress:
+            return True
         target = ds_obj.datasource_id if ds_obj is not None else src_id
         if target is None:
             return False
@@ -871,7 +902,12 @@ async def hybrid_search(
             m_ds = datasets.get(m.dataset_id)
             if m_ds is None or not _allowed_dataset(m_ds):
                 continue
-            extras = [m.code, m.description, m.expression_sql, *(m.synonyms_json or [])]
+            if not metric_key(m, permissions[m_ds.id]):
+                continue
+            physical, complete = physical_inventory(catalog.get(m_ds.id))
+            denied = (physical | field_names(m_ds)) - permissions[m_ds.id]
+            desc = safe_text(m.description, denied, complete)
+            extras = [m.code, desc, m.expression_sql, *(m.synonyms_json or [])]
             m_meta = m.metadata_json or {}
             if isinstance(m_meta.get("aliases"), list):
                 extras.extend(str(a) for a in m_meta["aliases"])
@@ -891,13 +927,13 @@ async def hybrid_search(
                 name=m.name,
                 score=0.0,
                 match_source="pg_trgm" if (is_pg and has_trgm) else "trgm_fallback",
-                snippet=("[防出网口径]" if m.no_egress else (m.description or m.expression_sql)),
+                snippet=("[防出网口径]" if no_eg else (desc or m.expression_sql)),
                 no_egress=no_eg,
                 metadata={
                     "status": m.status,
                     "version": m.version,
                     "unit": m.unit,
-                    "expression_sql": None if m.no_egress else m.expression_sql,
+                    "expression_sql": None if no_eg else m.expression_sql,
                     "compute_mode": m.compute_mode,
                     "match_reason": "none",
                     "matched_terms": [],
@@ -1156,6 +1192,9 @@ async def hybrid_search(
             records.append((hit, ce.display_name or ce.table_name, extras, None))
             eligible_ids_by_type.setdefault("table_catalog", set()).add(ce.id)
 
+    for record, _, _, _ in records:
+        if record.dataset_id in catalog and catalog[record.dataset_id].no_egress:
+            eligible_ids_by_type[record.entity_type].discard(record.id)
     total_eligible = sum(len(v) for v in eligible_ids_by_type.values())
     # Fail-closed: if ANY authorized candidate in a mixed scope forbids egress,
     # never send the raw user question to an external embedding endpoint.
@@ -1377,6 +1416,8 @@ async def hybrid_search(
         if not is_pg or len(q_legacy) == 1536:
             vec_invoked = True
             for hit, _primary, _extras, legacy_vec in records:
+                if hit.dataset_id in catalog and catalog[hit.dataset_id].no_egress:
+                    continue
                 if _has_vec(legacy_vec) and len(legacy_vec) == len(q_legacy):
                     sim = cosine_similarity(q_legacy, legacy_vec)
                     if sim > 0:

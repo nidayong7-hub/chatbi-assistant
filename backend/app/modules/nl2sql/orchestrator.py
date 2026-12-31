@@ -18,10 +18,16 @@ from app.core.errors import AppError, BadRequestError, ForbiddenError, ServiceUn
 from app.core.logging import get_request_id, redact_text
 from app.db.models.audit import LLMEgressAudit, QueryTrace, QueryTraceStep
 from app.db.models.datasources import DataSource
-from app.db.models.semantic import Dataset, Dimension, Domain
+from app.db.models.semantic import Dataset, Dimension, Domain, Metric
 from app.modules.access.engine import extract_column_names
 from app.modules.audit.projection import can_view_dev_trace
-from app.modules.catalog_policy import column_grants
+from app.modules.catalog_policy import (
+    column_grants,
+    field_names,
+    permitted_columns,
+    physical_inventory,
+    usable_metric,
+)
 from app.modules.datasources.connectors.base import DataSourceConnector, QueryResult
 from app.modules.llm_gateway.contracts import DlpLevel, EgressBlockedError
 from app.modules.llm_gateway.gateway import GatewayResult, LLMGateway
@@ -335,11 +341,13 @@ def _detect_clarification(
                         label=business_label(gmv_m.name, gmv_m.code, fallback="业务指标")
                         + "（未扣退款）",
                         value=str(gmv_m.id),
+                        metric_id=str(gmv_m.id),
                     ),
                     ClarificationOption(
                         label=business_label(net_m.name, net_m.code, fallback="业务指标")
                         + "（扣减退款）",
                         value=str(net_m.id),
+                        metric_id=str(net_m.id),
                     ),
                 ],
             )
@@ -723,6 +731,7 @@ class NL2SQLOrchestrator:
         track_hint: str | None = None,
         history: list[dict[str, str]] | None = None,
         clarification_selected: bool = False,
+        selected_metric_id: uuid.UUID | None = None,
         bindings: list[DimensionBinding] | None = None,
         on_complete: Callable[[dict[str, Any]], Any] | None = None,
     ) -> AsyncIterator[ChatSSEEvent]:
@@ -796,7 +805,7 @@ class NL2SQLOrchestrator:
             output_payload: dict[str, Any] | None = None,
             error_code: str | None = None,
         ) -> None:
-            finish_fallback("blocked")
+            finish_fallback("failed" if status == "error" else "blocked")
             root_step.duration_ms = max(1, _offset())
             root_step.status = status
             if summary:
@@ -913,6 +922,24 @@ class NL2SQLOrchestrator:
             can_user_unmodeled = user_ctx.permits("chat:unmodeled_query")
             allow_unmodeled_fallback = False
             scope_no_egress = bool(domain_obj and domain_obj.no_egress)
+            selected_metric = None
+            if selected_metric_id is not None:
+                selected_metric = await self._session.scalar(
+                    select(Metric)
+                    .where(
+                        Metric.id == selected_metric_id,
+                        Metric.tenant_id == user_ctx.effective_tenant_id,
+                        Metric.is_active.is_(True),
+                        Metric.status == "certified",
+                    )
+                    .execution_options(populate_existing=True)
+                )
+                if not selected_metric or (dataset_id and selected_metric.dataset_id != dataset_id):
+                    raise ForbiddenError("所选指标不可用，请重新选择。", code="METRIC_UNAVAILABLE")
+                dataset_id = selected_metric.dataset_id
+                clarification_selected = True
+                track_hint = "track1_spec"
+                scope_no_egress |= selected_metric.no_egress
             # Fail-closed consistency check for explicit domain / dataset / datasource scope
             # BEFORE any external embedding or LLM call.
             if dataset_id is not None:
@@ -1032,8 +1059,27 @@ class NL2SQLOrchestrator:
                         require_datasource_ready=False,
                     )
                     scope_no_egress |= explicit_bundle.no_egress
+                    if selected_metric:
+                        ds = explicit_bundle.dataset
+                        visible = {
+                            n.casefold()
+                            for n in permitted_columns(ds, (grants or {}).get(ds.id, set()))
+                        }
+                        for dim in explicit_bundle.dimensions:
+                            if dim.is_sensitive or dim.no_egress:
+                                visible -= extract_column_names(dim.column_expr) or visible
+                        if (
+                            selected_metric.dataset_id != ds.id
+                            or ds.datasource_id not in allowed_ds_ids
+                            or not usable_metric(selected_metric, visible)
+                        ):
+                            raise ForbiddenError(
+                                "所选指标不可用，请重新选择。", code="METRIC_UNAVAILABLE"
+                            )
+                        # Resolve subsequent stages by the verified dataset UUID only.
+                        anchored_table = dataset_ref = None
                 except AppError as exc:
-                    if not anchored_table or exc.code != "DATASET_NOT_FOUND":
+                    if selected_metric or not anchored_table or exc.code != "DATASET_NOT_FOUND":
                         raise
                     # Unmodeled anchors are checked locally by cold_start before planning.
             if not explicit_scope or (clarification_selected and explicit_bundle):
@@ -1137,6 +1183,12 @@ class NL2SQLOrchestrator:
                 *bypass,
                 *(h for h in search_resp.hits if (h.entity_type, h.id) not in bypass_ids),
             ]
+            if selected_metric:
+                hits = [
+                    h
+                    for h in hits
+                    if h.entity_type not in {"metric", "golden_sql"} or h.id == selected_metric.id
+                ]
             metric_hits = [h for h in hits if h.entity_type == "metric"]
             dim_hits = [h for h in hits if h.entity_type == "dimension"]
             rule_hits = [h for h in hits if h.entity_type == "business_rule"]
@@ -1830,10 +1882,17 @@ class NL2SQLOrchestrator:
                 )
             ):
                 bundle.no_egress = True
+            if selected_metric:
+                bundle.metrics = [selected_metric]
+                bundle.golden_sqls = []
             trace.dataset_id = bundle.dataset.id
             trace.datasource_id = bundle.datasource.id
             trace.dialect = bundle.dialect
-            track = "track1_spec" if resolution.choices else _initial_track(bundle, track_hint)
+            track = (
+                "track1_spec"
+                if resolution.choices or selected_metric
+                else _initial_track(bundle, track_hint)
+            )
             if fallback:
                 if bundle.no_egress or not bundle.dataset.allow_track2_sql:
                     raise ForbiddenError("数据集不允许受控 SQL 生成", code="TRACK2_DISABLED")
@@ -1855,6 +1914,23 @@ class NL2SQLOrchestrator:
             restricted = {
                 rule.column_name.casefold() for rule in bundle.cls_rules if rule.action != "allow"
             }
+            physical, inventory_complete = physical_inventory(bundle.catalog_entry)
+            if not bundle.unmodeled:
+                if grants is not None:
+                    allowed_names = {
+                        n.casefold()
+                        for n in permitted_columns(
+                            bundle.dataset, grants.get(bundle.dataset.id, set())
+                        )
+                    }
+                    restricted.update((physical | field_names(bundle.dataset)) - allowed_names)
+                else:
+                    restricted.update(physical - field_names(bundle.dataset))
+            for dim in bundle.dimensions:
+                if dim.no_egress or dim.is_sensitive:
+                    restricted.update(
+                        extract_column_names(dim.column_expr) or field_names(bundle.dataset)
+                    )
             if schema:
                 restricted.update(schema.restricted)
             rewritten_question = trace.question.strip()
@@ -1878,6 +1954,7 @@ class NL2SQLOrchestrator:
             if (
                 history
                 and not fallback
+                and not selected_metric
                 and self._llm is not None
                 and self._llm_configured
                 and not bundle.no_egress
@@ -1991,6 +2068,7 @@ class NL2SQLOrchestrator:
             resolution_dim_codes = {c.dim.code for c in resolution.choices}
             if track == "track1_spec" or not can_use_llm:
                 t1_ctx = build_planner_context(
+                    inventory_complete=inventory_complete,
                     mode="track1",
                     question=rewritten_question,
                     dataset=bundle.dataset,
@@ -2217,6 +2295,8 @@ class NL2SQLOrchestrator:
                     )
 
                 if compiled_spec is not None:
+                    if selected_metric:
+                        compiled_spec.metrics = [selected_metric.code]
                     resolution.apply(compiled_spec, literals)
                     entity_card = await align_planned(
                         self._session, bundle, compiled_spec, resolution, bindings or []
@@ -2399,6 +2479,7 @@ class NL2SQLOrchestrator:
                         "受保护的筛选值仅支持本地语义编译。", code="LOCAL_VALUES_REQUIRED"
                     )
                 t2_ctx = build_planner_context(
+                    inventory_complete=inventory_complete,
                     mode="track2",
                     question=rewritten_question,
                     dataset=bundle.dataset,
@@ -2707,6 +2788,7 @@ class NL2SQLOrchestrator:
                     assert self._llm is not None
                     rep_start = _offset()
                     rep_msgs = build_repair_messages(
+                        restricted_columns=restricted,
                         question=rewritten_question,
                         dataset=bundle.dataset,
                         dialect=bundle.dialect,
@@ -2823,13 +2905,17 @@ class NL2SQLOrchestrator:
                     break
                 try:
                     est = await connector.explain_query(guarded_result.guarded_sql)
-                    if est.recommend_async:
+                except Exception as explain_exc:
+                    logger.debug("Explain probe skipped: %s", type(explain_exc).__name__)
+                    est = None
+                try:
+                    if est and est.recommend_async:
                         handle = await connector.submit_async(
                             guarded_result.guarded_sql,
                             timeout_seconds=min(bundle.datasource.default_timeout_seconds, 300),
                             max_rows=guarded_result.enforced_limit,
                         )
-                        finish_fallback("executed")
+                        finish_fallback("submitted")
                         async_submitted = True
                         trace.execution_status = "async_submitted"
                         trace.duration_ms = _offset()
@@ -2867,17 +2953,12 @@ class NL2SQLOrchestrator:
                         )
                         yield DoneEvent(query_trace_id=trace_id_str, status="async_submitted")
                         return
-                except Exception as explain_exc:
-                    # Explain is best-effort; proceed to bounded sync execution
-                    logger.debug("Explain probe skipped: %s", type(explain_exc).__name__)
-
-                try:
-                    finish_fallback("executed")
                     qres = await connector.execute_sync(
                         guarded_result.guarded_sql,
                         timeout_seconds=min(bundle.datasource.default_timeout_seconds, 30),
                         max_rows=guarded_result.enforced_limit,
                     )
+                    finish_fallback("executed")
                     db_dur = max(1, _offset() - db_start)
                     db_step = await self._add_step(
                         trace.id,
@@ -2929,6 +3010,7 @@ class NL2SQLOrchestrator:
                         rep_start = _offset()
                         # NEVER pass raw DB exception text or stack trace to LLMGateway!
                         rep_msgs = build_repair_messages(
+                            restricted_columns=restricted,
                             question=rewritten_question,
                             dataset=bundle.dataset,
                             dialect=bundle.dialect,

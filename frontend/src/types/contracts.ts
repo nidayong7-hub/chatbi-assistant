@@ -184,6 +184,7 @@ export interface SemanticQuerySpec {
 export interface DimensionBinding {term:string; dimension:string; canonical_value?:string|null}
 export interface Alternative {dimension:string;label:string;recompute_token:string}
 export interface ClarificationOption {
+  metric_id?: string | null;
   binding?: DimensionBinding|null;
   datasource_id?: string | null;
   anchored_table?: string | null;
@@ -206,6 +207,7 @@ export interface ChatAskRequest {
   dataset_ref?: string;
   track?: "auto" | "track1_spec" | "track2_sql";
   clarification_selected?: boolean;
+  selected_metric_id?: string;
   bindings?: DimensionBinding[];
 }
 
@@ -498,7 +500,7 @@ export interface TraceSpanTwoStageSummary {
   arbitrationRule?: string;
   arbitrationReason?: string;
   modeledFallback?: boolean;
-  modeledFallbackStatus?: "planned" | "blocked" | "executed";
+  modeledFallbackStatus?: "planned" | "blocked" | "submitted" | "failed" | "executed";
   strongBypass?: {
     type: string;
     matchReason: string;

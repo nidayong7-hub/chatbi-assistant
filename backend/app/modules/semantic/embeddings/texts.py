@@ -17,6 +17,13 @@ from app.db.models.semantic import (
     Metric,
     TableCatalogEntry,
 )
+from app.modules.catalog_policy import (
+    authorized_names,
+    field_names,
+    metric_key,
+    physical_inventory,
+    safe_text,
+)
 
 _INELIGIBLE_GOLDEN_STATUSES = frozenset({"draft", "pending_review", "deprecated", "rejected"})
 _PII_ROLES = frozenset({"pii", "secret", "credential", "sensitive"})
@@ -53,6 +60,7 @@ def build_dataset_document(
     *,
     domain: Domain | None,
     restricted_cols: set[str] | None = None,
+    inventory_complete: bool = True,
     source_no_egress: bool = False,
     for_external: bool = False,
 ) -> EmbeddingDocument:
@@ -67,6 +75,7 @@ def build_dataset_document(
             "dataset", ds.id, ds.domain_id, ds.id, "", "", True, False, "no_egress_policy"
         )
 
+    restricted.update(field_names(ds) - authorized_names(ds, restricted))
     col_lines: list[str] = []
     for col in (ds.columns_json or [])[:80]:
         if not isinstance(col, dict):
@@ -79,6 +88,7 @@ def build_dataset_document(
             continue
         comment = str(col.get("comment") or col.get("description") or "").strip()
         c_type = str(col.get("type") or col.get("data_type") or "").strip()
+        comment = safe_text(comment, restricted, inventory_complete)
         piece = c_name
         if c_type:
             piece += f"({c_type})"
@@ -90,9 +100,9 @@ def build_dataset_document(
         ("类型", "数据集"),
         ("名称", ds.name),
         ("编码", ds.code),
-        ("描述", ds.description),
+        ("描述", safe_text(ds.description, restricted, inventory_complete)),
         ("物理表", ds.source_table),
-        ("默认时间字段", ds.default_time_column or ""),
+        ("默认时间字段", safe_text(ds.default_time_column or "", restricted)),
         ("字段", "；".join(col_lines)),
     ]
     text = _join_parts(parts)
@@ -112,6 +122,8 @@ def build_metric_document(
     *,
     ds: Dataset | None,
     domain: Domain | None,
+    restricted_cols: set[str] | None = None,
+    inventory_complete: bool = True,
     source_no_egress: bool = False,
     for_external: bool = False,
 ) -> EmbeddingDocument:
@@ -148,6 +160,21 @@ def build_metric_document(
             "metric", m.id, domain_id, m.dataset_id, "", "", True, False, "no_egress_policy"
         )
 
+    denied = set(restricted_cols or set())
+    allowed = authorized_names(ds, denied)
+    denied.update(field_names(ds) - allowed)
+    if not metric_key(m, allowed):
+        return EmbeddingDocument(
+            "metric",
+            m.id,
+            domain_id,
+            m.dataset_id,
+            "",
+            "",
+            no_egress,
+            True,
+            "restricted_dependency",
+        )
     m_meta = m.metadata_json or {}
     aliases = [str(a) for a in (m_meta.get("aliases") or []) if a]
     syns = [str(s) for s in (m.synonyms_json or []) if s]
@@ -166,7 +193,17 @@ def build_metric_document(
     # Never embed expression_sql for no_egress metrics (even locally keep expression masked)
     if not no_egress and m.compute_mode == "sql" and m.expression_sql:
         parts.append(("口径表达式", m.expression_sql[:300]))
-    text = _join_parts(parts)
+    text = _join_parts(
+        [
+            (
+                label,
+                safe_text(
+                    value, denied, inventory_complete or label not in {"描述", "业务口径", "同义词"}
+                ),
+            )
+            for label, value in parts
+        ]
+    )
     chash = _compute_hash(
         {
             "t": "metric",
@@ -446,6 +483,10 @@ def build_table_catalog_document(
             "no_egress_policy",
         )
 
+    names, complete = physical_inventory(entry)
+    denied = (names | (field_names(ds) if ds else set())) - {
+        n.casefold() for n in allowed_columns or set()
+    }
     col_lines: list[str] = []
     if not no_egress:
         for col in (entry.column_comments_json or [])[:80]:
@@ -456,6 +497,7 @@ def build_table_catalog_document(
                 continue
             c_type = str(col.get("type") or col.get("data_type") or "").strip()
             comment = str(col.get("comment") or col.get("description") or "").strip()
+            comment = safe_text(comment, denied, complete)
             piece = c_name
             if c_type:
                 piece += f"({c_type})"
@@ -475,7 +517,19 @@ def build_table_catalog_document(
         ("典型问法", "；".join(str(q) for q in (entry.sample_questions_json or []) if q)),
         ("字段", "；".join(col_lines)),
     ]
-    text = _join_parts(parts)
+    text = _join_parts(
+        [
+            (
+                label,
+                safe_text(
+                    value,
+                    denied,
+                    complete or label not in {"表注释", "别名", "业务描述", "典型问法"},
+                ),
+            )
+            for label, value in parts
+        ]
+    )
     chash = _compute_hash(
         {
             "t": "table_catalog",

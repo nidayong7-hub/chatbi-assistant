@@ -99,6 +99,9 @@ async def catalog(db_session: AsyncSession, seeded_users: dict[str, Any]) -> dic
             is_modeled=True,
             display_name=name,
             table_comment=name + "，每条一行",
+            column_comments_json=[
+                {"name": "", "_physical_columns": ["city", "secret_phone", "new_column"]}
+            ],
         )
         db.add(entry)
         result[code] = ds
@@ -758,7 +761,10 @@ async def test_real_rows_multi_value_and_mask(
         ("secret_phone", "SELECT secret_phone FROM public.entity_task"),
     ]:
         assert col not in str(provider.messages) and col not in str(tr.guarded_sql)
-        _, blocked, _, _ = await ask(db_session, test_settings, catalog, "任务列表", sql)
+        _, blocked, _, blocked_events = await ask(
+            db_session, test_settings, catalog, "任务列表", sql
+        )
+        assert not any(e.event == "result" for e in blocked_events)
         assert blocked.guard_status == "blocked"
 
 
@@ -851,6 +857,7 @@ async def test_shared_catalog_embedding_excludes_stale_and_denied_columns(
     ds = catalog["entity_task"]
     entry = await entry_for(db_session, ds)
     entry.column_comments_json = [
+        {"name": "", "_physical_columns": ["city", "secret_phone", "drift_key"]},
         {"name": "city", "comment": "公开字段"},
         {"name": "secret_phone", "comment": "受限注释"},
         {"name": "drift_key", "comment": "机密注释"},
@@ -859,3 +866,354 @@ async def test_shared_catalog_embedding_excludes_stale_and_denied_columns(
     docs = await load_embedding_documents(db_session, tenant_id=ds.tenant_id, for_external=True)
     doc = next(d for d in docs if d.entity_id == entry.id)
     assert "公开字段" in doc.text and "受限注释" not in doc.text and "机密注释" not in doc.text
+
+
+@pytest.mark.parametrize(
+    ("sql", "sensitive", "accepted"),
+    [
+        ("SELECT city FROM private.entity_task", False, False),
+        ("SELECT missing_column FROM public.entity_task", False, False),
+        ('SELECT "CITY" FROM public.entity_task', False, False),
+        ("SELECT city FROM public.entity_task WHERE secret_phone IS NULL", False, False),
+        ("SELECT * FROM public.entity_task", False, False),
+        ("SELECT t.* FROM public.entity_task AS t", False, False),
+        ("SELECT city FROM public.entity_task", True, False),
+        ("SELECT t.city FROM public.entity_task AS t", False, True),
+        ("SELECT COUNT(*) FROM public.entity_task", False, True),
+    ],
+)
+async def test_golden_requires_authorized_table_and_columns(
+    db_session: AsyncSession, catalog: dict[str, Any], sql: str, sensitive: bool, accepted: bool
+) -> None:
+    from app.modules.nl2sql.prompts import build_track2_sql_messages
+
+    ds = catalog["entity_task"]
+    q = "测试统计口径"
+    g = GoldenSQL(dataset_id=ds.id, question=q, sql_text=sql, is_verified=True, status="verified")
+    dims = (
+        [
+            Dimension(
+                dataset_id=ds.id,
+                code="privacy",
+                name="敏感信息",
+                column_expr="city",
+                is_sensitive=True,
+            )
+        ]
+        if sensitive
+        else []
+    )
+    db_session.add_all([g, *dims])
+    await db_session.flush()
+    hits = await recall_strong_assets(
+        db_session,
+        question=q,
+        user_ctx=catalog["ctx"],
+        domain=catalog["domain"],
+        allowed_datasource_ids={ds.datasource_id},
+    )
+    assert [h.id for h in hits] == ([g.id] if accepted else [])
+    msgs = build_track2_sql_messages(
+        question=q,
+        dataset=ds,
+        dialect="postgres",
+        metrics=[],
+        dimensions=dims,
+        rules=[],
+        golden_sqls=[g],
+        restricted_columns={"secret_phone", "new_column"},
+    )
+    examples = json.loads(msgs[1]["content"])["golden_sql_examples"]
+    assert bool(examples) == accepted
+    assert (sql in msgs[1]["content"]) == accepted
+
+
+async def test_metric_dependencies_and_catalog_embedding_revocation(
+    db_session: AsyncSession, catalog: dict[str, Any]
+) -> None:
+    from app.db.models.semantic import SemanticEmbedding
+    from app.modules.catalog_policy import column_grants
+    from app.modules.nl2sql.prompts import build_track2_sql_messages
+    from app.modules.semantic.embeddings.indexer import (
+        SemanticEmbeddingIndexer,
+        load_embedding_documents,
+    )
+    from app.modules.semantic.embeddings.provider import resolve_embedding_provider
+    from app.modules.semantic.retrieval import hybrid_search
+    from app.modules.semantic.schemas import SemanticSearchRequest
+    from tests.test_embedding_hybrid_v2 import _make_mock_embedding_transport, _make_settings
+
+    ds = catalog["entity_task"]
+    entry = await entry_for(db_session, ds)
+    entry.table_comment = "不公开 secret_phone"
+    ds.columns_json = [{**c, "comment": "不能公开 secret_phone"} for c in ds.columns_json]
+    ds.description = "包含 secret_phone"
+    metrics = [
+        Metric(
+            dataset_id=ds.id,
+            code=code,
+            name="任务量",
+            description="夹带 secret_phone",
+            status="certified",
+            expression_sql=expr,
+        )
+        for code, expr in [
+            ("valid_total", "COUNT(*)"),
+            ("denied_total", "COUNT(secret_phone)"),
+            ("unknown_total", "SUM(missing_field)"),
+        ]
+    ]
+    db_session.add_all(metrics)
+    await db_session.flush()
+    good = metrics[0]
+    result = await hybrid_search(
+        db_session,
+        SemanticSearchRequest(query="任务量", entity_types=["metric"]),
+        tenant_id=ds.tenant_id,
+        allowed_domain_ids={ds.domain_id},
+        grants=column_grants(catalog["ctx"]),
+    )
+    assert [h.id for h in result.hits] == [good.id]
+    assert "secret_phone" not in result.model_dump_json()
+    msgs = build_track2_sql_messages(
+        question="任务量",
+        dataset=ds,
+        dialect="postgres",
+        metrics=metrics,
+        dimensions=[],
+        rules=[],
+        golden_sqls=[],
+        restricted_columns={"secret_phone", "new_column"},
+    )
+    assert [m["code"] for m in json.loads(msgs[1]["content"])["metrics_ref"]] == [good.code]
+    assert "secret_phone" not in str(msgs) and "missing_field" not in str(msgs)
+    calls: list[dict[str, Any]] = []
+    cfg = _make_settings(
+        embedding_provider="siliconflow",
+        embedding_model="Qwen/Qwen3-Embedding-4B",
+        embedding_model_version="v1",
+        embedding_dim=1024,
+        embedding_allow_external=True,
+        siliconflow_api_key="sf-fake-1024-key",
+    )
+    _, provider, _, _ = resolve_embedding_provider(
+        cfg, transport=_make_mock_embedding_transport(1024, keyword_basis={}, recorded_calls=calls)
+    )
+    assert provider
+    indexer = SemanticEmbeddingIndexer(session=db_session, provider=provider)
+    await indexer.sync(mode="build")
+    assert calls and "valid_total" in str(calls)
+    for forbidden in ["secret_phone", "missing_field", "denied_total", "unknown_total"]:
+        assert forbidden not in str(calls)
+    stmt = select(SemanticEmbedding).where(SemanticEmbedding.entity_id.in_([ds.id, good.id]))
+    rows = list(await db_session.scalars(stmt))
+    assert len(rows) == 2 and all(r.status == "ready" and r.embedding for r in rows)
+    calls.clear()
+    entry.no_egress = True
+    ds.embedding = good.embedding = [1.0, 0.0]
+    await db_session.flush()
+    docs = await load_embedding_documents(db_session, tenant_id=ds.tenant_id, for_external=True)
+    assert {d.entity_id for d in docs if d.no_egress and not d.text} >= {ds.id, good.id}
+    # The catalog policy takes effect immediately, even before the next sync.
+    blocked = await hybrid_search(
+        db_session,
+        SemanticSearchRequest(query="任务量", entity_types=["metric"], dataset_id=ds.id),
+        tenant_id=ds.tenant_id,
+        allowed_domain_ids={ds.domain_id},
+        grants=column_grants(catalog["ctx"]),
+        embedding_provider=provider,
+    )
+    assert blocked.degradation_reason == "NO_EGRESS_POLICY" and not calls
+    assert blocked.hits and all(
+        h.no_egress and not h.metadata["expression_sql"] for h in blocked.hits
+    )
+    await indexer.sync()
+    assert not calls and ds.embedding is None and good.embedding is None
+    rows = list(await db_session.scalars(stmt.execution_options(populate_existing=True)))
+    assert len(rows) == 2 and all(
+        r.status == "blocked_no_egress" and r.embedding is None for r in rows
+    )
+
+
+@pytest.mark.parametrize(
+    ("asynchronous", "error", "state"),
+    [(False, True, "failed"), (True, True, "failed"), (True, False, "submitted")],
+)
+async def test_execution_confirmation(
+    db_session: AsyncSession,
+    catalog: dict[str, Any],
+    test_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    asynchronous: bool,
+    error: bool,
+    state: str,
+) -> None:
+    from datetime import UTC, datetime
+
+    from app.modules.datasources.connectors.base import AsyncJobHandle, ExplainEstimate
+
+    calls = []
+
+    async def explain(*args: Any, **kwargs: Any) -> ExplainEstimate:
+        return ExplainEstimate(recommend_async=asynchronous)
+
+    async def run(*args: Any, **kwargs: Any) -> AsyncJobHandle:
+        calls.append(True)
+        if error:
+            raise ConnectionError("unavailable")
+        return AsyncJobHandle(
+            job_id="queued", datasource_id="source", submitted_at=datetime.now(UTC)
+        )
+
+    monkeypatch.setattr(_FakeConnector, "explain_query", explain)
+    monkeypatch.setattr(_FakeConnector, "submit_async" if asynchronous else "execute_sync", run)
+    _, tr, steps, events = await ask(db_session, test_settings, catalog, "任务数")
+    assert calls and not any(e.event == "result" for e in events)
+    assert tr.execution_status != "completed"
+    assert steps["table_selection"]["modeled_fallback_status"] == state
+    assert not steps["table_selection"]["modeled_fallback"]
+
+
+async def test_metric_key_and_no_catalog_draft_score(
+    db_session: AsyncSession, catalog: dict[str, Any]
+) -> None:
+    from app.modules.nl2sql.table_selector import _usable_evidence
+
+    ds = catalog["entity_task"]
+    metrics = [
+        Metric(dataset_id=ds.id, code=f"m{i}", name="任务数", status=status, expression_sql=sql)
+        for i, (status, sql) in enumerate(
+            [
+                ("certified", "COUNT(*)"),
+                ("certified", "(count( * )) AS total"),
+                ("draft", "COUNT(city)"),
+            ]
+        )
+    ]
+    db_session.add_all(metrics)
+    await db_session.flush()
+    hits = [
+        SemanticSearchHit(
+            entity_type="metric",
+            id=m.id,
+            dataset_id=ds.id,
+            name=m.name,
+            score=0.95,
+            match_source="mock",
+            snippet="",
+        )
+        for m in metrics
+    ]
+    assert _usable_evidence("任务数", hits, metrics, {"city"}) == {"COUNT(*)"}
+    decision = await select_candidate_table(
+        db_session,
+        question="任务数",
+        hits=hits[-1:],
+        open_entity_dataset_ids=set(),
+        user_ctx=catalog["ctx"],
+        domain_obj=catalog["domain"],
+        datasource_id=None,
+        allowed_datasource_ids={ds.datasource_id},
+        anchored_table=None,
+        dataset_ref=None,
+        default_dataset_id=None,
+    )
+    assert decision.candidates and all(c.scores["metric"] == 0 for c in decision.candidates)
+    assert not decision.selected_bundle
+
+
+@pytest.mark.parametrize(("score", "level"), [(0.861, 4), (0.86, 2), (0.85, 2)])
+def test_conflict_margin_strict_boundary(score: float, level: int) -> None:
+    from app.modules.nl2sql.table_selector import CandidateScoreBreakdown, _arbitrate
+
+    a, b = [
+        CandidateScoreBreakdown(uuid.uuid4(), code, code, uuid.uuid4(), uuid.uuid4(), code, 0, {})
+        for code in ("core", "asset")
+    ]
+    rows = {
+        a.dataset_id: {
+            "covered_terms": ["任务"],
+            "coverage_ratio": 1.0,
+            "table_role": "entity",
+            "name_quality": 1,
+            "score": score,
+        }
+    }
+    hit = SemanticSearchHit(
+        entity_type="metric",
+        id=uuid.uuid4(),
+        dataset_id=b.dataset_id,
+        name="办结率",
+        score=0.96,
+        match_source="strong_asset",
+        snippet="",
+    )
+    arb = _arbitrate(
+        [a, b],
+        rows,
+        {a.dataset_id: [], b.dataset_id: [hit]},
+        0.10,
+        {a.dataset_id: set(), b.dataset_id: set()},
+    )
+    assert arb and arb.level == level and arb.contenders == ([a, b] if level == 4 else [a])
+
+
+async def test_complete_physical_inventory_and_legacy_truncation(
+    db_session: AsyncSession, catalog: dict[str, Any], test_settings: Settings
+) -> None:
+    from app.modules.catalog_policy import physical_inventory
+    from app.modules.datasources.connectors.base import ColumnMeta, TableMeta
+    from app.modules.semantic.catalog import sync_table_catalog
+    from app.modules.semantic.embeddings.indexer import load_embedding_documents
+    from app.modules.semantic.schemas import TableCatalogEntryResponse
+
+    ds = catalog["entity_task"]
+    cols = [
+        ColumnMeta(name="city", data_type="text", comment="按 late_secret 处理"),
+        *[ColumnMeta(name=f"col{i}", data_type="text") for i in range(120)],
+        ColumnMeta(name="late_secret", data_type="text"),
+    ]
+    connector = _FakeConnector(
+        [
+            TableMeta(
+                schema_name="public",
+                table_name=ds.source_table,
+                table_type="table",
+                comment="任务主表 late_secret",
+                columns=cols,
+            )
+        ]
+    )
+    report = await sync_table_catalog(
+        db_session,
+        connector_resolver=lambda _: connector,
+        tenant_id=ds.tenant_id,
+        datasource_id=ds.datasource_id,
+        deactivate_missing=False,
+    )
+    assert not report.errors
+    entry = await entry_for(db_session, ds)
+    assert physical_inventory(entry) == ({c.name for c in cols}, True)
+    public = TableCatalogEntryResponse.model_validate(entry)
+    assert "_physical_columns" not in public.model_dump_json()
+    db_session.add(
+        BusinessRule(domain_id=ds.domain_id, title="测试", rule_text="依赖 late_secret", priority=1)
+    )
+    await db_session.flush()
+    provider, tr, _, _ = await ask(db_session, test_settings, catalog, "任务数", anchor=str(ds.id))
+    assert tr.execution_status == "completed"
+    prompt = json.dumps(provider.messages, ensure_ascii=False)
+    assert "late_secret" not in prompt and "按登记地市归属" in prompt
+    entry.column_comments_json = [{"name": c.name, "comment": "历史自由文本"} for c in cols[:120]]
+    entry.table_comment = "旧的任务主表说明"
+    ds.description = "旧的任务主表说明"
+    await db_session.flush()
+    assert not physical_inventory(entry)[1]
+    provider, tr, _, _ = await ask(db_session, test_settings, catalog, "任务数", anchor=str(ds.id))
+    assert tr.execution_status == "completed"
+    docs = await load_embedding_documents(db_session, tenant_id=ds.tenant_id, for_external=True)
+    output = json.dumps(provider.messages, ensure_ascii=False) + " ".join(
+        d.text for d in docs if d.dataset_id in {ds.id, None}
+    )
+    for text in ["历史自由文本", "旧的任务主表说明", "所属地市", "按登记地市归属", "late_secret"]:
+        assert text not in output

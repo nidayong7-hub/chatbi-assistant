@@ -441,10 +441,20 @@ async def test_sales_demo_seed_and_hybrid_search_with_authz(
         code="hr_payroll",
         name="薪酬表",
         source_table="hr_payroll",
+        columns_json=[{"name": "bonus", "type": "numeric"}],
         no_egress=True,
     )
     db_session.add(secret_ds)
     await db_session.flush()
+    from tests.access_helpers import grant_dataset_policy
+
+    await grant_dataset_policy(
+        db_session,
+        tenant_id=secret_ds.tenant_id,
+        role_name="admin",
+        dataset=secret_ds,
+        mode="all_rows",
+    )
     db_session.add(
         Metric(
             dataset_id=secret_ds.id,
@@ -650,10 +660,16 @@ async def test_hybrid_search_dual_channel_recalls_vector_only_match(
         name="Vector Test DS",
         source_schema="dw",
         source_table="vec_tbl",
+        columns_json=[{"name": name} for name in ["target", *(f"c{i}" for i in range(25))]],
     )
     db_session.add(dataset)
     await db_session.flush()
 
+    from tests.access_helpers import grant_dataset_policy
+
+    await grant_dataset_policy(
+        db_session, tenant_id=dataset.tenant_id, role_name="admin", dataset=dataset
+    )
     # 25 distractor metrics with strong lexical match for "销售额"
     for i in range(25):
         db_session.add(

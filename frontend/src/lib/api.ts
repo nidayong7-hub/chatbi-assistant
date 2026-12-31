@@ -659,6 +659,7 @@ function parseTwoStageSummary(raw: unknown): TraceSpanTwoStageSummary | null {
     arbitrationReason: typeof raw.arbitration_reason === "string" ? raw.arbitration_reason : undefined,
     modeledFallbackStatus:
       raw.modeled_fallback_status === "planned" || raw.modeled_fallback_status === "blocked" ||
+      raw.modeled_fallback_status === "submitted" || raw.modeled_fallback_status === "failed" ||
       raw.modeled_fallback_status === "executed" ? raw.modeled_fallback_status : undefined,
     modeledFallback: typeof raw.modeled_fallback === "boolean" ? raw.modeled_fallback : undefined,
     strongBypass: Array.isArray(raw.strong_bypass)
@@ -1624,6 +1625,7 @@ export const api = {
     datasetRef?: string | null;
     track?: "auto" | "track1_spec" | "track2_sql";
     clarificationSelected?: boolean;
+    selectedMetricId?: string;
     bindings?: DimensionBinding[];
     mockDimensions?: SemanticDimension[];
     simulateError?: boolean;
@@ -1685,6 +1687,7 @@ export const api = {
             dataset_ref: params.datasetRef ?? undefined,
             track: params.track ?? "auto",
             clarification_selected: Boolean(params.clarificationSelected),
+            selected_metric_id: params.selectedMetricId,
             bindings: params.bindings,
           } satisfies ChatAskRequest),
           signal: params.signal,

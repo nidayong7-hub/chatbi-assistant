@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.semantic import Dataset, TableCatalogEntry
 from app.modules.access.engine import extract_column_names
+from app.modules.catalog_policy import physical_inventory
 from app.modules.nl2sql.context_builder import PlannerContext
 from app.modules.nl2sql.policy_loader import ResolvedDatasetBundle
 from app.modules.query_guard import UserSecurityContext
@@ -22,6 +23,7 @@ class ModeledSchema:
     other_tables: set[str]
     comment: str
     column_comments: dict[str, str]
+    complete: bool = True
 
     def safe(self, text: str) -> bool:
         return not any(
@@ -33,7 +35,7 @@ class ModeledSchema:
         # Only attach physical comments to matched, positively authorized dataset columns.
         for col in ctx.columns:
             comment = col["comment"] or self.column_comments.get(col["name"], "")
-            col["comment"] = comment if self.safe(comment) else ""
+            col["comment"] = comment if self.complete and self.safe(comment) else ""
         for item in ctx.excluded:
             if item.asset_type == "column":
                 item.code = item.name = "[受限列]"
@@ -73,9 +75,8 @@ async def modeled_schema(
             denied.add(name.casefold())
     allowed = [name for name in names if name.casefold() not in denied]
     # Even physical drift not registered on the Dataset can occur in free-form metadata.
-    for physical in (entry.column_comments_json if entry else []) or []:
-        if isinstance(physical, dict) and physical.get("name") and physical["name"] not in allowed:
-            denied.add(str(physical["name"]).casefold())
+    physical, complete = physical_inventory(entry)
+    denied.update(physical - {name.casefold() for name in allowed})
     allowed = [name for name in allowed if name.casefold() not in denied]
     comments = {
         str(c["name"]): str(c.get("comment") or "")
@@ -95,7 +96,7 @@ async def modeled_schema(
     other_tables = {name.casefold() for name in await session.scalars(refs) if name}
     other_tables.discard(ds.source_table.casefold())
     comment = (entry.table_comment if entry else "") or ds.description or ds.name
-    schema = ModeledSchema(allowed, denied, other_tables, comment, comments)
-    if not schema.safe(comment):
+    schema = ModeledSchema(allowed, denied, other_tables, comment, comments, complete)
+    if not complete or not schema.safe(comment):
         schema.comment = ""
     return schema

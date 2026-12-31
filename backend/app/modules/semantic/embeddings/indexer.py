@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from sqlalchemy import delete, select, update
@@ -25,7 +25,15 @@ from app.db.models.semantic import (
     TableCatalogEntry,
 )
 from app.modules.access.engine import fields, restricted_columns_by_dataset
-from app.modules.catalog_policy import ambiguous_datasets, bound_to, permitted_columns
+from app.modules.catalog_policy import (
+    ambiguous_datasets,
+    authorized_names,
+    bound_to,
+    field_names,
+    permitted_columns,
+    physical_inventory,
+    safe_text,
+)
 from app.modules.semantic.embeddings.config import EmbeddingProfile
 from app.modules.semantic.embeddings.provider import (
     EmbeddingProvider,
@@ -120,16 +128,39 @@ async def load_embedding_documents(
         src_stmt = src_stmt.where(DataSource.tenant_id == tenant_id)
     sources = {s.id: s for s in (await session.execute(src_stmt)).scalars().all()}
 
+    entries = list(await session.scalars(cat_stmt))
+    catalog = {
+        e.dataset_id: e
+        for e in entries
+        if e.dataset_id in datasets and bound_to(e, datasets[e.dataset_id])
+    }
+
     def _src_no_egress(ds_obj: Dataset | None, src_id: uuid.UUID | None = None) -> bool:
         target_id = ds_obj.datasource_id if ds_obj is not None else src_id
         if target_id is None:
             return False
+        if ds_obj and ds_obj.id in catalog and catalog[ds_obj.id].no_egress:
+            return True
         src = sources.get(target_id)
         return bool(src is not None and (src.connection_meta_json or {}).get("no_egress"))
 
     restricted_by_ds = await restricted_columns_by_dataset(session, tenant_id=tenant_id)
     ambiguous = await ambiguous_datasets(session, tenant_id)
 
+    complete = {}
+    from app.modules.access.engine import extract_column_names
+
+    dims = list(await session.scalars(dim_stmt))
+    for ds in datasets.values():
+        physical, complete[ds.id] = physical_inventory(catalog.get(ds.id))
+        denied = restricted_by_ds.setdefault(ds.id, set())
+        denied.update(physical - authorized_names(ds, denied))
+        denied.update(field_names(ds) - authorized_names(ds, denied))
+    for dim in dims:
+        if dim.dataset_id in datasets and (dim.is_sensitive or dim.no_egress):
+            restricted_by_ds[dim.dataset_id].update(
+                extract_column_names(dim.column_expr) or field_names(datasets[dim.dataset_id])
+            )
     docs: list[EmbeddingDocument] = []
 
     for ds in datasets.values():
@@ -140,6 +171,7 @@ async def load_embedding_documents(
                 ds,
                 domain=domains.get(ds.domain_id),
                 restricted_cols=restricted_by_ds.get(ds.id),
+                inventory_complete=complete[ds.id],
                 source_no_egress=_src_no_egress(ds),
                 for_external=for_external,
             )
@@ -153,13 +185,15 @@ async def load_embedding_documents(
             build_metric_document(
                 m,
                 ds=m_ds,
+                restricted_cols=restricted_by_ds.get(m.dataset_id),
+                inventory_complete=complete.get(m.dataset_id, False),
                 domain=domains.get(m_ds.domain_id) if m_ds else None,
                 source_no_egress=_src_no_egress(m_ds),
                 for_external=for_external,
             )
         )
 
-    for dim in (await session.execute(dim_stmt)).scalars().all():
+    for dim in dims:
         d_ds = datasets.get(dim.dataset_id)
         if domain_id is not None and (d_ds is None or d_ds.domain_id != domain_id):
             continue
@@ -202,7 +236,7 @@ async def load_embedding_documents(
             )
         )
 
-    for entry in (await session.execute(cat_stmt)).scalars().all():
+    for entry in entries:
         if domain_id is not None and entry.domain_id != domain_id:
             continue
         e_ds = datasets.get(entry.dataset_id) if entry.dataset_id else None
@@ -225,6 +259,26 @@ async def load_embedding_documents(
             )
         )
 
+    # Recheck all free-text document types, including domain rules and dimensions.
+    for idx, doc in enumerate(docs):
+        if doc.skip_reason or not doc.text:
+            continue
+        ids = (
+            [doc.dataset_id]
+            if doc.dataset_id
+            else [ds.id for ds in datasets.values() if ds.domain_id == doc.domain_id]
+        )
+        if any(
+            did in ambiguous
+            or not safe_text(
+                doc.text,
+                restricted_by_ds.get(did, set()),
+                complete.get(did, False)
+                or doc.entity_type in {"dataset", "metric", "table_catalog"},
+            )
+            for did in ids
+        ):
+            docs[idx] = replace(doc, text="", content_hash="", skip_reason="restricted_metadata")
     return docs
 
 
@@ -403,6 +457,26 @@ class SemanticEmbeddingIndexer:
             for_external=profile.is_external_endpoint,
         )
         report.total_candidates = len(docs)
+        if not dry_run:
+            protected = {
+                doc.dataset_id for doc in docs if doc.entity_type == "dataset" and doc.no_egress
+            }
+            if protected:
+                await self._session.execute(
+                    update(SemanticEmbedding)
+                    .where(
+                        SemanticEmbedding.tenant_id == eff_tenant_id,
+                        SemanticEmbedding.dataset_id.in_(protected),
+                    )
+                    .values(status="blocked_no_egress", embedding=None, no_egress=True)
+                )
+                for model in (Dataset, Metric):
+                    key_col = Dataset.id if model is Dataset else Metric.dataset_id
+                    await self._session.execute(
+                        update(model)
+                        .where(model.tenant_id == eff_tenant_id, key_col.in_(protected))
+                        .values(embedding=None)
+                    )
 
         existing_stmt = select(SemanticEmbedding).where(
             SemanticEmbedding.tenant_id == eff_tenant_id,

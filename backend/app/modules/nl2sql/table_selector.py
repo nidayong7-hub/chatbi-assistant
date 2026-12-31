@@ -27,14 +27,18 @@ from app.db.models.semantic import (
 from app.modules.access.engine import extract_column_names, restricted_columns_by_dataset
 from app.modules.catalog_policy import (
     ambiguous_datasets,
+    authorized_names,
     column_grants,
     column_terms,
+    field_names,
+    metric_key,
     permitted_columns,
+    physical_inventory,
+    usable_metric,
 )
 from app.modules.datasources.service import can_access_datasource
 from app.modules.nl2sql.contracts import ClarificationEvent, ClarificationOption
 from app.modules.nl2sql.policy_loader import ResolvedDatasetBundle, resolve_dataset_bundle
-from app.modules.nl2sql.strong_assets import usable_metric
 from app.modules.nl2sql.table_catalog_retrieval import (
     build_catalog_entry_corpus,
     build_dataset_only_corpus,
@@ -424,8 +428,8 @@ def _usable_evidence(
                 if lexical < 0.6 or h.score < 0.45:
                     continue
             # A duplicate alias of the same calculation cannot inflate coverage.
-            formula = metric.expression_sql if metric.compute_mode == "sql" else metric.code
-            measures.add(" ".join(formula.split()))
+            if key := metric_key(metric, allowed):
+                measures.add(key)
     return measures
 
 
@@ -487,7 +491,7 @@ def _arbitrate(
             b = rows.get(top.dataset_id, {})
             missing = set(a["covered_terms"]) - set(b.get("covered_terms", []))
             if missing and a["name_quality"] > 0:
-                if abs(a["score"] - strong[top.dataset_id]) < margin:
+                if round(abs(a["score"] - strong[top.dataset_id]), 8) < margin:
                     return Arbitration(
                         4,
                         "entity_asset_conflict",
@@ -658,6 +662,54 @@ def _evaluate_granularity(
     return 0.0, None, [], []
 
 
+def metric_clarification(
+    bundle: ResolvedDatasetBundle, metrics: tuple[Metric, Metric]
+) -> ClarificationEvent:
+    ds = bundle.dataset
+    options = []
+    physical, complete = physical_inventory(bundle.catalog_entry)
+    for index, metric in enumerate(metrics, 1):
+        identities = [
+            metric.code,
+            ds.code,
+            ds.source_table,
+            ds.source_schema or "",
+            *field_names(ds),
+            *physical,
+        ]
+        label = business_label(metric.name, *identities, fallback="业务指标")
+        key = metric_key(metric, None) or ""
+        aggregate = next(
+            (
+                desc
+                for prefix, desc in [
+                    ("COUNT(*)", "记录总数"),
+                    ("COUNT(DISTINCT", "去重计数"),
+                    ("COUNT(", "非空值计数"),
+                    ("SUM(", "合计"),
+                    ("AVG(", "平均值"),
+                    ("MIN(", "最小值"),
+                    ("MAX(", "最大值"),
+                ]
+                if key.startswith(prefix)
+            ),
+            "认证口径",
+        )
+        # Accept only a standalone business phrase, never SQL, identifiers or mixed text.
+        if complete and not (bundle.no_egress or metric.no_egress):
+            phrase = business_label(metric.description or "", *identities, fallback="")
+            if phrase and phrase != label:
+                aggregate = f"{phrase}，{aggregate}"
+        options.append(
+            ClarificationOption(
+                label=f"{label}（{aggregate}，口径{index}）",
+                value=str(metric.id),
+                metric_id=str(metric.id),
+            )
+        )
+    return ClarificationEvent(question="命中多个不同口径指标，请选择。", options=options)
+
+
 def _detect_metric_conflict(
     *,
     question: str,
@@ -670,14 +722,15 @@ def _detect_metric_conflict(
     q_low = question.lower()
     metric_by_id = {m.id: m for m in metrics if m.is_active}
     ranked_ms: list[tuple[SemanticSearchHit, Metric]] = []
-    seen_ids: set[uuid.UUID] = set()
+    seen_keys: set[str] = set()
     for h in sorted(metric_hits, key=lambda x: x.score, reverse=True):
         m = metric_by_id.get(h.id)
-        if m is None or m.id in seen_ids or m.status == "deprecated":
+        if m is None or m.status != "certified":
             continue
-        if m.compute_mode == "python" and m.status != "certified":
+        key = metric_key(m, None)
+        if not key or key in seen_keys:
             continue
-        seen_ids.add(m.id)
+        seen_keys.add(key)
         ranked_ms.append((h, m))
 
     if len(ranked_ms) < 2:
@@ -693,20 +746,7 @@ def _detect_metric_conflict(
     if m1_exact != m2_exact:
         return None
 
-    # Ignore if expressions are identical
-    same_mode = m1.compute_mode == m2.compute_mode
-    same_expr = (m1.expression_sql or "").strip().lower() == (
-        m2.expression_sql or ""
-    ).strip().lower()
-    if same_mode and m1.compute_mode == "sql" and same_expr:
-        return None
-
-    # Prefer flagging certified conflicts or exact-tie semantic hits
-    if m1.status == "certified" and m2.status == "certified":
-        return m1, m2
-    if abs(h1.score - h2.score) <= 0.02 and (m1_exact and m2_exact):
-        return m1, m2
-    return None
+    return m1, m2
 
 
 async def load_authorized_datasources(
@@ -967,7 +1007,9 @@ async def select_candidate_table(
             if entry
             else build_dataset_only_corpus(ds, allowed_columns=allowed)
         )
-        usable = {m.id: m for m in metrics_by_ds.get(ds_id, []) if m.status == "certified"}
+        if user_ctx.scopes is None:
+            allowed_lower = authorized_names(ds, set())
+        usable = {m.id: m for m in metrics_by_ds.get(ds_id, []) if usable_metric(m, allowed_lower)}
         for hit in ds_hits:
             if hit.match_source == "strong_asset":
                 residual = hit.metadata.get("residual_terms") or []
@@ -991,19 +1033,8 @@ async def select_candidate_table(
             allowed_lower if user_ctx.scopes is not None else None,
         )
 
-        m_hits = [
-            h
-            for h in ds_hits
-            if h.entity_type == "metric"
-            and (
-                catalog_rows is None
-                or h.id in usable
-                and usable_metric(
-                    usable[h.id], allowed_lower if user_ctx.scopes is not None else None
-                )
-            )
-        ]
-        grouped_hits[ds_id] = [h for h in ds_hits if h.entity_type != "metric" or h in m_hits]
+        m_hits = [h for h in ds_hits if h.entity_type == "metric" and h.id in usable]
+        grouped_hits[ds_id] = [h for h in ds_hits if h.entity_type != "metric" or h.id in usable]
         d_hits = [h for h in ds_hits if h.entity_type == "dimension"]
         r_hits = [h for h in ds_hits if h.entity_type == "business_rule"]
         g_hits = [h for h in ds_hits if h.entity_type == "golden_sql"]
@@ -1040,7 +1071,9 @@ async def select_candidate_table(
             )
         channels = [h.metadata.get("channel_scores") or {} for h in (*m_hits, *t_hits, *g_hits)]
         max_non_dim_vec = max((float(ch.get("vector") or 0.0) for ch in channels), default=0.0)
-        has_high_conf_core_signal = any(h.match_source == "strong_asset" for h in ds_hits)
+        has_high_conf_core_signal = any(
+            h.match_source == "strong_asset" for h in grouped_hits[ds_id]
+        )
         if catalog_rows is None:
             # Legacy deployments without catalog synchronization still use local entity evidence.
             has_high_conf_core_signal |= (
@@ -1610,29 +1643,7 @@ async def select_candidate_table(
                             )
                             if conflict is not None:
                                 m1, m2 = conflict
-                                clar = ClarificationEvent(
-                                    question="命中多个不同口径指标，请选择。",
-                                    options=[
-                                        ClarificationOption(
-                                            label=business_label(
-                                                m1.name,
-                                                m1.code,
-                                                bundle.dataset.source_table,
-                                                fallback="业务指标1",
-                                            ),
-                                            value=str(m1.id),
-                                        ),
-                                        ClarificationOption(
-                                            label=business_label(
-                                                m2.name,
-                                                m2.code,
-                                                bundle.dataset.source_table,
-                                                fallback="业务指标2",
-                                            ),
-                                            value=str(m2.id),
-                                        ),
-                                    ],
-                                )
+                                clar = metric_clarification(bundle, conflict)
                                 return TableSelectionDecision(
                                     branch="clarification_metric_conflict",
                                     selected_bundle=bundle,
@@ -1738,7 +1749,8 @@ async def select_candidate_table(
     )
 
     # Check intra-table metric caliber conflict (generic, non-hardcoded)
-    if not clarification_selected and not (arbitration and arbitration.modeled_fallback):
+    # A generic confirmation flag cannot resolve two distinct metric formulas.
+    if not (arbitration and arbitration.modeled_fallback):
         winner_m_hits = [
             h for h in grouped_hits.get(winner.dataset_id, []) if h.entity_type == "metric"
         ]
@@ -1749,23 +1761,7 @@ async def select_candidate_table(
         )
         if conflict is not None:
             m1, m2 = conflict
-            clar = ClarificationEvent(
-                question="命中多个不同口径指标，请选择。",
-                options=[
-                    ClarificationOption(
-                        label=business_label(
-                            m1.name, m1.code, bundle.dataset.source_table, fallback="业务指标1"
-                        ),
-                        value=str(m1.id),
-                    ),
-                    ClarificationOption(
-                        label=business_label(
-                            m2.name, m2.code, bundle.dataset.source_table, fallback="业务指标2"
-                        ),
-                        value=str(m2.id),
-                    ),
-                ],
-            )
+            clar = metric_clarification(bundle, conflict)
             return TableSelectionDecision(
                 branch="clarification_metric_conflict",
                 arbitration=arbitration,

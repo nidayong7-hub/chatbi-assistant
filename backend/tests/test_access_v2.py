@@ -1,5 +1,6 @@
-"""Comprehensive tests for simplified access control, multi-role merge, schema drift,
-tenant role isolation, single-tenant auto-hide, super_admin boundaries, and Alembic 0013."""
+"""Comprehensive tests for V3 access control: functional identities, data permission groups,
+when_column_absent policy, sensitive glob matching, non-blocking schema drift, HTTP CRUD,
+tenant isolation, single-tenant auto-hide, super_admin boundaries, and Alembic 0014."""
 
 from __future__ import annotations
 
@@ -32,18 +33,20 @@ from app.modules.access.engine import (
 )
 from app.modules.access.models import (
     Attribute,
-    AttributeFilter,
+    ColumnRule,
     Config,
-    Membership,
-    Policy,
-    RoleDef,
+    DataGroup,
+    DatasetOverride,
+    DomainGrant,
+    MemberBinding,
+    RowCondition,
+    RowRule,
 )
 from app.modules.access.preview import simulate
 from app.modules.nl2sql.policy_loader import ResolvedDatasetBundle
 from app.modules.query_guard.contracts import UserSecurityContext
 from app.modules.query_guard.guardrail import SqlGlotQueryGuardrail
 from httpx import AsyncClient
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -56,11 +59,16 @@ async def _login(client: AsyncClient, username: str, password: str) -> tuple[str
     return str(body["access_token"]), body
 
 
-def _make_dataset(columns: list[str], *, tenant_id: uuid.UUID = DEFAULT_TENANT_ID) -> Dataset:
+def _make_dataset(
+    columns: list[str],
+    *,
+    domain_id: uuid.UUID | None = None,
+    tenant_id: uuid.UUID = DEFAULT_TENANT_ID,
+) -> Dataset:
     return Dataset(
         id=uuid.uuid4(),
         tenant_id=tenant_id,
-        domain_id=uuid.uuid4(),
+        domain_id=domain_id or uuid.uuid4(),
         datasource_id=uuid.uuid4(),
         code="orders",
         name="Orders",
@@ -70,75 +78,96 @@ def _make_dataset(columns: list[str], *, tenant_id: uuid.UUID = DEFAULT_TENANT_I
     )
 
 
-def test_multi_role_merge_tiers_export_rows_and_strictest_cls() -> None:
-    ds = _make_dataset(["region", "dept", "amount", "phone", "secret"])
+def test_multi_group_merge_export_rows_and_strictest_cls() -> None:
+    dom_id = uuid.uuid4()
+    ds = _make_dataset(
+        ["region", "dept", "amount", "phone", "address_type", "home_address", "secret"],
+        domain_id=dom_id,
+    )
     cfg = Config(
         attributes={
-            "region": Attribute(name="region", options=["华东", "华南", "华北"]),
-            "dept": Attribute(name="dept", options=["销售", "财务"]),
+            "region": Attribute(name="region", label="大区", options=["华东", "华南", "华北"]),
+            "dept": Attribute(name="dept", label="部门", options=["销售", "财务"]),
         },
-        role_defs={
-            "role_east": RoleDef(tier="viewer", can_export=False),
-            "role_south": RoleDef(tier="analyst", can_export=True),
-            "role_missing": RoleDef(tier="viewer", can_export=False),
+        data_groups={
+            "grp_east": DataGroup(
+                id="grp_east",
+                name="华东销售组",
+                can_export=False,
+                domains=[DomainGrant(domain_id=dom_id, include_future=True)],
+                row_rule=RowRule(
+                    mode="by_attributes",
+                    conditions=[RowCondition(attribute="region", match_columns=["region"])],
+                    when_column_absent="allow_all",
+                ),
+                column_rule=ColumnRule(
+                    sensitive_action="mask_partial",
+                    match_columns=["*phone", "phone", "*_address"],
+                ),
+            ),
+            "grp_south": DataGroup(
+                id="grp_south",
+                name="华南导出组",
+                can_export=True,
+                domains=[DomainGrant(domain_id=dom_id, include_future=True)],
+                row_rule=RowRule(
+                    mode="by_attributes",
+                    conditions=[
+                        RowCondition(attribute="region", match_columns=["region"]),
+                        RowCondition(attribute="dept", match_columns=["dept"]),
+                    ],
+                ),
+                column_rule=ColumnRule(
+                    sensitive_action="deny",
+                    match_columns=["phone", "secret"],
+                ),
+            ),
+            "grp_missing": DataGroup(
+                id="grp_missing",
+                name="缺标签测试组",
+                can_export=False,
+                domains=[DomainGrant(domain_id=dom_id, include_future=True)],
+                row_rule=RowRule(
+                    mode="by_attributes",
+                    conditions=[RowCondition(attribute="dept", match_columns=["dept"])],
+                ),
+                column_rule=ColumnRule(sensitive_action="allow"),
+            ),
         },
-        policies=[
-            Policy(
-                role="role_east",
-                dataset=ds.id,
-                mode="by_attributes",
-                filters=[AttributeFilter(column="region", attribute="region")],
-                columns={
-                    "region": "allow",
-                    "dept": "allow",
-                    "amount": "allow",
-                    "phone": "mask_partial",
-                    "secret": "allow",
-                },
-            ),
-            Policy(
-                role="role_south",
-                dataset=ds.id,
-                mode="by_attributes",
-                filters=[
-                    AttributeFilter(column="region", attribute="region"),
-                    AttributeFilter(column="dept", attribute="dept"),
-                ],
-                columns={
-                    "region": "allow",
-                    "dept": "allow",
-                    "amount": "allow",
-                    "phone": "deny",
-                    "secret": "mask_partial",
-                },
-            ),
-            Policy(
-                role="role_missing",
-                dataset=ds.id,
-                mode="by_attributes",
-                filters=[AttributeFilter(column="dept", attribute="dept")],
-                columns={"region": "allow", "dept": "allow", "amount": "allow"},
-            ),
-        ],
     )
 
-    # 1. Tier takes highest (analyst > viewer), export takes OR (True).
-    tier, can_export, caps = merged_capabilities(cfg, ["role_east", "role_south"])
+    # 1. Single functional tier + export OR from data groups
+    tier, can_export, caps = merged_capabilities(
+        cfg,
+        ["analyst"],
+        MemberBinding(groups=["grp_east", "grp_south"]),
+    )
     assert tier == "analyst"
     assert can_export is True
     assert "semantic:manage" in caps
-    assert "trace:view_dev" in caps
     assert "results:export" in caps
     assert "governance:manage" not in caps
-    assert "explorer:browse_raw" not in caps
-    assert "chat:unmodeled_query" not in caps
 
-    # 2. Both role_east (has region) and role_missing (missing dept) -> union keeps role_east!
+    # 2. Sensitive glob matches home_address/phone without false-positive on address_type
+    res_east = decision(
+        ds,
+        cfg,
+        MemberBinding(groups=["grp_east"], values={"region": ["华东"]}),
+        ["viewer"],
+        has_admin_tier=False,
+    )
+    assert res_east["row_mode"] == "filtered"
+    assert res_east["columns"]["phone"] == "mask_partial"
+    assert res_east["columns"]["home_address"] == "mask_partial"
+    assert res_east["columns"]["address_type"] == "allow"
+    assert res_east["columns"]["amount"] == "allow"
+
+    # 3. Partial missing attribute across 2 groups -> union keeps valid group
     res_partial = decision(
         ds,
         cfg,
-        Membership(values={"region": ["华东"]}),
-        ["role_east", "role_missing"],
+        MemberBinding(groups=["grp_east", "grp_missing"], values={"region": ["华东"]}),
+        ["viewer"],
         has_admin_tier=False,
     )
     assert res_partial["row_mode"] == "filtered"
@@ -146,17 +175,13 @@ def test_multi_role_merge_tiers_export_rows_and_strictest_cls() -> None:
     assert res_partial["groups"][0] == [
         {"column": "region", "attribute": "region", "values": ["华东"]}
     ]
-    # Unclassified columns in role_missing default to deny -> strictest wins!
-    assert res_partial["columns"]["phone"] == "deny"
-    assert res_partial["columns"]["secret"] == "deny"
-    assert res_partial["columns"]["amount"] == "allow"
 
-    # 3. ALL granting roles missing required attribute -> fail-closed empty scope (1 = 0).
+    # 4. ALL granting groups missing required attribute -> fail-closed empty scope (1 = 0)
     res_empty = decision(
         ds,
         cfg,
-        Membership(values={}),
-        ["role_east", "role_missing"],
+        MemberBinding(groups=["grp_east", "grp_missing"], values={}),
+        ["viewer"],
         has_admin_tier=False,
     )
     assert res_empty["row_mode"] == "empty"
@@ -164,53 +189,106 @@ def test_multi_role_merge_tiers_export_rows_and_strictest_cls() -> None:
     rls, _cls = rules_for(res_empty)
     assert len(rls) == 1 and rls[0].scope == {"mode": "empty", "groups": []}
 
-    # 4. Strictest CLS merge: role_east (mask_partial phone, allow secret)
-    #    + role_south (deny phone, mask_partial secret) -> deny phone, mask_partial secret.
+    # 5. Strictest CLS merge across groups: mask_partial + deny -> deny
     res_both = decision(
         ds,
         cfg,
-        Membership(values={"region": ["华东", "华南"], "dept": ["销售"]}),
-        ["role_east", "role_south"],
+        MemberBinding(
+            groups=["grp_east", "grp_south"],
+            values={"region": ["华东", "华南"], "dept": ["销售"]},
+        ),
+        ["analyst"],
         has_admin_tier=False,
     )
     assert res_both["columns"]["phone"] == "deny"
-    assert res_both["columns"]["secret"] == "mask_partial"
+    assert res_both["columns"]["secret"] == "deny"
+    assert res_both["columns"]["home_address"] == "mask_partial"
     assert res_both["columns"]["amount"] == "allow"
 
 
-def test_schema_drift_keeps_old_columns_and_denies_new_column() -> None:
-    ds = _make_dataset(["region", "amount", "phone", "new_margin"])
+def test_when_column_absent_allow_all_vs_deny_all_and_override() -> None:
+    dom_id = uuid.uuid4()
+    dict_ds = _make_dataset(["item_id", "item_name"], domain_id=dom_id)
     cfg = Config(
-        attributes={"region": Attribute(name="region", options=["华东"])},
-        policies=[
-            Policy(
-                role="viewer",
-                dataset=ds.id,
-                mode="by_attributes",
-                filters=[AttributeFilter(column="region", attribute="region")],
-                # Only old columns configured; `new_margin` appeared after schema drift.
-                columns={"region": "allow", "amount": "allow", "phone": "mask_partial"},
-            )
-        ],
+        attributes={"belong_city": Attribute(name="belong_city", options=["深圳市"])},
+        data_groups={
+            "city_allow": DataGroup(
+                id="city_allow",
+                name="市局默认放行公共表",
+                domains=[DomainGrant(domain_id=dom_id, include_future=True)],
+                row_rule=RowRule(
+                    mode="by_attributes",
+                    conditions=[
+                        RowCondition(attribute="belong_city", match_columns=["belong_city"])
+                    ],
+                    when_column_absent="allow_all",
+                ),
+            ),
+            "city_strict": DataGroup(
+                id="city_strict",
+                name="市局严格拒绝无列表",
+                domains=[DomainGrant(domain_id=dom_id, include_future=True)],
+                row_rule=RowRule(
+                    mode="by_attributes",
+                    conditions=[
+                        RowCondition(attribute="belong_city", match_columns=["belong_city"])
+                    ],
+                    when_column_absent="deny_all",
+                ),
+            ),
+        },
     )
-    res = decision(
-        ds,
+
+    res_allow = decision(
+        dict_ds,
         cfg,
-        Membership(values={"region": ["华东"]}),
+        MemberBinding(groups=["city_allow"], values={"belong_city": ["深圳市"]}),
         ["viewer"],
         has_admin_tier=False,
     )
-    # Must NOT fail with stale binding error.
-    assert "reason" not in res
-    assert res["columns"]["region"] == "allow"
-    assert res["columns"]["amount"] == "allow"
-    assert res["columns"]["phone"] == "mask_partial"
-    assert res["columns"]["new_margin"] == "deny"
-    assert res["unclassified_columns"] == ["new_margin"]
+    assert res_allow["row_mode"] == "all_rows"
+    assert res_allow["absent_columns_allowed"] is True
+
+    res_deny = decision(
+        dict_ds,
+        cfg,
+        MemberBinding(groups=["city_strict"], values={"belong_city": ["深圳市"]}),
+        ["viewer"],
+        has_admin_tier=False,
+    )
+    assert res_deny["row_mode"] == "empty"
+    assert res_deny["absent_column_blocked"] is True
+
+    # Single-dataset override can deny_all even on an allow_all group
+    cfg.data_groups["city_allow"].overrides[str(dict_ds.id)] = DatasetOverride(row_mode="deny_all")
+    res_ov = decision(
+        dict_ds,
+        cfg,
+        MemberBinding(groups=["city_allow"], values={"belong_city": ["深圳市"]}),
+        ["viewer"],
+        has_admin_tier=False,
+    )
+    assert res_ov["row_mode"] == "empty"
+
+
+def test_admin_out_of_the_box_and_non_blocking_drift_reminder() -> None:
+    ds = _make_dataset(["region", "amount", "new_margin"])
+    # Empty config (just like fresh tenant or post-migration) -> admin is NEVER locked out!
+    res_empty_cfg = decision(ds, Config(), MemberBinding(), ["admin"], has_admin_tier=True)
+    assert res_empty_cfg["row_mode"] == "all_rows"
+    assert res_empty_cfg["columns"] == {"region": "allow", "amount": "allow", "new_margin": "allow"}
+    assert res_empty_cfg["unreviewed_columns"] == []
+
+    # With known_columns baseline -> surfaces non-blocking unreviewed_columns reminder
+    cfg = Config(known_columns={str(ds.id): ["region", "amount"]})
+    res_drift = decision(ds, cfg, MemberBinding(), ["admin"], has_admin_tier=True)
+    assert res_drift["columns"]["new_margin"] == "allow"
+    assert res_drift["unreviewed_columns"] == ["new_margin"]
 
 
 def test_synthetic_preview_executes_guardrail_filtered_and_empty() -> None:
-    ds = _make_dataset(["region", "amount", "phone"])
+    dom_id = uuid.uuid4()
+    ds = _make_dataset(["region", "amount", "phone"], domain_id=dom_id)
     source = DataSource(
         id=ds.datasource_id,
         tenant_id=DEFAULT_TENANT_ID,
@@ -224,22 +302,28 @@ def test_synthetic_preview_executes_guardrail_filtered_and_empty() -> None:
         last_test_status="ok_readonly",
         max_rows=100,
     )
-    domain = Domain(id=ds.domain_id, tenant_id=DEFAULT_TENANT_ID, code="sales", name="Sales")
+    domain = Domain(id=dom_id, tenant_id=DEFAULT_TENANT_ID, code="sales", name="Sales")
     cfg = Config(
         attributes={"region": Attribute(name="region", options=["华东", "华南"])},
-        policies=[
-            Policy(
-                role="viewer",
-                dataset=ds.id,
-                mode="by_attributes",
-                filters=[AttributeFilter(column="region", attribute="region")],
-                columns={"region": "allow", "amount": "allow", "phone": "mask_partial"},
+        data_groups={
+            "sales_grp": DataGroup(
+                id="sales_grp",
+                name="销售组",
+                domains=[DomainGrant(domain_id=dom_id, include_future=True)],
+                row_rule=RowRule(
+                    mode="by_attributes",
+                    conditions=[RowCondition(attribute="region", match_columns=["region"])],
+                ),
+                column_rule=ColumnRule(sensitive_action="mask_partial", match_columns=["phone"]),
             )
-        ],
+        },
     )
-    # Valid attribute -> sees only matching synthetic row, phone masked.
     scope_ok = decision(
-        ds, cfg, Membership(values={"region": ["华东"]}), ["viewer"], has_admin_tier=False
+        ds,
+        cfg,
+        MemberBinding(groups=["sales_grp"], values={"region": ["华东"]}),
+        ["viewer"],
+        has_admin_tier=False,
     )
     rls, cls = rules_for(scope_ok)
     ctx_ok = UserSecurityContext(
@@ -266,7 +350,13 @@ def test_synthetic_preview_executes_guardrail_filtered_and_empty() -> None:
     assert "*" in str(ok_rows[0]["values"][2])
 
     # Missing attribute -> fail-closed 1=0 -> 0 rows returned!
-    scope_empty = decision(ds, cfg, Membership(values={}), ["viewer"], has_admin_tier=False)
+    scope_empty = decision(
+        ds,
+        cfg,
+        MemberBinding(groups=["sales_grp"], values={}),
+        ["viewer"],
+        has_admin_tier=False,
+    )
     rls_e, cls_e = rules_for(scope_empty)
     bundle_empty = ResolvedDatasetBundle(
         domain=domain,
@@ -286,151 +376,202 @@ def test_synthetic_preview_executes_guardrail_filtered_and_empty() -> None:
     assert "1 = 0" in guarded.guarded_sql
 
 
-async def test_admin_default_all_datasets_with_cls_and_audit(
+async def test_access_v3_http_crud_and_sync_member_attributes(
     client: AsyncClient,
     db_session: AsyncSession,
     seeded_users: dict[str, dict[str, object]],
 ) -> None:
     dom_id = seeded_users["viewer"]["domain_id"]
     src = DataSource(
-        id=uuid.uuid4(),
         tenant_id=DEFAULT_TENANT_ID,
-        name="dw",
+        name="dw_v3",
         engine_type="postgres",
-        connection_meta_json={"host": "10.0.0.1"},
         credentials_encrypted="x",
         encryption_key_version=1,
         is_read_only=True,
         is_active=True,
         last_test_status="ok_readonly",
     )
+    db_session.add(src)
+    await db_session.flush()
     ds = Dataset(
-        id=uuid.uuid4(),
         tenant_id=DEFAULT_TENANT_ID,
         domain_id=dom_id,
         datasource_id=src.id,
-        code="sales_orders",
-        name="Sales Orders",
+        code="sales_orders_v3",
+        name="销售订单 V3",
         source_schema="public",
-        source_table="sales_orders",
+        source_table="sales_orders_v3",
         columns_json=[
             {"name": "region", "type": "VARCHAR"},
             {"name": "amount", "type": "NUMERIC"},
             {"name": "customer_phone", "type": "VARCHAR"},
         ],
-    )
-    db_session.add_all([src, ds])
-    await db_session.commit()
-
-    token, login_body = await _login(client, "admin", "AdminPass!2026")
-    user = login_body["user"]
-    assert user["tier"] == "admin"
-    assert user["can_export"] is True
-    assert user["multi_tenant_enabled"] is False
-    assert user["tenant_count"] == 1
-    for op in (
-        "governance:manage",
-        "datasources:manage",
-        "semantic:manage",
-        "semantic:read",
-        "trace:view_dev",
-        "trace:read",
-        "explorer:browse_raw",
-        "chat:unmodeled_query",
-        "results:export",
-    ):
-        assert op in user["capabilities"], f"missing {op}"
-    assert str(dom_id) in user["allowed_domain_ids"]
-
-    # Create a second admin to configure CLS masking on `admin` (respects SELF_CHANGE guard).
-    admin_role = await db_session.scalar(
-        select(Role).where(Role.tenant_id == DEFAULT_TENANT_ID, Role.name == "admin")
-    )
-    admin2 = User(
-        tenant_id=DEFAULT_TENANT_ID,
-        username="admin2",
-        email="admin2@example.com",
-        display_name="Second Admin",
-        password_hash=hash_password("Admin2Pass!2026"),
         is_active=True,
     )
-    db_session.add(admin2)
-    await db_session.flush()
-    db_session.add(UserRole(user_id=admin2.id, role_id=admin_role.id))
+    db_session.add(ds)
     await db_session.commit()
 
-    # Configure CLS masking on `admin` role via AccessState (must NOT be bypassed!).
-    headers = {"Authorization": f"Bearer {token}"}
-    state = await db_session.get(AccessState, DEFAULT_TENANT_ID)
-    cfg = Config.model_validate(state.config or {})
-    cfg.policies.append(
-        Policy(
-            role="admin",
-            dataset=ds.id,
-            mode="all_rows",
-            filters=[],
-            columns={
-                "region": "allow",
-                "amount": "allow",
-                "customer_phone": "mask_partial",
-            },
-        )
+    tok, _ = await _login(client, "admin", str(seeded_users["admin"]["password"]))
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    # 1. Admin immediately sees dataset in /auth/me/permissions even with empty access_state!
+    perms = (await client.get("/api/v1/auth/me/permissions", headers=headers)).json()
+    assert any(
+        d["dataset_code"] == "sales_orders_v3"
+        for dom in perms["domains"]
+        for d in dom["datasets"]
     )
-    state.config = cfg.model_dump(mode="json")
-    state.revision += 1
-    await db_session.commit()
 
-    # SELF_CHANGE guard forbids admin from altering policies on their own role via HTTP.
+    # 2. Create attribute `region`
     snap = (await client.get("/api/v1/access", headers=headers)).json()
-    self_put = await client.put(
+    r1 = await client.put(
         "/api/v1/access",
         headers=headers,
         json={
             "revision": snap["revision"],
-            "policy": {
-                "role": "admin",
-                "dataset": str(ds.id),
-                "mode": "all_rows",
-                "filters": [],
-                "columns": {"region": "allow", "amount": "allow", "customer_phone": "allow"},
-            },
+            "attribute": {"name": "region", "label": "所属大区", "options": ["华东", "华南"]},
         },
     )
-    assert self_put.status_code == 403
-    assert self_put.json()["code"] == "SELF_CHANGE"
+    assert r1.status_code == 200, r1.text
+    rev = r1.json()["revision"]
 
-    # Re-login? No need — policy applies immediately on next request!
-    # Verify restricted_columns_by_dataset picks up `customer_phone`.
-    restricted = await restricted_columns_by_dataset(db_session, tenant_id=DEFAULT_TENANT_ID)
-    assert restricted[ds.id] == {"customer_phone"}
-
-    # Verify admin's /auth/me/permissions shows `customer_phone` masked.
-    perms = (await client.get("/api/v1/auth/me/permissions", headers=headers)).json()
-    ds_summary = perms["domains"][0]["datasets"][0]
-    assert ds_summary["row_scope_status"] == "unrestricted"
-    assert any(
-        c["column_name"] == "customer_phone" and c["action"] == "mask_partial"
-        for c in ds_summary["masked_columns"]
-    )
-
-    # Verify schema drift via Access snapshot: adding column marks it unclassified.
-    ds.columns_json = [*ds.columns_json, {"name": "vip_score", "type": "INT"}]
-    await db_session.commit()
-    snap2 = (await client.get("/api/v1/access", headers=headers)).json()
-    pol = next(p for p in snap2["policies"] if p["role"] == "admin")
-    assert pol["unclassified_columns"] == ["vip_score"]
-
-    # Sync member attributes hook (OIDC-ready).
-    attr_res = await client.put(
+    # 3. Create domain-level DataGroup
+    r2 = await client.put(
         "/api/v1/access",
         headers=headers,
         json={
-            "revision": snap2["revision"],
-            "attribute": {"name": "region", "options": ["华东", "华南"]},
+            "revision": rev,
+            "group": {
+                "id": "east_sales",
+                "name": "大区销售组",
+                "description": "按大区过滤并脱敏手机",
+                "can_export": True,
+                "domains": [{"domain_id": str(dom_id), "include_future": True}],
+                "extra_datasets": [],
+                "row_rule": {
+                    "mode": "by_attributes",
+                    "conditions": [{"attribute": "region", "match_columns": ["region"]}],
+                    "when_column_absent": "allow_all",
+                },
+                "column_rule": {
+                    "sensitive_action": "mask_partial",
+                    "match_columns": ["*phone"],
+                },
+                "overrides": {},
+            },
         },
     )
-    assert attr_res.status_code == 200
+    assert r2.status_code == 200, r2.text
+    rev = r2.json()["revision"]
+
+    # 4. Copy group
+    r3 = await client.put(
+        "/api/v1/access",
+        headers=headers,
+        json={
+            "revision": rev,
+            "copy_group": {"source_id": "east_sales", "name": "大区销售组-副本"},
+        },
+    )
+    assert r3.status_code == 200, r3.text
+    rev = r3.json()["revision"]
+
+    # 5. Bind viewer to `east_sales` + `region=["华东"]` via single Account edit
     viewer_id = seeded_users["viewer"]["id"]
+    r4 = await client.put(
+        "/api/v1/access",
+        headers=headers,
+        json={
+            "revision": rev,
+            "account": {
+                "id": str(viewer_id),
+                "username": "viewer",
+                "display_name": "Viewer User",
+                "email": "viewer@example.com",
+                "tier": "viewer",
+                "is_super_admin": False,
+                "groups": ["east_sales"],
+                "values": {"region": ["华东"]},
+                "active": True,
+            },
+        },
+    )
+    assert r4.status_code == 200, r4.text
+    rev = r4.json()["revision"]
+
+    # 6. Deleting a group with members must be blocked (400)
+    r_del_fail = await client.put(
+        "/api/v1/access",
+        headers=headers,
+        json={"revision": rev, "delete_group": "east_sales"},
+    )
+    assert r_del_fail.status_code == 400
+
+    # 7. SELF_CHANGE forbids admin from modifying own account
+    r_self = await client.put(
+        "/api/v1/access",
+        headers=headers,
+        json={
+            "revision": rev,
+            "account": {
+                "id": str(seeded_users["admin"]["id"]),
+                "username": "admin",
+                "display_name": "Admin",
+                "email": "admin@example.com",
+                "tier": "viewer",
+                "groups": [],
+                "values": {},
+                "active": True,
+            },
+        },
+    )
+    assert r_self.status_code == 403
+    assert r_self.json()["code"] == "SELF_CHANGE"
+
+    # 8. Preview endpoint works for viewer on ds
+    prev = await client.get(
+        f"/api/v1/access/preview/{viewer_id}?dataset={ds.id}",
+        headers=headers,
+    )
+    assert prev.status_code == 200, prev.text
+    pbody = prev.json()
+    assert pbody["tier"] == "viewer"
+    assert pbody["can_export"] is True
+    assert pbody["row_mode"] == "filtered"
+    assert any(
+        c["column"] == "customer_phone" and c["action"] == "mask_partial"
+        for c in pbody["protection"]
+    )
+
+    # 9. restricted_columns_by_dataset picks up customer_phone
+    restricted = await restricted_columns_by_dataset(db_session, tenant_id=DEFAULT_TENANT_ID)
+    assert "customer_phone" in restricted[ds.id]
+
+    # 10. Schema drift + ack_columns clears unreviewed_columns
+    ds.columns_json = [*ds.columns_json, {"name": "vip_score", "type": "INT"}]
+    state = await db_session.get(AccessState, DEFAULT_TENANT_ID)
+    assert state is not None
+    cfg = Config.model_validate(state.config)
+    cfg.known_columns[str(ds.id)] = ["region", "amount", "customer_phone"]
+    state.config = cfg.model_dump(mode="json")
+    await db_session.commit()
+
+    snap_drift = (await client.get("/api/v1/access", headers=headers)).json()
+    ds_snap = next(d for d in snap_drift["datasets"] if d["id"] == str(ds.id))
+    assert ds_snap["unreviewed_columns"] == ["vip_score"]
+
+    r_ack = await client.put(
+        "/api/v1/access",
+        headers=headers,
+        json={"revision": snap_drift["revision"], "ack_columns": {"dataset_id": str(ds.id)}},
+    )
+    assert r_ack.status_code == 200, r_ack.text
+    snap_acked = (await client.get("/api/v1/access", headers=headers)).json()
+    ds_acked = next(d for d in snap_acked["datasets"] if d["id"] == str(ds.id))
+    assert ds_acked["unreviewed_columns"] == []
+
+    # 11. sync_member_attributes preserves data group bindings
     await sync_member_attributes(
         db_session,
         tenant_id=DEFAULT_TENANT_ID,
@@ -439,11 +580,13 @@ async def test_admin_default_all_datasets_with_cls_and_audit(
     )
     await db_session.commit()
     viewer_obj = await db_session.get(User, viewer_id)
+    assert viewer_obj is not None
     v_ctx = await build_context(db_session, viewer_obj, ["viewer"])
     assert v_ctx.properties == {"region": ["华东", "华南"]}
+    assert v_ctx.data_groups == ["east_sales"]
 
 
-async def test_same_name_roles_isolated_across_tenants_and_single_tenant_flag(
+async def test_same_name_groups_isolated_across_tenants_and_single_tenant_flag(
     client: AsyncClient,
     db_session: AsyncSession,
     seeded_users: dict[str, dict[str, object]],
@@ -469,13 +612,11 @@ async def test_same_name_roles_isolated_across_tenants_and_single_tenant_flag(
     db_session.add(UserRole(user_id=sa_user.id, role_id=sa_role.id))
     await db_session.commit()
 
-    # Single tenant -> multi_tenant_enabled=False, super_admin has ONLY platform:manage_tenants.
     sa_tok, sa_body = await _login(client, "platform_sa", "SuperPass!2026")
     assert sa_body["user"]["multi_tenant_enabled"] is False
     assert sa_body["user"]["tenant_count"] == 1
     assert sa_body["user"]["capabilities"] == ["platform:manage_tenants"]
 
-    # Create 2nd tenant -> multi_tenant_enabled flips to True.
     create_t = await client.post(
         "/api/v1/platform/tenants",
         headers={"Authorization": f"Bearer {sa_tok}"},
@@ -498,7 +639,7 @@ async def test_same_name_roles_isolated_across_tenants_and_single_tenant_flag(
     assert a_body["user"]["tenant_count"] == 2
     assert b_body["user"]["multi_tenant_enabled"] is True
 
-    # Both tenants create a custom role named "华东销售" with NO conflict.
+    # Both tenants create a data group named "华东销售组" with independent export toggles
     a_snap = (
         await client.get("/api/v1/access", headers={"Authorization": f"Bearer {a_tok}"})
     ).json()
@@ -511,7 +652,7 @@ async def test_same_name_roles_isolated_across_tenants_and_single_tenant_flag(
         headers={"Authorization": f"Bearer {a_tok}"},
         json={
             "revision": a_snap["revision"],
-            "role": {"name": "华东销售", "tier": "viewer", "can_export": True},
+            "group": {"id": "east_grp", "name": "华东销售组", "can_export": True},
         },
     )
     r_b = await client.put(
@@ -519,34 +660,36 @@ async def test_same_name_roles_isolated_across_tenants_and_single_tenant_flag(
         headers={"Authorization": f"Bearer {b_tok}"},
         json={
             "revision": b_snap["revision"],
-            "role": {"name": "华东销售", "tier": "analyst", "can_export": False},
+            "group": {"id": "east_grp", "name": "华东销售组", "can_export": False},
         },
     )
     assert r_a.status_code == 200, r_a.text
     assert r_b.status_code == 200, r_b.text
 
-    a_roles = {
-        r["name"]: r
-        for r in (
+    a_grps = {
+        g["id"]: g
+        for g in (
             await client.get("/api/v1/access", headers={"Authorization": f"Bearer {a_tok}"})
-        ).json()["roles"]
+        ).json()["data_groups"]
     }
-    b_roles = {
-        r["name"]: r
-        for r in (
+    b_grps = {
+        g["id"]: g
+        for g in (
             await client.get("/api/v1/access", headers={"Authorization": f"Bearer {b_tok}"})
-        ).json()["roles"]
+        ).json()["data_groups"]
     }
-    assert a_roles["华东销售"]["tier"] == "viewer" and a_roles["华东销售"]["can_export"] is True
-    assert b_roles["华东销售"]["tier"] == "analyst" and b_roles["华东销售"]["can_export"] is False
+    assert a_grps["east_grp"]["can_export"] is True
+    assert b_grps["east_grp"]["can_export"] is False
 
 
-def test_alembic_0013_upgrade_and_downgrade_roundtrip(
+def test_alembic_0014_upgrade_and_downgrade_roundtrip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import json
+
     from app.core.config import get_settings
 
-    db_file = tmp_path / "mig0013.db"
+    db_file = tmp_path / "mig0014.db"
     async_url = f"sqlite+aiosqlite:///{db_file}"
     sync_url = f"sqlite:///{db_file}"
     monkeypatch.setenv("DATABASE_URL", async_url)
@@ -557,65 +700,121 @@ def test_alembic_0013_upgrade_and_downgrade_roundtrip(
     cfg.set_main_option("script_location", str(backend_dir / "alembic"))
 
     try:
-        # Upgrade to 0012 (V1 tables & users.attributes_json exist).
-        alembic_command.upgrade(cfg, "0012_multi_tenant")
-        eng = sa.create_engine(sync_url)
-        with eng.begin() as conn:
-            insp = sa.inspect(conn)
-            tables = set(insp.get_table_names())
-            assert {"domain_permissions", "rls_policies", "cls_policies"} <= tables
-            assert "attributes_json" in {c["name"] for c in insp.get_columns("users")}
-
-        # Upgrade to 0013 (drops V1 tables + users.attributes_json, tenant-scopes roles).
         alembic_command.upgrade(cfg, "0013_simplify_access")
+        eng = sa.create_engine(sync_url)
+        pb_tid = uuid.uuid4()
+        dom_id = uuid.uuid4()
+        custom_role_id = uuid.uuid4()
+        u_dev_id = uuid.uuid4()
+        u_sz_id = uuid.uuid4()
         with eng.begin() as conn:
-            insp = sa.inspect(conn)
-            tables = set(insp.get_table_names())
-            assert not ({"domain_permissions", "rls_policies", "cls_policies"} & tables)
-            assert "attributes_json" not in {c["name"] for c in insp.get_columns("users")}
-            assert "tenant_id" in {c["name"] for c in insp.get_columns("roles")}
-            # Two tenants can share the same role name.
-            t2_id = uuid.uuid4()
             conn.execute(
                 sa.text(
                     "INSERT INTO tenants "
                     "(id, code, name, status, plan, is_default, quota_json, settings_json) "
-                    "VALUES (:id, 't2', 'T2', 'active', 'standard', 0, '{}', '{}')"
+                    "VALUES (:id, 'police_bureau', '粤湾公安情指中心', "
+                    "'active', 'standard', 0, '{}', '{}')"
                 ),
-                {"id": t2_id.hex},
+                {"id": pb_tid.hex},
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO domains "
+                    "(id, tenant_id, code, name, description, is_active, "
+                    "egress_dlp_level, no_egress) "
+                    "VALUES (:id, :tid, 'case_situation', '公安案件态势域', '', 1, 'L2', 0)"
+                ),
+                {"id": dom_id.hex, "tid": pb_tid.hex},
             )
             conn.execute(
                 sa.text(
                     "INSERT INTO roles (id, tenant_id, name, description, scope, is_system) "
-                    "VALUES (:id, :tid, '华东销售', '', 'tenant', 0)"
+                    "VALUES (:id, :tid, 'v2_case_city', '', 'tenant', 0)"
                 ),
-                {"id": uuid.uuid4().hex, "tid": DEFAULT_TENANT_ID.hex},
+                {"id": custom_role_id.hex, "tid": pb_tid.hex},
+            )
+            for uid, uname in ((u_dev_id, "case_dev"), (u_sz_id, "case_sz_analyst")):
+                conn.execute(
+                    sa.text(
+                        "INSERT INTO users "
+                        "(id, tenant_id, username, email, display_name, password_hash, is_active) "
+                        "VALUES (:id, :tid, :u, :e, :u, 'x', 1)"
+                    ),
+                    {"id": uid.hex, "tid": pb_tid.hex, "u": uname, "e": f"{uname}@pb.local"},
+                )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO user_roles (id, user_id, role_id) VALUES (:id, :uid, :rid)"
+                ),
+                {"id": uuid.uuid4().hex, "uid": u_sz_id.hex, "rid": custom_role_id.hex},
             )
             conn.execute(
                 sa.text(
-                    "INSERT INTO roles (id, tenant_id, name, description, scope, is_system) "
-                    "VALUES (:id, :tid, '华东销售', '', 'tenant', 0)"
+                    "INSERT INTO access_state (tenant_id, revision, config) VALUES (:tid, 10, :cfg)"
                 ),
-                {"id": uuid.uuid4().hex, "tid": t2_id.hex},
+                {
+                    "tid": pb_tid.hex,
+                    "cfg": json.dumps(
+                        {
+                            "attributes": {
+                                "belong_city": {"name": "belong_city", "options": ["深圳市"]}
+                            },
+                            "members": {str(u_sz_id): {"values": {"belong_city": ["深圳市"]}}},
+                            "role_defs": {},
+                            "policies": [],
+                            "dataset_classified": {},
+                        }
+                    ),
+                },
             )
 
-        # Downgrade refuses while duplicate role names exist across tenants.
-        with pytest.raises(RuntimeError, match="duplicate role name"):
-            alembic_command.downgrade(cfg, "0012_multi_tenant")
-
-        # Remove duplicate role, then downgrade cleanly restores V1 schema.
+        # Upgrade to 0014
+        alembic_command.upgrade(cfg, "0014_data_groups_access")
         with eng.begin() as conn:
-            conn.execute(sa.text("DELETE FROM roles WHERE name = '华东销售'"))
-        alembic_command.downgrade(cfg, "0012_multi_tenant")
-        with eng.begin() as conn:
-            insp = sa.inspect(conn)
-            tables = set(insp.get_table_names())
-            assert {"domain_permissions", "rls_policies", "cls_policies"} <= tables
-            assert "attributes_json" in {c["name"] for c in insp.get_columns("users")}
-            assert "tenant_id" not in {c["name"] for c in insp.get_columns("roles")}
+            # Custom role v2_case_city removed; only built-in roles remain for police_bureau
+            pb_roles = set(
+                conn.execute(
+                    sa.text("SELECT name FROM roles WHERE tenant_id = :tid"), {"tid": pb_tid.hex}
+                ).scalars()
+            )
+            assert pb_roles == {"viewer", "analyst", "admin"}
 
-        # Re-upgrade back to head.
-        alembic_command.upgrade(cfg, "head")
-        eng.dispose()
+            # case_dev repaired to analyst
+            dev_roles = list(
+                conn.execute(
+                    sa.text(
+                        "SELECT r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id "
+                        "WHERE ur.user_id = :uid"
+                    ),
+                    {"uid": u_dev_id.hex},
+                ).scalars()
+            )
+            assert dev_roles == ["analyst"]
+
+            # AccessState upgraded to V3 with 3 police_bureau data_groups & preserved labels
+            raw_cfg = conn.execute(
+                sa.text("SELECT config FROM access_state WHERE tenant_id = :tid"),
+                {"tid": pb_tid.hex},
+            ).scalar_one()
+            parsed = json.loads(raw_cfg) if isinstance(raw_cfg, str) else raw_cfg
+            assert parsed["version"] == 3
+            assert set(parsed["data_groups"].keys()) == {
+                "case_prov_group",
+                "case_city_group",
+                "case_district_group",
+            }
+            assert parsed["members"][str(u_sz_id)]["groups"] == ["case_city_group"]
+            assert parsed["members"][str(u_sz_id)]["values"] == {"belong_city": ["深圳市"]}
+
+        # Downgrade back to 0013 preserves attributes & member values
+        alembic_command.downgrade(cfg, "0013_simplify_access")
+        with eng.begin() as conn:
+            raw_cfg = conn.execute(
+                sa.text("SELECT config FROM access_state WHERE tenant_id = :tid"),
+                {"tid": pb_tid.hex},
+            ).scalar_one()
+            parsed = json.loads(raw_cfg) if isinstance(raw_cfg, str) else raw_cfg
+            assert "data_groups" not in parsed
+            assert parsed["members"][str(u_sz_id)]["values"] == {"belong_city": ["深圳市"]}
     finally:
         get_settings.cache_clear()

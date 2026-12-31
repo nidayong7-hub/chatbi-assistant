@@ -195,9 +195,41 @@ export class ApiError extends Error {
   }
 }
 
-function safeStatusMessage(status: number): string {
+function safeStatusMessage(status: number, code?: string, rawDetail?: string): string {
   if (status === 401) return "会话已过期或未授权，请重新登录。";
-  if (status === 403) return "当前账号无权访问该资源。";
+  if (status === 403) {
+    if (code === "CLS_ALL_COLUMNS_DENIED" || (rawDetail && rawDetail.includes("No readable columns"))) {
+      return "该表所有列均被列级保护策略隐藏，当前无可读列。请在「用户与权限 → 数据权限组」检查敏感列策略。";
+    }
+    if (code === "SQL_GUARD_BLOCKED") {
+      return "查询未通过安全护栏校验（受行级/列级或只读策略限制）。";
+    }
+    if (code === "DOMAIN_FORBIDDEN") {
+      return "当前账号未加入包含该数据集的数据权限组。";
+    }
+    if (code === "DATASET_INACTIVE") {
+      return "该表关联的数据集已停用。";
+    }
+    if (code === "TABLE_NOT_REGISTERED") {
+      return "该物理表尚未在语义层登记，仅租户管理员可浏览未登记原始表。";
+    }
+    if (code === "DATASOURCE_NOT_VERIFIED") {
+      return "该数据源尚未通过只读连通性校验。";
+    }
+    if (code === "FILE_EXPIRED") {
+      return "上传的临时沙箱文件已过期或失效。";
+    }
+    if (code === "OPERATION_FORBIDDEN") {
+      return "当前账号的功能身份未授予该操作权限。";
+    }
+    if (code === "TENANT_SUSPENDED") {
+      return "当前租户已停用或暂停访问。";
+    }
+    if (code === "CROSS_TENANT_FORBIDDEN") {
+      return "跨租户访问已被拒绝，请确认当前所在租户上下文。";
+    }
+    return "当前账号无权访问该资源。";
+  }
   if (status === 404 || status === 405 || status === 501) {
     return "服务端对应接口暂未就绪。";
   }
@@ -278,7 +310,12 @@ export async function apiFetch<T>(
       clearDelegation();
       if (typeof window !== "undefined") window.dispatchEvent(new Event(DELEGATION_REVOKED));
     }
-    const error = new ApiError(res.status, safeStatusMessage(res.status), code, rawDetail);
+    const error = new ApiError(
+      res.status,
+      safeStatusMessage(res.status, code, rawDetail),
+      code,
+      rawDetail
+    );
     error.requestId = res.headers.get("X-Request-ID") ?? undefined;
     throw error;
   }

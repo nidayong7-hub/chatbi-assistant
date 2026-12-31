@@ -59,6 +59,8 @@ class UserProfile(BaseModel):
     roles: list[str] = Field(default_factory=list)
     tier: Literal["viewer", "analyst", "admin"] | None = None
     can_export: bool = False
+    data_groups: list[str] = Field(default_factory=list)
+    data_group_names: list[str] = Field(default_factory=list)
     allowed_domain_ids: list[uuid.UUID] = Field(default_factory=list)
     allowed_domain_codes: list[str] = Field(default_factory=list)
     capabilities: list[str] = Field(default_factory=list)
@@ -112,6 +114,8 @@ class MyPermissionsResponse(BaseModel):
     roles: list[str] = Field(default_factory=list)
     tier: Literal["viewer", "analyst", "admin"] | None = None
     can_export: bool = False
+    data_groups: list[str] = Field(default_factory=list)
+    data_group_names: list[str] = Field(default_factory=list)
     is_admin: bool = False
     is_super_admin: bool = False
     capabilities: list[str] = Field(default_factory=list)

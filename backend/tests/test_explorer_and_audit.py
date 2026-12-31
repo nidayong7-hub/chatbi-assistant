@@ -783,15 +783,16 @@ async def test_explorer_schema_metadata_semantic_mappings_and_cls_redaction(
         column_overrides={
             "customer_phone": "mask_partial",
             "unit_cost": "deny",
+            "unclassified_secret": "deny",
         },
         attributes={"region": ["east", "west"]},
         member_values={seeded_users["viewer"]["id"]: {"region": ["east"]}},
     )
-    # Mark only classified_cols as classified so unclassified_secret defaults deny even for admin
+    # Mark only classified_cols as known baseline (admin is NOT locked out in V3).
     state = await db_session.get(AccessState, DEFAULT_TENANT_ID)
     assert state is not None
     cfg = Config.model_validate(state.config or {})
-    cfg.dataset_classified[str(dataset.id)] = classified_cols
+    cfg.known_columns[str(dataset.id)] = classified_cols
     state.config = cfg.model_dump(mode="json")
     state.revision += 1
     await db_session.commit()
@@ -886,10 +887,9 @@ async def test_explorer_schema_metadata_semantic_mappings_and_cls_redaction(
         assert forbidden_text not in tree_resp.text
         assert forbidden_text not in schema_resp.text
 
-    # Admin also sees unclassified/drift columns denied & cropped, while allowed cols retain meta
+    # Admin sees all modeled columns (not locked out by drift), while viewer denied cols are cropped
     admin_cols = {c["name"]: c for c in admin_schema_resp.json()["columns"]}
     assert "unit_cost" in admin_cols
-    assert "unclassified_secret" not in admin_cols
+    assert "unclassified_secret" in admin_cols
     assert "drift_col" not in admin_cols
     assert "指标 · 净营收" in admin_cols["gmv_amount"]["semantic_mappings"]
-    assert "指标 · 未分类占比" not in admin_cols["gmv_amount"]["semantic_mappings"]

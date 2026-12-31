@@ -27,6 +27,8 @@ export interface UserProfile {
   roles: string[];
   tier?: "viewer" | "analyst" | "admin" | null;
   can_export?: boolean;
+  data_groups?: string[];
+  data_group_names?: string[];
   attributes_json?: Record<string, unknown>;
   allowed_domain_ids?: string[];
   allowed_domain_codes?: string[];

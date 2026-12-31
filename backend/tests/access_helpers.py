@@ -1,19 +1,19 @@
-"""Shared helpers for setting simplified AccessState policies in tests."""
+"""Shared helpers for setting V3 AccessState data groups in tests."""
 
 from __future__ import annotations
 
 from uuid import UUID
 
-from app.db.models import AccessState, Dataset, Role, UserRole
+from app.db.models import AccessState, Dataset, Role, User, UserRole
 from app.modules.access.engine import fields
 from app.modules.access.models import (
     Attribute,
     AttributeFilter,
     Config,
+    DataGroup,
+    DatasetOverride,
     Level,
-    Membership,
-    Policy,
-    RoleDef,
+    MemberBinding,
     RowMode,
     Tier,
 )
@@ -30,27 +30,20 @@ async def ensure_tenant_role(
     can_export: bool = False,
     is_system: bool = False,
 ) -> Role:
-    role = await db.scalar(select(Role).where(Role.tenant_id == tenant_id, Role.name == name))
+    """Ensure a built-in role row exists (compatibility helper for existing tests)."""
+    target_name = name if name in ("viewer", "analyst", "admin") else tier
+    role = await db.scalar(
+        select(Role).where(Role.tenant_id == tenant_id, Role.name == target_name)
+    )
     if role is None:
         role = Role(
             tenant_id=tenant_id,
-            name=name,
-            description=name,
+            name=target_name,
+            description=target_name,
             scope="tenant",
-            is_system=is_system,
+            is_system=True,
         )
         db.add(role)
-        await db.flush()
-    if not is_system:
-        state = await db.get(AccessState, tenant_id)
-        if state is None:
-            state = AccessState(tenant_id=tenant_id, revision=0, config={})
-            db.add(state)
-            await db.flush()
-        cfg = Config.model_validate(state.config or {})
-        cfg.role_defs[name] = RoleDef(tier=tier, can_export=can_export)
-        state.config = cfg.model_dump(mode="json")
-        state.revision += 1
         await db.flush()
     return role
 
@@ -76,40 +69,78 @@ async def grant_dataset_policy(
     default_level: Level = "allow",
     attributes: dict[str, list[str]] | None = None,
     member_values: dict[UUID, dict[str, list[str]]] | None = None,
-    role_def: RoleDef | None = None,
+    can_export: bool = False,
 ) -> None:
-    """Create or replace a simplified role-dataset policy in AccessState."""
+    """Create or update a V3 DataGroup granting dataset and attach role_name holders."""
     state = await db.get(AccessState, tenant_id)
     if state is None:
         state = AccessState(tenant_id=tenant_id, revision=0, config={})
         db.add(state)
         await db.flush()
     cfg = Config.model_validate(state.config or {})
-    if role_def is not None:
-        cfg.role_defs[role_name] = role_def
+
     if attributes:
         for attr_name, opts in attributes.items():
             cfg.attributes[attr_name] = Attribute(name=attr_name, options=list(opts))
-    if member_values:
-        for uid, vals in member_values.items():
-            existing = cfg.members.get(str(uid)) or Membership()
-            merged = dict(existing.values)
-            merged.update(vals)
-            cfg.members[str(uid)] = Membership(values=merged)
-    cols: dict[str, Level] = {c: default_level for c in fields(dataset)}
+
+    group_id = f"test_{role_name}"
+    existing_grp = cfg.data_groups.get(group_id)
+    if existing_grp is None:
+        existing_grp = DataGroup(
+            id=group_id,
+            name=f"测试组-{role_name}",
+            can_export=can_export,
+        )
+
+    if dataset.id not in existing_grp.extra_datasets:
+        existing_grp.extra_datasets.append(dataset.id)
+
+    ds_cols = fields(dataset)
+    cols: dict[str, Level] = {c: default_level for c in ds_cols}
     if column_overrides:
         cols.update(column_overrides)
     flt_objs = [AttributeFilter(column=c, attribute=a) for c, a in (filters or [])]
-    cfg.policies = [p for p in cfg.policies if (p.role, p.dataset) != (role_name, dataset.id)]
-    cfg.policies.append(
-        Policy(
-            role=role_name,
-            dataset=dataset.id,
-            mode=mode,
-            filters=flt_objs,
-            columns=cols,
+    existing_grp.overrides[str(dataset.id)] = DatasetOverride(
+        row_mode=mode,
+        filters=flt_objs if mode == "by_attributes" else [],
+        columns=cols,
+    )
+    cfg.data_groups[group_id] = existing_grp
+    cfg.known_columns[str(dataset.id)] = sorted(ds_cols)
+
+    # Flush pending ORM inserts (e.g. newly added UserRole) before querying holders.
+    await db.flush()
+    holder_ids = list(
+        await db.scalars(
+            select(User.id)
+            .join(UserRole, UserRole.user_id == User.id)
+            .join(Role, Role.id == UserRole.role_id)
+            .where(
+                User.tenant_id == tenant_id,
+                Role.tenant_id == tenant_id,
+                Role.name == role_name,
+            )
         )
     )
+    for uid in holder_ids:
+        uid_str = str(uid)
+        mb = cfg.members.get(uid_str) or MemberBinding()
+        groups = list(mb.groups)
+        if group_id not in groups:
+            groups.append(group_id)
+        cfg.members[uid_str] = MemberBinding(groups=groups, values=dict(mb.values))
+
+    if member_values:
+        for uid, vals in member_values.items():
+            uid_str = str(uid)
+            mb = cfg.members.get(uid_str) or MemberBinding()
+            groups = list(mb.groups)
+            if group_id not in groups:
+                groups.append(group_id)
+            merged = dict(mb.values)
+            merged.update(vals)
+            cfg.members[uid_str] = MemberBinding(groups=groups, values=merged)
+
     state.config = cfg.model_dump(mode="json")
     state.revision += 1
     await db.flush()

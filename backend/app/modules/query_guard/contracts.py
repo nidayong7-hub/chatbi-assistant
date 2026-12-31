@@ -29,6 +29,8 @@ class UserSecurityContext(BaseModel):
     roles: list[str] = Field(default_factory=list)
     tier: Literal["viewer", "analyst", "admin"] | None = None
     can_export: bool = False
+    data_groups: list[str] = Field(default_factory=list)
+    data_group_names: list[str] = Field(default_factory=list)
     attributes_json: dict[str, Any] = Field(default_factory=dict)
     allowed_domain_ids: list[uuid.UUID] = Field(default_factory=list)
 

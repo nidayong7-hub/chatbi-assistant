@@ -13,7 +13,7 @@ import {
   Sparkles,
   Table2,
 } from "lucide-react";
-import { api, USE_MOCK } from "@/lib/api";
+import { api, ApiError, USE_MOCK } from "@/lib/api";
 import { EXPLORER_TABLES } from "@/lib/mock-data";
 import { useApp } from "@/components/providers/app-provider";
 import { TrustBadge } from "@/components/shared/trust-badge";
@@ -281,9 +281,13 @@ export function DataExplorer() {
       .catch((err) => {
         if (!cancelled) {
           setPreviewResult(null);
-          setPreviewError(
-            err instanceof Error ? err.message : "执行受控预览失败"
-          );
+          if (err instanceof ApiError && err.code) {
+            setPreviewError(`${err.message}（错误码：${err.code}）`);
+          } else {
+            setPreviewError(
+              err instanceof Error ? err.message : "执行受控预览失败"
+            );
+          }
         }
       })
       .finally(() => {

@@ -1,5 +1,6 @@
 "use client";
 
+import { DomainGate } from "./domain-gate";
 import { ResultHistory } from "./result-history";
 import { ChartRenderer } from "@/components/shared/chart-renderer";
 import { request, storageKey, type Handoff } from "@/app/dashboards/model";
@@ -32,6 +33,7 @@ import {
   USE_MOCK,
 } from "@/lib/api";
 import {
+  isSuperAdminUser,
   formatSafeErrorForUser,
   safeBusinessInterpretation,
   safeBusinessSseError,
@@ -173,9 +175,54 @@ function failedMessage(message: LiveStreamMessage, detail: string): LiveStreamMe
 }
 
 export function ChatWorkbench() {
+  const { user, activeTenant } = useApp();
+  return <TenantWorkbench key={`${user?.id}:${activeTenant?.id}`} />;
+}
+
+function TenantWorkbench() {
+  const { user } = useApp();
+  const [liveDomains, setLiveDomains] = React.useState<SemanticDomainItem[]>([]);
+  const [domainsLoading, setDomainsLoading] = React.useState(!USE_MOCK);
+  const [domainsError, setDomainsError] = React.useState(false);
+  const [attempt, retry] = React.useReducer((n: number) => n + 1, 0);
+
+  React.useEffect(() => {
+    if (USE_MOCK || !user?.id) return;
+    const controller = new AbortController();
+    const epoch = getSessionEpoch();
+    const current = () => !controller.signal.aborted && epoch === getSessionEpoch();
+    api.getSemanticDomains(controller.signal).then((list) => {
+      if (!current()) return;
+      setLiveDomains(list);
+      setDomainsLoading(false);
+    }).catch(() => {
+      if (!current()) return;
+      setDomainsError(true);
+      setDomainsLoading(false);
+    });
+    return () => controller.abort();
+  }, [attempt, user?.id]);
+
+  return (
+    <DomainGate
+      domains={liveDomains}
+      loading={domainsLoading}
+      error={domainsError}
+      superAdmin={isSuperAdminUser(user)}
+      onRetry={() => {
+        setDomainsLoading(true);
+        setDomainsError(false);
+        retry();
+      }}
+    >
+      <ChatSession liveDomains={liveDomains} />
+    </DomainGate>
+  );
+}
+
+function ChatSession({ liveDomains }: { liveDomains: SemanticDomainItem[] }) {
   const searchParams = useSearchParams();
   const {
-    user,
     dimensions,
     datasources,
     canViewDevTrace,
@@ -188,8 +235,8 @@ export function ChatWorkbench() {
   const [handoffStatus, setHandoffStatus] = React.useState("");
   const handingOff = React.useRef(false);
   const composer = React.useRef<HTMLTextAreaElement>(null);
-  const [domain, setDomain] = React.useState<string>("sales");
-  const [liveDomains, setLiveDomains] = React.useState<SemanticDomainItem[]>([]);
+  const [selectedDomain, setDomain] = React.useState(USE_MOCK ? "sales" : "");
+  const domain = selectedDomain || liveDomains[0]?.code || "";
   const [datasourceId, setDatasourceId] = React.useState<string | null>(null);
   const [anchoredTable, setAnchoredTable] = React.useState<string | null>(null);
   const [liveSessionId, setLiveSessionId] = React.useState<string | null>(
@@ -201,8 +248,8 @@ export function ChatWorkbench() {
   const [t1Range, setT1Range] = React.useState<Track1RangeKey>("last_month");
   const [t1Exclude, setT1Exclude] = React.useState<Track1ExcludeKey>("all");
   const [t1Dim, setT1Dim] = React.useState<Track1DimKey>("city");
-  const [t1Data, setT1Data] = React.useState<RecomputeResponse>(() =>
-    computeTrack1Result({
+  const [t1Data, setT1Data] = React.useState<RecomputeResponse | null>(() =>
+    !USE_MOCK ? null : computeTrack1Result({
       domain: "sales",
       metric: "net_rev",
       range: "last_month",
@@ -240,39 +287,12 @@ export function ChatWorkbench() {
     };
   }, []);
 
-  React.useEffect(() => {
-    if (USE_MOCK || !user?.id) {
-      setLiveDomains([]);
-      return;
-    }
-    const controller = new AbortController();
-    const reqEpoch = getSessionEpoch();
-    api
-      .getSemanticDomains(controller.signal)
-      .then((list) => {
-        if (controller.signal.aborted || reqEpoch !== getSessionEpoch()) return;
-        setLiveDomains(list);
-        const paramDom = searchParams.get("domain");
-        setDomain((prev) => {
-          if (paramDom && list.some((d) => d.code === paramDom)) return paramDom;
-          if (list.some((d) => d.code === prev)) return prev;
-          return list[0]?.code ?? prev;
-        });
-      })
-      .catch(() => {
-        if (!controller.signal.aborted && reqEpoch === getSessionEpoch()) {
-          setLiveDomains([]);
-        }
-      });
-    return () => controller.abort();
-  }, [searchParams, user?.id]);
-
   const activeLiveDomain = React.useMemo(
     () => (USE_MOCK ? undefined : liveDomains.find((d) => d.code === domain)),
     [domain, liveDomains]
   );
-  const currentDomain = DOMAINS[domain as DomainKey] ?? DOMAINS.sales;
-  const currentDomainName = locked?.domain_name ?? activeLiveDomain?.name ?? currentDomain.name;
+  const currentDomain = USE_MOCK ? DOMAINS[domain as DomainKey] : undefined;
+  const currentDomainName = locked?.domain_name ?? activeLiveDomain?.name ?? currentDomain?.name ?? "";
 
   const ensureSessionId = React.useCallback(
     async (reqEpoch: number, signal: AbortSignal, activeDomain: string, source?: string | null): Promise<string | null> => {
@@ -281,7 +301,7 @@ export function ChatWorkbench() {
       const name = activeDomain === domain
         ? currentDomainName
         : liveDomains.find((d) => d.code === activeDomain)?.name ??
-          DOMAINS[activeDomain as DomainKey]?.name ?? activeDomain;
+          activeDomain;
       const created = await api.createChatSession(
         {
           title: source ? "指定数据源问数" : `${name} 会话`,
@@ -305,6 +325,7 @@ export function ChatWorkbench() {
       exclude?: Track1ExcludeKey;
       dim?: Track1DimKey;
     }) => {
+      if (!currentDomain) return;
       const nextMetric = patch.metric ?? t1Metric;
       const nextRange = patch.range ?? t1Range;
       const nextExclude = patch.exclude ?? t1Exclude;
@@ -323,7 +344,7 @@ export function ChatWorkbench() {
           dim: nextDim,
         });
         const res = await api.recomputeTrack1({
-          domain: (domain in DOMAINS ? domain : "sales") as DomainKey,
+          domain: currentDomain.key,
           metric: nextMetric,
           range: nextRange,
           exclude: nextExclude,
@@ -342,7 +363,7 @@ export function ChatWorkbench() {
         if (reqEpoch === getSessionEpoch()) setIsRecomputing(false);
       }
     },
-    [canViewDevTrace, domain, t1Dim, t1Exclude, t1Metric, t1Range, toast]
+    [canViewDevTrace, currentDomain, t1Dim, t1Exclude, t1Metric, t1Range, toast]
   );
 
   const runLiveAsk = React.useCallback(
@@ -609,7 +630,13 @@ export function ChatWorkbench() {
     if (sig === "|||" || initializedQueryRef.current === sig) return;
     return scheduleUrlAsk(initializedQueryRef, sig, () => {
       const nextDom =
-        domParam && (domParam in DOMAINS || !USE_MOCK) ? domParam : undefined;
+        domParam && (USE_MOCK
+          ? Object.hasOwn(DOMAINS, domParam)
+          : liveDomains.some((d) => d.code === domParam)) ? domParam : undefined;
+      if (domParam && !nextDom && !source) {
+        toast("当前租户无权访问指定主题域，请重新选择。");
+        return;
+      }
       if (nextDom) setDomain(nextDom);
       setDatasourceId(source);
       setAnchoredTable(tblParam);
@@ -624,27 +651,7 @@ export function ChatWorkbench() {
         });
       }
     });
-  }, [runLiveAsk, searchParams, toast]);
-
-  // Reset chat session & streamed messages whenever authenticated user changes
-  const prevChatUserRef = React.useRef<string | null>(user?.id ?? null);
-  React.useEffect(() => {
-    const nextId = user?.id ?? null;
-    if (prevChatUserRef.current !== nextId) {
-      prevChatUserRef.current = nextId;
-      handingOff.current = false;
-      setInputValue("");
-      setLocked(null);
-      setHandoffStatus("");
-      askAbortRef.current?.abort();
-      setIsStreaming(false);
-      setLiveMessages([]);
-      setAnchoredTable(null);
-      setDatasourceId(null);
-      setLiveSessionId(USE_MOCK ? "sess-demo-001" : null);
-      setFeedbackState("none");
-    }
-  }, [user?.id]);
+  }, [liveDomains, runLiveAsk, searchParams, toast]);
 
   const resetDemoSession = () => {
     handingOff.current = false;
@@ -656,7 +663,7 @@ export function ChatWorkbench() {
     setLiveMessages([]);
     setAnchoredTable(null);
     setDatasourceId(null);
-    setDomain(USE_MOCK ? "sales" : liveDomains[0]?.code ?? "sales");
+    setDomain(USE_MOCK ? "sales" : liveDomains[0]?.code ?? "");
     setFeedbackState("none");
     if (!USE_MOCK) setLiveSessionId(null);
     if (USE_MOCK) {
@@ -680,12 +687,12 @@ export function ChatWorkbench() {
           <div className="mb-2 flex items-center justify-between text-[11.5px] font-semibold text-cb-text-3">
             <span>主题域切换</span>
             <span className="text-[11px] text-cb-text-4">
-              {!USE_MOCK && liveDomains.length > 0
+              {!USE_MOCK
                 ? `${liveDomains.length} 个可用`
-                : "3 个可用"}
+                : `${Object.keys(DOMAINS).length} 个可用`}
             </span>
           </div>
-          {!USE_MOCK && liveDomains.length > 0
+          {!USE_MOCK
             ? liveDomains.map((d) => {
                 const active = !datasourceId && domain === d.code;
                 return (
@@ -803,7 +810,7 @@ export function ChatWorkbench() {
           )}
         </div>
 
-        {(activeLiveDomain ? [] : currentDomain.prompts).length > 0 && (
+        {currentDomain && currentDomain.prompts.length > 0 && (
           <div>
             <div className="mb-2 text-[11.5px] font-semibold text-cb-text-3">
               推荐问法（点击体验流式出数）
@@ -846,7 +853,7 @@ export function ChatWorkbench() {
                     : `DLP ${activeLiveDomain.egress_dlp_level} · 明细不出网`}
                 </TrustBadge>
               </>
-            ) : !datasourceId ? (
+            ) : !datasourceId && currentDomain ? (
               <>
                 <span className="font-bold text-cb-text">{currentDomain.name}</span>
                 <TrustBadge variant={currentDomain.coverageVariant}>
@@ -899,7 +906,7 @@ export function ChatWorkbench() {
           <div className="mx-auto flex max-w-[980px] flex-col gap-4 pb-4">
             {locked || handoffStatus ? (!liveMessages.length && <div className="my-16 text-center text-sm text-slate-500">
               {handoffStatus || "来自数据看板的推荐追问 · 0 条已发消息，可修改后发送"}
-            </div>) : USE_MOCK ? (
+            </div>) : USE_MOCK && t1Data ? (
               <>
                 {/* Scenario 1: Ambiguity Clarification */}
                 <div className="flex justify-end">
@@ -1358,13 +1365,13 @@ export function ChatWorkbench() {
         </div>
       </div>
 
-      <FeedbackModal
+      {t1Data && <FeedbackModal
         open={feedbackOpen}
         onOpenChange={setFeedbackOpen}
         queryText="上月华东营收表现如何？（净销售额）"
         traceId={t1Data.traceId}
         onSubmitted={() => setFeedbackState("down")}
-      />
+      />}
     </div>
   );
 }

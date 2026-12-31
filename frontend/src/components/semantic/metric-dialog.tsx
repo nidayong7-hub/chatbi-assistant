@@ -153,8 +153,8 @@ export function MetricDialog({
       if (USE_MOCK) {
         const demo: SemanticMetric = {
           aliases: [],
-          domain: "销售分析域",
-          domainKey: "sales",
+          domain: domain?.name ?? "",
+          domainKey: domain?.code ?? "",
           version: "v1.0",
           table: selected?.source_table ?? "",
           timeField: "order_date",
@@ -267,7 +267,7 @@ export function MetricDialog({
               />
             </label>
             <label>
-              来源数据集 · {domain?.name ?? "演示"}
+              来源数据集 · {domain?.name ?? "暂无可用主题域"}
               <select
                 className={field}
                 disabled={!!metric}

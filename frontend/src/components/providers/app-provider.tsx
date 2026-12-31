@@ -3,13 +3,15 @@
 import * as React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
-  advanceSessionEpoch,ApiError,
+  advanceSessionEpoch,
+  SESSION_EXPIRED,
   api,
   getSessionEpoch,
   setAccessToken,
   setActiveTenantId,
   USE_MOCK,
 } from "@/lib/api";
+import { clearDelegation, readDelegation, saveDelegation } from "@/lib/delegation";
 import {
   canAccessDevTrace,
   isSuperAdminUser,
@@ -216,9 +218,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         advanceSessionEpoch();
       }
       const keepDelegation = Boolean(
-        opts?.preserveDelegation && nextUser && isSuperAdminUser(nextUser)
+        opts?.preserveDelegation && nextUser && isSuperAdminUser(nextUser) &&
+        confirmedTenantRef.current.user?.id === nextUser.id
       );
       if (!keepDelegation) {
+        clearDelegation();
         setActiveTenantId(null);
         setDelegatedTenant(null);
         setManagedTenants([]);
@@ -259,6 +263,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [resetUserScopedState]
   );
 
+  React.useEffect(() => {
+    if (USE_MOCK) return;
+    const expire = () => switchUser(null);
+    window.addEventListener(SESSION_EXPIRED, expire);
+    return () => window.removeEventListener(SESSION_EXPIRED, expire);
+  }, [switchUser]);
+
   // Refresh after a role change or revocation in another tab/device.
   // Capture session epoch per check (not at mount) so a rolled-back tenant switch
   // never kills the polling or focus refresh listener.
@@ -270,14 +281,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const reqEpoch=getSessionEpoch()
       try{
         const profile=await api.getMe(abort.signal);
-        if (!abort.signal.aborted && reqEpoch===getSessionEpoch() && profile.access_revision!==user?.access_revision) {
+        if (abort.signal.aborted || reqEpoch !== getSessionEpoch()) return;
+        if (profile.id !== user?.id ||
+            profile.access_revision !== user?.access_revision ||
+            isSuperAdminUser(profile) !== isSuperAdminUser(user)) {
           switchUser(profile, { preserveDelegation: true });
         }
-      }catch(e){
-        if(!abort.signal.aborted && reqEpoch===getSessionEpoch() && e instanceof ApiError && e.status===401){
-          setAccessToken(null,reqEpoch)
-          switchUser(null)
-        }
+      } catch {
+        // sessionFetch handles 401. Retry transient failures on the next check.
       }
     }
     const timer=window.setInterval(check,30000)
@@ -287,17 +298,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   // Guard against direct setUser() changes across different account IDs
   React.useEffect(() => {
     const nextId = user?.id ?? null;
-    if (prevUserIdRef.current !== nextId) {
+    if (!USE_MOCK && (prevUserIdRef.current !== nextId ||
+        (confirmedTenantRef.current.delegated && !isSuperAdminUser(user)))) {
+      switchUser(user);
+      return;
+    }
+    if (USE_MOCK && prevUserIdRef.current !== nextId) {
       prevUserIdRef.current = nextId;
-      if (!USE_MOCK) {
-        resetUserScopedState();
-      } else if (user) {
+      if (user) {
         setTraces(sanitizeTraceMapForUser(INITIAL_TRACES, user));
       } else {
         resetUserScopedState();
       }
     }
-  }, [resetUserScopedState, user]);
+  }, [resetUserScopedState, switchUser, user]);
 
   // Atomic login owned by root AppProvider: even if /login unmounts mid-flight,
   // access token and user identity are ALWAYS committed together under the exact same sessionEpoch.
@@ -332,6 +346,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           refreshed.response.access_token
         );
         if (cancelled || epoch !== getSessionEpoch()) return;
+        const saved = readDelegation(profile);
+        if (saved) {
+          try {
+            const delegated = await api.getMe(controller.signal, refreshed.response.access_token, saved.id);
+            if (cancelled || epoch !== getSessionEpoch()) return;
+            if (delegated.id === profile.id && isSuperAdminUser(delegated) &&
+                delegated.acting_tenant_id === saved.id) {
+              const tenant = {
+                ...saved,
+                name: delegated.acting_tenant_name ?? saved.name,
+                code: delegated.acting_tenant_code ?? saved.code,
+              };
+              setAccessToken(refreshed.response.access_token, epoch);
+              setActiveTenantId(tenant.id);
+              setDelegatedTenant(tenant);
+              confirmedTenantRef.current = { user: delegated, delegated: tenant, activeTenantId: tenant.id };
+              switchUser(delegated, { preserveEpoch: true, preserveDelegation: true });
+              return;
+            }
+          } catch {
+            if (cancelled || epoch !== getSessionEpoch()) return;
+            // A removed or inaccessible tenant must not lock out the home account.
+          }
+        }
         if (setAccessToken(refreshed.response.access_token, epoch)) {
           switchUser(profile, { preserveEpoch: true });
         }
@@ -548,6 +586,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (switchSeqRef.current !== seq || getSessionEpoch() !== nextEpoch) {
           throw new Error("租户切换已被新操作取消");
         }
+        if (refreshed.id !== user?.id || !isSuperAdminUser(refreshed)) {
+          switchUser(refreshed);
+          return refreshed;
+        }
+        if ((refreshed.acting_tenant_id ?? null) !== nextTenantId) {
+          throw new Error("服务端未确认目标租户");
+        }
+        saveDelegation(refreshed, nextDelegated);
         confirmedTenantRef.current = {
           user: refreshed,
           delegated: nextDelegated,
@@ -557,7 +603,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return refreshed;
       } catch (err) {
         // Roll back header, delegated tenant, and user state to the last confirmed baseline.
-        if (switchSeqRef.current === seq) {
+        if (switchSeqRef.current === seq && getSessionEpoch() === nextEpoch) {
           const baseline = confirmedTenantRef.current;
           setActiveTenantId(baseline.activeTenantId);
           setDelegatedTenant(baseline.delegated);
@@ -566,7 +612,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         throw err;
       }
     },
-    [delegatedTenant, resetUserScopedState, user]
+    [delegatedTenant, resetUserScopedState, switchUser, user]
   );
 
   const value: AppContextValue = {

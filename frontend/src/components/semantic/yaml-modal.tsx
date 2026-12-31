@@ -1,5 +1,6 @@
 "use client";
 
+import { DomainOptions } from "./domain-options";
 import * as React from "react";
 import { Download, FileCode2, Upload } from "lucide-react";
 import {
@@ -60,7 +61,7 @@ function filterYamlByScopes(rawYaml: string, scopes: YamlExportScopes): string {
 export function YamlModal({
   open,
   onOpenChange,
-  domainCode = "sales",
+  domainCode = "",
   domains = [],
   onImported,
 }: {
@@ -99,15 +100,15 @@ export function YamlModal({
 
   React.useEffect(() => {
     if (!open || USE_MOCK) return;
-    setExportDomain(domainCode || domains[0]?.code || "sales");
+    setExportDomain(domainCode || domains[0]?.code || "");
   }, [domainCode, domains, open]);
 
   React.useEffect(() => {
     if (!open || mode !== "export" || USE_MOCK) return;
     const targetDomain = exportDomain && exportDomain !== "all" ? exportDomain : domainCode;
-    if (!targetDomain) return;
-    const controller = new AbortController();
     setLiveExportYaml("");
+    if (!domains.some((d) => d.code === targetDomain)) return;
+    const controller = new AbortController();
     api
       .exportSemanticYaml(targetDomain, "json", controller.signal)
       .then((res) => {
@@ -118,7 +119,7 @@ export function YamlModal({
         toast(formatSafeErrorForUser(err, canViewDevTrace, "导出 YAML 失败"));
       });
     return () => controller.abort();
-  }, [canViewDevTrace, domainCode, exportDomain, mode, open, toast]);
+  }, [canViewDevTrace, domainCode, domains, exportDomain, mode, open, toast]);
 
   const localYamlOutput = React.useMemo(
     () =>
@@ -137,9 +138,9 @@ export function YamlModal({
       !USE_MOCK
         ? liveExportYaml
           ? filterYamlByScopes(liveExportYaml, scopes)
-          : "# 正在加载所选主题域的 YAML 配置..."
+          : domains.length ? "# 正在加载所选主题域的 YAML 配置..." : "# 暂无可用主题域"
         : localYamlOutput,
-    [liveExportYaml, localYamlOutput, scopes]
+    [domains.length, liveExportYaml, localYamlOutput, scopes]
   );
 
   const handleParse = () => {
@@ -173,6 +174,8 @@ export function YamlModal({
       }
       return;
     }
+    const defaultDomain = domains.find((d) => d.code === domainCode) ?? domains[0];
+    if (!defaultDomain) return;
     const today = new Date().toISOString().slice(0, 10);
     if (preview.metrics.length > 0) {
       setMetrics((prev) => {
@@ -184,9 +187,8 @@ export function YamlModal({
             code: m.code,
             aliases: [],
             name: m.name ?? m.code,
-            domain: m.domain ?? "销售分析域",
-            domainKey:
-              m.domain === "财务域" ? ("finance" as const) : ("sales" as const),
+            domain: m.domain ?? defaultDomain.name,
+            domainKey: domains.find((item) => item.name === m.domain)?.code ?? defaultDomain.code,
             status: m.status ?? ("草稿" as const),
             version: m.version ?? "v1.0",
             noEgress: Boolean(m.noEgress),
@@ -227,7 +229,7 @@ export function YamlModal({
           next.unshift({
             code: d.code,
             name: d.name ?? d.code,
-            domain: d.domain ?? "销售分析域",
+            domain: d.domain ?? defaultDomain.name,
             type: d.type ?? "enum",
             table: d.table ?? "dw_sales.dws_sales_order_day",
             column: d.column ?? d.code,
@@ -259,7 +261,7 @@ export function YamlModal({
             id: rid,
             name: r.name ?? "YAML 导入规则",
             type: r.type ?? "default_filter",
-            domain: r.domain ?? "销售分析域",
+            domain: r.domain ?? defaultDomain.name,
             priority: r.priority ?? "P1 高",
             enabled: r.enabled !== false,
             triggers: ["YAML 规则"],
@@ -282,9 +284,8 @@ export function YamlModal({
             id: gid,
             question: g.question ?? "YAML 导入问答",
             variants: [],
-            domain: g.domain ?? "销售分析域",
-            domainKey:
-              g.domain === "财务域" ? ("finance" as const) : ("sales" as const),
+            domain: g.domain ?? defaultDomain.name,
+            domainKey: domains.find((item) => item.name === g.domain)?.code ?? defaultDomain.code,
             metricCodes: g.metricCodes ?? [],
             source: "人工录入",
             status: g.status ?? "待复核",
@@ -378,20 +379,9 @@ export function YamlModal({
                   onChange={(e) => setExportDomain(e.target.value)}
                   className="rounded-md border border-cb-border-strong bg-cb-surface px-2.5 py-1 text-[12.5px] outline-none"
                 >
-                  {!USE_MOCK && domains.length > 0 ? (
-                    domains.map((d) => (
-                      <option key={d.id} value={d.code}>
-                        {d.name} ({d.code})
-                      </option>
-                    ))
-                  ) : (
-                    <>
-                      <option value="all">全部主题域</option>
-                      <option value="销售分析域">销售分析域</option>
-                      <option value="客户增长域">客户增长域</option>
-                      <option value="财务域">财务域</option>
-                    </>
-                  )}
+                  {USE_MOCK && <option value="all">全部主题域</option>}
+                  {!domains.length && <option value="">暂无可用主题域</option>}
+                  <DomainOptions domains={domains} byCode={!USE_MOCK} />
                 </select>
               </div>
 
@@ -491,6 +481,7 @@ export function YamlModal({
                 <Button
                   variant="outline"
                   size="sm"
+                  disabled={!USE_MOCK && !liveExportYaml}
                   onClick={() => copyText(yamlOutput, "已复制 YAML 内容")}
                 >
                   复制 YAML

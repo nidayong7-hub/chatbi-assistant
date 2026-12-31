@@ -190,7 +190,7 @@ const field =
   "mt-1 block w-full rounded-md border border-cb-border-strong bg-white px-2.5 py-1.5 text-[13px] font-normal outline-none focus:border-cb-primary disabled:bg-cb-bg";
 const mockDs: MetricDataset = {
   id: "demo",
-  name: "销售分析域",
+  name: "演示数据集",
   source_table: "dw_sales.dws_sales_order_day",
   columns_json: [],
 };
@@ -212,7 +212,7 @@ export function DimensionDialog({
     initial ?? {
       code: "",
       name: "",
-      domain: domain?.name ?? mockDs.name,
+      domain: domain?.name ?? "",
       type: "enum",
       table: "",
       column: "",

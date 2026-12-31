@@ -1,5 +1,6 @@
 "use client";
 
+import { DomainOptions } from "./domain-options";
 import * as React from "react";
 import {
   Dialog,
@@ -9,14 +10,18 @@ import {
 } from "@/components/ui/dialog-sheet";
 import { Button } from "@/components/ui/button";
 import { useApp } from "@/components/providers/app-provider";
-import type { BusinessRuleType, DomainKey } from "@/types/contracts";
+import type { BusinessRuleType, SemanticDomainItem } from "@/types/contracts";
 
 export type CreateModalMode = "business_rules" | "golden_sqls" | null;
 
 export function SemanticCreateModal({
+  domains,
+  domainCode,
   mode,
   onClose,
 }: {
+  domains: SemanticDomainItem[];
+  domainCode: string;
   mode: CreateModalMode;
   onClose: () => void;
 }) {
@@ -24,7 +29,7 @@ export function SemanticCreateModal({
 
   // Common form state
   const [name, setName] = React.useState("");
-  const [domain, setDomain] = React.useState("销售分析域");
+  const [domain, setDomain] = React.useState("");
   const [desc, setDesc] = React.useState("");
   const [sqlExpr, setSqlExpr] = React.useState("");
   const [ruleType, setRuleType] =
@@ -36,12 +41,13 @@ export function SemanticCreateModal({
 
   React.useEffect(() => {
     if (mode) {
+      setDomain(domains.find((d) => d.code === domainCode)?.name ?? "");
       setName("");
       setDesc("");
       setSqlExpr("");
       setSynonymsText("");
     }
-  }, [mode]);
+  }, [mode, domains, domainCode]);
 
   const titles: Record<Exclude<CreateModalMode, null>, string> = {
     business_rules: "新建业务规则",
@@ -54,7 +60,11 @@ export function SemanticCreateModal({
       toast("请填写名称或权威问法");
       return;
     }
-    const domainKey: DomainKey = domain === "财务域" ? "finance" : "sales";
+    const domainKey = domains.find((d) => d.name === domain)?.code;
+    if (!domainKey && !(mode === "business_rules" && domain === "全局生效")) {
+      toast("请选择可用主题域");
+      return;
+    }
     const syns = synonymsText
       .split(/[,，、]/)
       .map((s) => s.trim())
@@ -85,7 +95,7 @@ export function SemanticCreateModal({
           question: name.trim(),
           variants: syns,
           domain,
-          domainKey,
+          domainKey: domainKey ?? "",
           metricCodes: ["net_sales_rev"],
           source: "人工录入",
           status: "待复核",
@@ -142,9 +152,7 @@ export function SemanticCreateModal({
                 {mode === "business_rules" && (
                   <option value="全局生效">全局生效</option>
                 )}
-                <option value="销售分析域">销售分析域</option>
-                <option value="客户增长域">客户增长域</option>
-                <option value="财务域">财务域</option>
+                <DomainOptions domains={domains} />
               </select>
             </div>
 

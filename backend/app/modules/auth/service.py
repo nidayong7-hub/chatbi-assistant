@@ -109,8 +109,6 @@ class AuthService:
             roles=list(ctx.roles),
             tier=ctx.tier,
             can_export=ctx.can_export,
-            data_groups=list(ctx.data_groups),
-            data_group_names=list(ctx.data_group_names),
             allowed_domain_ids=list(ctx.allowed_domain_ids),
             allowed_domain_codes=list(allowed_domain_codes or []),
             capabilities=list(ctx.capabilities or []),
@@ -515,23 +513,16 @@ class AuthService:
             summaries: list[str] = []
 
             for g in scope.get("grants", []):
-                g_label = g.get("group_name") or g["role"]
                 if g["mode"] == "all_rows":
-                    note = (
-                        "（该表不含过滤字段，默认放行）" if g.get("absent_columns_allowed") else ""
-                    )
-                    summaries.append(f"{g_label} · 全部行{note}")
+                    summaries.append(f"{g['role']} · 全部行")
                 elif g["mode"] == "by_attributes":
                     desc = " 且 ".join(
                         f"{t['column']} ∈ {'、'.join(t['values'])}" for t in g["terms"]
                     )
-                    summaries.append(f"{g_label} · {desc}")
+                    summaries.append(f"{g['role']} · {desc}")
                 else:
                     miss = "、".join(g.get("missing_attrs") or [])
-                    if miss:
-                        summaries.append(f"{g_label} · 缺少标签「{miss}」（受控返回 0 行）")
-                    else:
-                        summaries.append(f"{g_label} · 受控空范围（0 行）")
+                    summaries.append(f"{g['role']} · 缺少属性「{miss}」（该角色 0 行）")
 
             if row_mode == "all_rows":
                 row_scope_status: Literal["unrestricted", "filtered", "restricted_missing_attr"] = (
@@ -606,8 +597,6 @@ class AuthService:
             roles=list(ctx.roles),
             tier=ctx.tier,
             can_export=ctx.can_export,
-            data_groups=list(ctx.data_groups),
-            data_group_names=list(ctx.data_group_names),
             is_admin=is_admin,
             is_super_admin=ctx.is_super_admin,
             capabilities=list(ctx.capabilities or []),

@@ -1,9 +1,8 @@
-"""Single writer for V3 per-tenant access config (functional identity + data groups + labels)."""
+"""Single writer for simplified per-tenant access config and tenant-isolated roles."""
 
 from __future__ import annotations
 
 import re
-import uuid
 from typing import Any
 from uuid import UUID
 
@@ -24,46 +23,27 @@ from app.db.models import (
     UserRole,
 )
 from app.db.models.tenant import DEFAULT_TENANT_ID
-from app.modules.access.engine import (
-    BUILTIN_TIERS,
-    _load_semantic_sensitive_columns,
-    fields,
-    group_covers_dataset,
-    group_dataset_row_match,
-    group_required_attributes,
-    resolve_tier,
-    sensitive_columns_for_group,
-)
+from app.modules.access.engine import fields, operations, role_def
 from app.modules.access.models import (
     Account,
     Config,
-    DataGroup,
     Edit,
-    MemberBinding,
+    Membership,
+    RoleDef,
+    RoleSpec,
 )
 from app.modules.auth.schemas import ChangePasswordRequest
 from app.modules.query_guard.contracts import UserSecurityContext
 from app.modules.tenants.service import enforce_tenant_quota
 
+# Minimal reserved names to prevent spoofing platform or built-in tier role codes.
+_RESERVED_ROLE_NAMES = frozenset({"super_admin", "admin", "analyst", "viewer"})
 _RESERVED_ATTR_KEYS = frozenset({"__proto__", "constructor", "prototype"})
-_RESERVED_GROUP_IDS = frozenset({"__admin_default__", "super_admin"})
 
 
 def check(ok: bool, message: str) -> None:
     if not ok:
         raise BadRequestError(message, code="INVALID_ACCESS_CONFIG")
-
-
-def _slugify_group_id(name: str, existing: set[str]) -> str:
-    base = re.sub(r"[^a-zA-Z0-9_-]+", "_", name.strip()).strip("_").lower()
-    if not base or len(base) < 2:
-        base = f"grp_{uuid.uuid4().hex[:8]}"
-    candidate = base[:56]
-    idx = 2
-    while candidate.casefold() in existing or candidate in _RESERVED_GROUP_IDS:
-        candidate = f"{base[:48]}_{idx}"
-        idx += 1
-    return candidate
 
 
 async def _get_user_roles_map(
@@ -97,21 +77,27 @@ async def _count_users(db: AsyncSession, tenant_id: UUID) -> int:
     )
 
 
-async def _count_active_admins(db: AsyncSession, tenant_id: UUID) -> int:
-    """Count active users in this tenant who hold the built-in admin identity."""
-    cnt = await db.scalar(
-        select(func.count(func.distinct(User.id)))
-        .join(UserRole, UserRole.user_id == User.id)
-        .join(Role, Role.id == UserRole.role_id)
-        .where(
-            User.tenant_id == tenant_id,
-            User.is_active.is_(True),
-            Role.tenant_id == tenant_id,
-            Role.scope == "tenant",
-            Role.name == "admin",
+async def _count_active_admins(db: AsyncSession, tenant_id: UUID, cfg: Config) -> int:
+    """Count active users in this tenant who hold at least one admin-tier role."""
+    rows = (
+        await db.execute(
+            select(User.id, Role.name)
+            .join(UserRole, UserRole.user_id == User.id)
+            .join(Role, Role.id == UserRole.role_id)
+            .where(
+                User.tenant_id == tenant_id,
+                User.is_active.is_(True),
+                Role.tenant_id == tenant_id,
+                Role.scope == "tenant",
+            )
         )
-    )
-    return int(cnt or 0)
+    ).all()
+    admin_users = {
+        uid
+        for uid, rname in rows
+        if (rd := role_def(cfg, rname)) is not None and rd.tier == "admin"
+    }
+    return len(admin_users)
 
 
 async def _set_user_roles(db: AsyncSession, user_id: UUID, role_ids: list[UUID]) -> None:
@@ -121,53 +107,24 @@ async def _set_user_roles(db: AsyncSession, user_id: UUID, role_ids: list[UUID])
     await db.flush()
 
 
-async def _revoke_user_sessions(db: AsyncSession, tenant_id: UUID, user_ids: list[UUID]) -> None:
-    if not user_ids:
-        return
-    ordered = sorted(set(user_ids))
-    # Lock affected users in ascending ID order to serialize with /auth/refresh.
-    await db.execute(
-        select(User.id).where(User.id.in_(ordered)).order_by(User.id.asc()).with_for_update()
-    )
+async def _revoke_all_user_sessions(db: AsyncSession, user_id: UUID) -> None:
+    # Serialize with concurrent /auth/refresh via row-level lock on users.
+    await db.execute(select(User.id).where(User.id == user_id).with_for_update())
     await db.execute(
         update(RefreshToken)
-        .where(
-            RefreshToken.tenant_id == tenant_id,
-            RefreshToken.user_id.in_(ordered),
-            RefreshToken.revoked_at.is_(None),
-        )
+        .where(RefreshToken.user_id == user_id, RefreshToken.revoked_at.is_(None))
         .values(revoked_at=utc_now())
     )
     await db.flush()
 
 
-async def _load_builtin_roles(
+async def _load_tenant_roles(
     db: AsyncSession, *, tenant_id: UUID, allow_platform: bool
 ) -> dict[str, Role]:
     stmt = select(Role).where(
-        Role.tenant_id == tenant_id,
-        Role.scope == "tenant",
-        Role.name.in_(BUILTIN_TIERS),
+        Role.tenant_id == tenant_id, Role.scope == "tenant", Role.name != "super_admin"
     )
-    roles = {r.name: r for r in await db.scalars(stmt)}
-    # Ensure the 3 built-in identities always exist for the tenant.
-    descs = {
-        "viewer": "普通成员（问数、看板、已授权数据集浏览、上传文件、本人链路摘要）",
-        "analyst": "分析师（含普通成员全部能力 + 语义层编辑 + 研发链路追踪）",
-        "admin": "租户管理员（本租户全部功能与全量已建模数据访问）",
-    }
-    for name in ("viewer", "analyst", "admin"):
-        if name not in roles:
-            role_obj = Role(
-                tenant_id=tenant_id,
-                name=name,
-                description=descs[name],
-                scope="tenant",
-                is_system=True,
-            )
-            db.add(role_obj)
-            await db.flush()
-            roles[name] = role_obj
+    tenant_roles = {r.name: r for r in await db.scalars(stmt)}
     if allow_platform:
         sa = await db.scalar(
             select(Role).where(
@@ -177,8 +134,8 @@ async def _load_builtin_roles(
             )
         )
         if sa is not None:
-            roles[sa.name] = sa
-    return roles
+            tenant_roles[sa.name] = sa
+    return tenant_roles
 
 
 async def snapshot(db: AsyncSession, ctx: UserSecurityContext) -> dict[str, Any]:
@@ -192,117 +149,21 @@ async def snapshot(db: AsyncSession, ctx: UserSecurityContext) -> dict[str, Any]
     allow_platform = (
         ctx.is_super_admin and tenant_id == ctx.tenant_id and tenant_id == DEFAULT_TENANT_ID
     )
-
-    domain_rows = list(
-        await db.scalars(
-            select(Domain)
-            .where(Domain.tenant_id == tenant_id, Domain.is_active.is_(True))
-            .order_by(Domain.name)
-        )
-    )
-    domain_name_by_id = {d.id: d.name for d in domain_rows}
-    dataset_rows = list(
-        await db.scalars(
-            select(Dataset)
+    role_map = await _load_tenant_roles(db, tenant_id=tenant_id, allow_platform=allow_platform)
+    datasets = (
+        await db.execute(
+            select(Dataset, Domain.name)
+            .join(Domain, Domain.id == Dataset.domain_id)
             .where(
                 Dataset.tenant_id == tenant_id,
+                Domain.tenant_id == tenant_id,
                 Dataset.is_active.is_(True),
-                Dataset.domain_id.in_(list(domain_name_by_id.keys()) or [uuid.UUID(int=0)]),
+                Domain.is_active.is_(True),
             )
-            .order_by(Dataset.name)
+            .order_by(Domain.name, Dataset.name)
         )
-    )
-    ds_fields_map = {d.id: fields(d) for d in dataset_rows}
-    sens_map = await _load_semantic_sensitive_columns(
-        db, tenant_id=tenant_id, dataset_ids=[d.id for d in dataset_rows]
-    )
-    rebound_set = set(cfg.rebound_datasets)
-
-    # Count datasets per domain
-    ds_count_by_domain: dict[UUID, int] = {}
-    for d in dataset_rows:
-        ds_count_by_domain[d.domain_id] = ds_count_by_domain.get(d.domain_id, 0) + 1
-
-    # Count members per group
-    member_count_by_group: dict[str, int] = {gid: 0 for gid in cfg.data_groups}
-    for u in users:
-        mb = cfg.members.get(str(u.id))
-        if mb:
-            for gid in set(mb.groups):
-                if gid in member_count_by_group:
-                    member_count_by_group[gid] += 1
-
-    # Attribute usage across groups
-    attr_used_by: dict[str, list[str]] = {k: [] for k in cfg.attributes}
-    groups_out: list[dict[str, Any]] = []
-    for grp in sorted(cfg.data_groups.values(), key=lambda g: g.name.casefold()):
-        req_attrs = group_required_attributes(grp)
-        for ak in req_attrs:
-            if ak in attr_used_by and grp.name not in attr_used_by[ak]:
-                attr_used_by[ak].append(grp.name)
-
-        covered = [d for d in dataset_rows if group_covers_dataset(grp, d)]
-        matched_row = 0
-        absent_row_names: list[str] = []
-        sensitive_hit_total = 0
-        for d in covered:
-            row_info = group_dataset_row_match(grp, d)
-            if row_info["row_mode"] == "by_attributes":
-                if row_info["matched_columns"]:
-                    matched_row += 1
-                if row_info["absent_attributes"]:
-                    absent_row_names.append(d.name)
-            elif row_info["row_mode"] == "all_rows":
-                matched_row += 1
-            col_levels = sensitive_columns_for_group(grp, ds_fields_map[d.id], sens_map.get(d.id))
-            ov = grp.overrides.get(str(d.id))
-            if ov and ov.columns:
-                fmap = {c.casefold(): c for c in ds_fields_map[d.id]}
-                for ocol, olevel in ov.columns.items():
-                    phys = fmap.get(ocol.casefold())
-                    if phys is not None:
-                        col_levels[phys] = olevel
-            sensitive_hit_total += sum(1 for lv in col_levels.values() if lv != "allow")
-
-        groups_out.append(
-            {
-                **grp.model_dump(mode="json"),
-                "member_count": member_count_by_group.get(grp.id, 0),
-                "required_attributes": req_attrs,
-                "coverage": {
-                    "total_datasets": len(covered),
-                    "matched_row_datasets": matched_row,
-                    "absent_row_datasets": len(absent_row_names),
-                    "absent_dataset_names": absent_row_names[:20],
-                    "sensitive_hit_count": sensitive_hit_total,
-                },
-            }
-        )
-
-    datasets_out: list[dict[str, Any]] = []
-    for d in dataset_rows:
-        d_fields = ds_fields_map[d.id]
-        known_raw = cfg.known_columns.get(str(d.id))
-        known_cf = {c.casefold() for c in known_raw} if known_raw is not None else None
-        unreviewed = (
-            [col for col in d_fields if col.casefold() not in known_cf]
-            if known_cf is not None
-            else []
-        )
-        datasets_out.append(
-            {
-                "id": str(d.id),
-                "code": d.code,
-                "name": d.name,
-                "domain_id": str(d.domain_id),
-                "domain": domain_name_by_id.get(d.domain_id, ""),
-                "fields": d_fields,
-                "sensitive_columns": sorted(sens_map.get(d.id, set())),
-                "unreviewed_columns": unreviewed,
-                "rebound": str(d.id) in rebound_set,
-            }
-        )
-
+    ).all()
+    ds_fields_map = {d.id: fields(d) for d, _ in datasets}
     log = await db.scalars(
         select(AccessChange)
         .where(AccessChange.tenant_id == tenant_id)
@@ -310,49 +171,56 @@ async def snapshot(db: AsyncSession, ctx: UserSecurityContext) -> dict[str, Any]
         .limit(100)
     )
 
-    users_out: list[dict[str, Any]] = []
-    for u in users:
-        role_names = [k for _, k, _ in links[u.id]]
-        mb = cfg.members.get(str(u.id)) or MemberBinding()
-        valid_groups = [gid for gid in mb.groups if gid in cfg.data_groups]
-        users_out.append(
+    roles_out: list[dict[str, Any]] = []
+    for rname, robj in sorted(
+        role_map.items(),
+        key=lambda kv: (kv[1].scope != "platform", not kv[1].is_system, kv[0]),
+    ):
+        rd = role_def(cfg, rname)
+        roles_out.append(
             {
-                "id": str(u.id),
-                "username": u.username,
-                "display_name": u.display_name,
-                "email": u.email,
-                "active": u.is_active,
-                "tier": resolve_tier(role_names),
-                "is_super_admin": "super_admin" in role_names,
-                "roles": role_names,
-                "groups": valid_groups,
-                "values": dict(mb.values),
+                "name": rname,
+                "scope": robj.scope,
+                "is_system": robj.is_system,
+                "custom": not robj.is_system and robj.scope == "tenant",
+                "tier": rd.tier if rd else None,
+                "can_export": rd.can_export if rd else False,
+                "operations": operations(cfg, rname),
+            }
+        )
+
+    policies_out: list[dict[str, Any]] = []
+    for p in cfg.policies:
+        d_fields = ds_fields_map.get(p.dataset, [])
+        unclassified = [col for col in d_fields if col not in p.columns]
+        policies_out.append(
+            {
+                **p.model_dump(mode="json"),
+                "unclassified_columns": unclassified,
             }
         )
 
     return {
-        "version": cfg.version,
         "revision": state.revision if state else 0,
-        "can_manage_platform_roles": allow_platform,
-        "users": users_out,
-        "attributes": [
+        "users": [
             {
-                **a.model_dump(),
-                "used_by_groups": attr_used_by.get(a.name, []),
+                "id": u.id,
+                "username": u.username,
+                "display_name": u.display_name,
+                "email": u.email,
+                "active": u.is_active,
+                "roles": [k for _, k, _ in links[u.id]],
+                "values": dict(cfg.members.get(str(u.id), Membership()).values),
             }
-            for a in cfg.attributes.values()
+            for u in users
         ],
-        "domains": [
-            {
-                "id": str(dom.id),
-                "code": dom.code,
-                "name": dom.name,
-                "dataset_count": ds_count_by_domain.get(dom.id, 0),
-            }
-            for dom in domain_rows
+        "attributes": [a.model_dump() for a in cfg.attributes.values()],
+        "roles": roles_out,
+        "policies": policies_out,
+        "datasets": [
+            {"id": d.id, "name": d.name, "domain": n, "fields": ds_fields_map[d.id]}
+            for d, n in datasets
         ],
-        "datasets": datasets_out,
-        "data_groups": groups_out,
         "changes": [
             {
                 "revision": c.revision,
@@ -371,34 +239,29 @@ async def save_user(
     cfg: Config,
     item: Account,
     ctx: UserSecurityContext,
-    builtin_roles: dict[str, Role],
+    roles: dict[str, Role],
     *,
     allow_platform_roles: bool,
 ) -> UUID:
     tenant_id = ctx.effective_tenant_id
     if item.id == ctx.user_id:
-        raise ForbiddenError("不能修改自己的身份、权限组、状态或凭据", code="SELF_CHANGE")
-    if item.is_super_admin and not allow_platform_roles:
-        raise ForbiddenError("无权在此租户分配平台超管身份", code="PLATFORM_ROLE_FORBIDDEN")
-    if not item.is_super_admin:
-        check(
-            item.tier in BUILTIN_TIERS,
-            "请为成员选择一个功能身份（租户管理员 / 分析师 / 普通成员）",
-        )
-    elif item.tier is not None:
-        check(item.tier in BUILTIN_TIERS, "功能身份无效")
+        raise ForbiddenError("不能修改自己的授权、状态或凭据", code="SELF_CHANGE")
+    if not allow_platform_roles and "super_admin" in item.roles:
+        raise ForbiddenError("无权在此租户分配平台级角色", code="PLATFORM_ROLE_FORBIDDEN")
+    check(set(item.roles) <= roles.keys(), "角色不存在")
+    selected_role_objs = [roles[n] for n in set(item.roles)]
+    if not allow_platform_roles and any(
+        r.scope == "platform" or r.name == "super_admin" for r in selected_role_objs
+    ):
+        raise ForbiddenError("无权在此租户分配平台级角色", code="PLATFORM_ROLE_FORBIDDEN")
 
-    deduped_groups = list(dict.fromkeys(g.strip() for g in item.groups if g.strip()))
-    unknown_groups = [g for g in deduped_groups if g not in cfg.data_groups]
-    check(not unknown_groups, f"数据权限组不存在：{', '.join(unknown_groups)}")
-
-    check(item.values.keys() <= cfg.attributes.keys(), "包含未定义的数据标签")
+    check(item.values.keys() <= cfg.attributes.keys(), "属性未定义")
     cleaned_values: dict[str, list[str]] = {}
     for k, vals in item.values.items():
         deduped = list(dict.fromkeys(v.strip() for v in vals if v.strip()))
         opts = cfg.attributes[k].options
         for v in deduped:
-            check(not opts or v in opts, f"标签值「{v}」不在标签「{k}」候选项中")
+            check(not opts or v in opts, f"属性值「{v}」不在属性「{k}」字典中")
         if deduped:
             cleaned_values[k] = deduped
 
@@ -447,21 +310,13 @@ async def save_user(
         check(8 <= len(raw) <= 128, "密码需为 8–128 位")
         ChangePasswordRequest._validate_new_password_complexity(raw)
         user.password_hash = hash_password(raw)
-
     user.email = email
     user.display_name = item.display_name
     user.is_active = item.active
     await db.flush()
-
-    target_role_ids: list[UUID] = []
-    if item.tier is not None and item.tier in builtin_roles:
-        target_role_ids.append(builtin_roles[item.tier].id)
-    if item.is_super_admin and "super_admin" in builtin_roles:
-        target_role_ids.append(builtin_roles["super_admin"].id)
-    await _set_user_roles(db, user.id, target_role_ids)
+    await _set_user_roles(db, user.id, [r.id for r in selected_role_objs])
     await db.flush()
-
-    check(await _count_active_admins(db, tenant_id) > 0, "必须保留至少一个启用的租户管理员")
+    check(await _count_active_admins(db, tenant_id, cfg) > 0, "必须保留至少一个启用的租户管理员")
     if allow_platform_roles:
         super_admin_count = await db.scalar(
             select(func.count(func.distinct(User.id)))
@@ -478,73 +333,9 @@ async def save_user(
             raise ConflictError(
                 "必须保留至少一个启用的平台超管", code="LAST_SUPER_ADMIN_PROTECTION"
             )
-
-    cfg.members[str(user.id)] = MemberBinding(groups=deduped_groups, values=cleaned_values)
-    await _revoke_user_sessions(db, tenant_id, [user.id])
+    cfg.members[str(user.id)] = Membership(values=cleaned_values)
+    await _revoke_all_user_sessions(db, user.id)
     return user.id
-
-
-async def _validate_group(
-    db: AsyncSession,
-    *,
-    tenant_id: UUID,
-    cfg: Config,
-    grp: DataGroup,
-) -> None:
-    check(grp.id not in _RESERVED_GROUP_IDS, "权限组标识为系统保留值")
-    for other in cfg.data_groups.values():
-        if other.id != grp.id and other.name.casefold() == grp.name.casefold():
-            raise BadRequestError(f"权限组名称「{grp.name}」已存在", code="INVALID_ACCESS_CONFIG")
-
-    valid_domains = set(
-        await db.scalars(
-            select(Domain.id).where(Domain.tenant_id == tenant_id, Domain.is_active.is_(True))
-        )
-    )
-    active_datasets = {
-        d.id: d
-        for d in await db.scalars(
-            select(Dataset).where(Dataset.tenant_id == tenant_id, Dataset.is_active.is_(True))
-        )
-    }
-
-    seen_doms: set[UUID] = set()
-    for dg in grp.domains:
-        check(dg.domain_id in valid_domains, "包含不可用或跨租户的主题域")
-        check(dg.domain_id not in seen_doms, "同一主题域不可重复添加")
-        seen_doms.add(dg.domain_id)
-        for ex_id in dg.exclude_datasets:
-            check(ex_id in active_datasets, "排除的数据集不存在或未启用")
-        for in_id in dg.include_datasets:
-            check(in_id in active_datasets, "指定的数据集不存在或未启用")
-
-    for ds_id in grp.extra_datasets:
-        check(ds_id in active_datasets, "额外授权的数据集不存在或未启用")
-
-    if grp.row_rule.mode == "by_attributes":
-        for cond in grp.row_rule.conditions:
-            check(cond.attribute in cfg.attributes, f"行过滤标签「{cond.attribute}」尚未定义")
-
-    for ds_key, ov in grp.overrides.items():
-        try:
-            ds_uuid = UUID(ds_key)
-        except ValueError as exc:
-            raise BadRequestError(
-                "单表覆盖的数据集 ID 格式错误", code="INVALID_ACCESS_CONFIG"
-            ) from exc
-        ds = active_datasets.get(ds_uuid)
-        check(ds is not None, "单表覆盖的数据集不存在或未启用")
-        assert ds is not None
-        ds_cols_cf = {c.casefold() for c in fields(ds)}
-        for col_name in ov.columns:
-            check(col_name.casefold() in ds_cols_cf, f"表「{ds.name}」不存在字段「{col_name}」")
-        if ov.row_mode == "by_attributes":
-            for flt in ov.filters:
-                check(
-                    flt.column.casefold() in ds_cols_cf,
-                    f"表「{ds.name}」不存在过滤字段「{flt.column}」",
-                )
-                check(flt.attribute in cfg.attributes, f"标签「{flt.attribute}」尚未定义")
 
 
 async def apply(db: AsyncSession, ctx: UserSecurityContext, edit: Edit) -> int:
@@ -560,100 +351,138 @@ async def apply(db: AsyncSession, ctx: UserSecurityContext, edit: Edit) -> int:
         db.add(state)
     if edit.revision != state.revision or ctx.revision != state.revision:
         raise ConflictError("配置已变化，请刷新后再保存", code="ACCESS_CONFLICT")
-    cfg = Config.model_validate(state.config or {})
+    cfg = Config.model_validate(state.config)
     allow_platform = (
         ctx.is_super_admin and tenant_id == ctx.tenant_id and tenant_id == DEFAULT_TENANT_ID
     )
-    builtin_roles = await _load_builtin_roles(
-        db, tenant_id=tenant_id, allow_platform=allow_platform
-    )
-    caller_groups = set((cfg.members.get(str(ctx.user_id)) or MemberBinding()).groups)
-    affected_group_ids: set[str] = set()
+    roles = await _load_tenant_roles(db, tenant_id=tenant_id, allow_platform=allow_platform)
+    affected: set[str] = set()
+
+    def add_role(spec: RoleSpec) -> None:
+        check(
+            spec.name.casefold() not in _RESERVED_ROLE_NAMES | {r.casefold() for r in roles},
+            "角色重名或与内置档位冲突",
+        )
+        check(not spec.copy_from or spec.copy_from in roles, "未知来源角色")
+        role = Role(tenant_id=tenant_id, name=spec.name, scope="tenant", is_system=False)
+        roles[role.name] = role
+        db.add(role)
+        cfg.role_defs[role.name] = RoleDef(tier=spec.tier, can_export=spec.can_export)
+        if spec.copy_from:
+            cfg.policies.extend(
+                p.model_copy(update={"role": role.name})
+                for p in cfg.policies
+                if p.role == spec.copy_from
+            )
 
     if edit.account:
-        await save_user(
-            db,
-            cfg,
-            edit.account,
-            ctx,
-            builtin_roles,
-            allow_platform_roles=allow_platform,
+        await save_user(db, cfg, edit.account, ctx, roles, allow_platform_roles=allow_platform)
+        action, target = "编辑用户" if edit.account.id else "新建用户", edit.account.username
+    elif edit.role:
+        action, target = "配置角色", edit.role.name
+        if target not in roles:
+            add_role(edit.role)
+        else:
+            existing = roles[target]
+            check(
+                not existing.is_system and existing.scope == "tenant" and not edit.role.copy_from,
+                "内置档位只读，请新建自定义业务角色",
+            )
+            cfg.role_defs[target] = RoleDef(tier=edit.role.tier, can_export=edit.role.can_export)
+            affected.add(target)
+    elif edit.delete_role:
+        target = edit.delete_role
+        check(target in roles, "角色不存在")
+        existing = roles[target]
+        check(not existing.is_system and existing.scope == "tenant", "不可删除内置或平台角色")
+        member_cnt = await db.scalar(
+            select(func.count(UserRole.id)).where(UserRole.role_id == existing.id)
         )
-        action, target = "编辑成员" if edit.account.id else "新建成员", edit.account.username
-    elif edit.group:
-        grp = edit.group
-        if grp.id in caller_groups:
-            raise ForbiddenError("不可修改本人所属数据权限组", code="SELF_CHANGE")
-        await _validate_group(db, tenant_id=tenant_id, cfg=cfg, grp=grp)
-        is_new = grp.id not in cfg.data_groups
-        cfg.data_groups[grp.id] = grp
-        affected_group_ids.add(grp.id)
-        action = "新建权限组" if is_new else "更新权限组"
-        target = grp.name
-    elif edit.copy_group:
-        spec = edit.copy_group
-        src = cfg.data_groups.get(spec.source_id)
-        check(src is not None, "来源数据权限组不存在")
-        assert src is not None
-        new_id = spec.id or _slugify_group_id(spec.name, {k.casefold() for k in cfg.data_groups})
-        check(new_id not in cfg.data_groups, "权限组标识已存在")
-        copied = src.model_copy(deep=True, update={"id": new_id, "name": spec.name})
-        await _validate_group(db, tenant_id=tenant_id, cfg=cfg, grp=copied)
-        cfg.data_groups[new_id] = copied
-        action, target = "复制权限组", f"{src.name} → {copied.name}"
-    elif edit.delete_group:
-        gid = edit.delete_group
-        del_grp = cfg.data_groups.get(gid)
-        check(del_grp is not None, "数据权限组不存在")
-        assert del_grp is not None
-        if gid in caller_groups:
-            raise ForbiddenError("不可删除本人所属数据权限组", code="SELF_CHANGE")
-        holders = [uid for uid, mb in cfg.members.items() if gid in mb.groups]
-        check(not holders, f"该权限组下仍有 {len(holders)} 名成员，请先移除成员后再删除")
-        del cfg.data_groups[gid]
-        action, target = "删除权限组", del_grp.name
+        check((member_cnt or 0) == 0, "请先移除该角色下的所有用户再删除")
+        if target in ctx.roles:
+            raise ForbiddenError("不可删除本人持有的角色", code="SELF_CHANGE")
+        cfg.role_defs.pop(target, None)
+        cfg.policies = [p for p in cfg.policies if p.role != target]
+        await db.delete(existing)
+        action = "删除角色"
     elif edit.attribute:
         attr = edit.attribute
-        action, target = "设置标签", attr.name
-        check(attr.name not in _RESERVED_ATTR_KEYS, "保留标签名称")
-        check(len(attr.options) == len(set(attr.options)), "标签候选项重复")
+        action, target = "设置属性", attr.name
+        check(target not in _RESERVED_ATTR_KEYS, "保留属性名称")
+        check(len(attr.options) == len(set(attr.options)), "字典值重复")
         if attr.options:
             for m in cfg.members.values():
-                for val in m.values.get(attr.name, []):
-                    check(val in attr.options, f"候选项「{val}」仍被成员使用")
-        cfg.attributes[attr.name] = attr
-    elif edit.delete_attribute:
-        aname = edit.delete_attribute
-        check(aname in cfg.attributes, "标签不存在")
-        used_groups = [
-            g.name for g in cfg.data_groups.values() if aname in group_required_attributes(g)
-        ]
-        check(not used_groups, f"标签仍被权限组「{'、'.join(used_groups)}」使用")
-        used_members = sum(1 for m in cfg.members.values() if m.values.get(aname))
-        check(used_members == 0, f"标签仍有 {used_members} 名成员持有值，请先清理")
-        del cfg.attributes[aname]
-        action, target = "删除标签", aname
-    elif edit.ack_columns:
-        ack = edit.ack_columns
+                for val in m.values.get(target, []):
+                    check(val in attr.options, f"字典项「{val}」仍被成员使用")
+        cfg.attributes[target] = attr
+    elif edit.policy:
+        p = edit.policy
+        check(p.role in roles and p.role != "super_admin", "请选择本租户业务角色")
         ds = await db.scalar(
-            select(Dataset).where(Dataset.id == ack.dataset_id, Dataset.tenant_id == tenant_id)
+            select(Dataset).where(Dataset.id == p.dataset, Dataset.tenant_id == tenant_id)
         )
-        check(ds is not None, "数据集不存在")
-        assert ds is not None
-        cols = sorted(set(ack.columns) | set(fields(ds))) if ack.columns else sorted(fields(ds))
-        ds_key = str(ds.id)
-        cfg.known_columns[ds_key] = cols
-        cfg.rebound_datasets = [x for x in cfg.rebound_datasets if x != ds_key]
-        action, target = "确认新增列", ds.name
+        if not ds or not ds.is_active:
+            raise BadRequestError("资源不可用")
+        cols = fields(ds)
+        check(bool(cols) and len({n.casefold() for n in cols}) == len(cols), "字段缺失或重名")
+        # Allow partial column mappings so schema drift (new columns) never blocks saving;
+        # unclassified columns automatically default to "deny".
+        unknown_cols = set(p.columns.keys()) - set(cols)
+        check(not unknown_cols, f"未知字段：{', '.join(sorted(unknown_cols))}")
+        for flt in p.filters:
+            check(flt.column in cols, f"过滤字段「{flt.column}」不存在")
+            check(flt.attribute in cfg.attributes, f"属性「{flt.attribute}」尚未定义")
+        action, target = "授权配置", f"{p.role} · {ds.code}"
+        affected.add(p.role)
+        cfg.policies = [q for q in cfg.policies if (q.role, q.dataset) != (p.role, p.dataset)]
+        cfg.policies.append(p)
+        # Update explicit per-dataset classified inventory so schema-drift new columns default deny
+        # across ALL tiers (including admin), while keeping existing classified columns intact.
+        prev_cls = set(cfg.dataset_classified.get(str(ds.id), []))
+        cfg.dataset_classified[str(ds.id)] = sorted(prev_cls | set(p.columns.keys()))
+    elif edit.delete_policy:
+        ref = edit.delete_policy
+        check(ref.role in roles and ref.role != "super_admin", "角色不存在")
+        affected.add(ref.role)
+        cfg.policies = [q for q in cfg.policies if (q.role, q.dataset) != (ref.role, ref.dataset)]
+        action, target = "移除授权", f"{ref.role} · {ref.dataset}"
     else:
         raise BadRequestError("不支持的变更请求")
 
-    if affected_group_ids:
-        uid_rows = [
-            UUID(uid) for uid, mb in cfg.members.items() if set(mb.groups) & affected_group_ids
-        ]
-        await _revoke_user_sessions(db, tenant_id, uid_rows)
-
+    if affected.intersection(ctx.roles):
+        raise ForbiddenError("不可修改本人持有角色的权限", code="SELF_CHANGE")
+    if affected:
+        role_ids = [roles[r].id for r in affected if r in roles]
+        if role_ids:
+            uid_rows = sorted(
+                set(
+                    await db.scalars(
+                        select(UserRole.user_id)
+                        .join(User, User.id == UserRole.user_id)
+                        .where(
+                            User.tenant_id == tenant_id,
+                            UserRole.role_id.in_(role_ids),
+                        )
+                    )
+                )
+            )
+            if uid_rows:
+                # Lock affected users in ascending ID order to serialize with /auth/refresh.
+                await db.execute(
+                    select(User.id)
+                    .where(User.id.in_(uid_rows))
+                    .order_by(User.id.asc())
+                    .with_for_update()
+                )
+                await db.execute(
+                    update(RefreshToken)
+                    .where(
+                        RefreshToken.tenant_id == tenant_id,
+                        RefreshToken.user_id.in_(uid_rows),
+                        RefreshToken.revoked_at.is_(None),
+                    )
+                    .values(revoked_at=utc_now())
+                )
     state.config = cfg.model_dump(mode="json")
     state.revision += 1
     revision = state.revision

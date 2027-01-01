@@ -19,7 +19,7 @@ from tests.access_helpers import grant_dataset_policy
 
 def test_head_and_csv():
     scripts = ScriptDirectory.from_config(Config("alembic.ini"))
-    assert scripts.get_heads() == ["0014_data_groups_access"]
+    assert scripts.get_heads() == ["0013_simplify_access"]
     assert len(scripts.get_heads()[0]) <= 32
     assert cell(-12) == -12
     for s in ["  =A1", " +1", "\tstart", " \rnow", "@x", "-2"]:
@@ -328,9 +328,8 @@ async def v2_board(setup_board, db_session, seeded_users):
         Attribute,
         AttributeFilter,
         Config,
-        DataGroup,
-        DatasetOverride,
-        MemberBinding,
+        Membership,
+        Policy,
     )
 
     _, _, _, _, metric = setup_board
@@ -345,27 +344,22 @@ async def v2_board(setup_board, db_session, seeded_users):
             )
         )
     cfg = Config(
-        members={uid: MemberBinding(groups=["board_grp"], values={"area": ["east"]})},
+        members={uid: Membership(values={"area": ["east"]})},
         attributes={"area": Attribute(name="area")},
-        data_groups={
-            "board_grp": DataGroup(
-                id="board_grp",
-                name="看板测试组",
-                extra_datasets=[ds.id],
-                overrides={
-                    str(ds.id): DatasetOverride(
-                        row_mode="by_attributes",
-                        filters=[AttributeFilter(column="region", attribute="area")],
-                        columns={
-                            "region": "allow",
-                            "day": "allow",
-                            "amount": "allow",
-                            **dict.fromkeys(hidden, "deny"),
-                        },
-                    )
+        policies=[
+            Policy(
+                dataset=ds.id,
+                role="viewer",
+                mode="by_attributes",
+                filters=[AttributeFilter(column="region", attribute="area")],
+                columns={
+                    "region": "allow",
+                    "day": "allow",
+                    "amount": "allow",
+                    **dict.fromkeys(hidden, "deny"),
                 },
             )
-        },
+        ],
     )
     state = await db_session.get(AccessState, DEFAULT_TENANT_ID)
     state.config = cfg.model_dump(mode="json")
@@ -431,13 +425,7 @@ async def test_v2_dashboard_queries_and_snapshot(setup_board, v2_board, client, 
             await client.post(kpi + "/export", headers=admin, json=admin_ref)
         ).status_code == 409
     metric.expression_sql = "SUM(amount)"
-    state.config = {
-        **state.config,
-        "members": {
-            uid: {"groups": list(m.get("groups", [])), "values": {}}
-            for uid, m in state.config["members"].items()
-        },
-    }
+    state.config = {**state.config, "members": dict.fromkeys(state.config["members"], {})}
     state.revision += 1
     await db_session.commit()
     # Missing attribute yields fail-closed 0 rows (never skips filter).

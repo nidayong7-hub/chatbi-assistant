@@ -1,4 +1,4 @@
-"""Administrative access console API (V3). Preview never opens a business datasource connection."""
+"""Administrative access console API. Preview never opens a business datasource connection."""
 
 from __future__ import annotations
 
@@ -14,11 +14,11 @@ from sqlalchemy.orm.exc import StaleDataError
 from starlette.concurrency import run_in_threadpool
 
 from app.core.errors import AppError, BadRequestError, ConflictError
-from app.db.models import User
+from app.db.models import AccessState, User
 from app.db.session import get_db_session
-from app.modules.access.engine import SUPER_ADMIN_OPS, TIER_OPS
+from app.modules.access.engine import operations
 from app.modules.access.management import apply, snapshot
-from app.modules.access.models import Edit
+from app.modules.access.models import Config, Edit
 from app.modules.access.preview import simulate
 from app.modules.auth.dependencies import get_auth_service, require_operation
 from app.modules.auth.service import AuthService
@@ -47,25 +47,6 @@ async def write(edit: Edit, ctx: Admin, db: DB) -> dict[str, int]:
         raise BadRequestError(str(exc)) from exc
 
 
-def _operation_sources(target: UserSecurityContext) -> dict[str, list[str]]:
-    tier_label = {
-        "admin": "租户管理员",
-        "analyst": "分析师",
-        "viewer": "普通成员",
-    }
-    sources: dict[str, list[str]] = {}
-    for op in target.capabilities or []:
-        src: list[str] = []
-        if target.tier and op in TIER_OPS[target.tier]:
-            src.append(tier_label[target.tier])
-        if op == "results:export" and target.can_export and target.tier != "admin":
-            src.extend(target.data_group_names or ["数据权限组"])
-        if op in SUPER_ADMIN_OPS and target.is_super_admin:
-            src.append("平台超管")
-        sources[op] = src or ["系统授权"]
-    return sources
-
-
 @router.get("/preview/{user_id}")
 async def preview(
     user_id: UUID,
@@ -82,27 +63,27 @@ async def preview(
         user_id,
         requested_tenant_id=tenant_id if tenant_id != u.tenant_id else None,
     )
+    state = await db.get(AccessState, tenant_id)
+    cfg = Config.model_validate(state.config if state else {})
     result: dict[str, Any] = {
         "tier": target.tier,
         "can_export": target.can_export,
-        "data_groups": list(target.data_groups),
-        "data_group_names": list(target.data_group_names),
-        "properties": dict(target.properties),
-        "operations": _operation_sources(target),
+        "operations": {
+            op: [r for r in target.roles if op in operations(cfg, r)]
+            for op in target.capabilities or []
+        },
         "rows": [],
     }
     if not dataset:
         return {**result, "reason": "尚未选择已登记的数据集"}
     scope = (target.scopes or {}).get(dataset)
     if not scope:
-        reason = target.rejected.get(dataset) or "未加入包含该数据集的数据权限组"
+        reason = target.rejected.get(dataset) or "未获得数据集授权，或缺少业务操作权限"
         return {**result, "reason": reason}
     result["row_mode"] = scope.get("row_mode")
     result["grants"] = scope.get("grants", [])
-    result["unreviewed_columns"] = scope.get("unreviewed_columns", [])
+    result["unclassified_columns"] = scope.get("unclassified_columns", [])
     result["missing_attrs"] = scope.get("missing_attrs", [])
-    result["absent_columns_allowed"] = bool(scope.get("absent_columns_allowed"))
-    result["absent_column_blocked"] = bool(scope.get("absent_column_blocked"))
     try:
         bundle = await resolve_dataset_bundle(db, user_ctx=target, dataset_id=dataset)
     except AppError as exc:
@@ -111,13 +92,12 @@ async def preview(
     result["policies"] = [p.policy_name for p in bundle.rls_rules]
     if scope.get("row_mode") == "empty":
         missing = "、".join(scope.get("missing_attrs") or [])
-        if missing:
-            reason = f"当前成员缺少必要数据标签「{missing}」，按安全兜底返回 0 行"
-        elif scope.get("absent_column_blocked"):
-            reason = "该表不含过滤字段且数据权限组设为严格拒绝（0 行）"
-        else:
-            reason = "单表例外或规则限制为 0 行"
-        return {**result, "reason": reason}
+        return {
+            **result,
+            "reason": (
+                f"缺少必要属性「{missing}」，默认拒绝（0 行）" if missing else "无匹配行（0 行）"
+            ),
+        }
     if not {"chat:ask", "explorer:read_registered", "dashboard:read"}.intersection(
         target.capabilities or []
     ):

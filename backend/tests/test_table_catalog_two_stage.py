@@ -54,7 +54,7 @@ from app.modules.semantic.catalog import (
 from app.modules.semantic.embeddings.indexer import SemanticEmbeddingIndexer
 from app.modules.semantic.embeddings.provider import resolve_embedding_provider
 from app.modules.semantic.retrieval import hybrid_search
-from app.modules.semantic.schemas import SemanticSearchRequest
+from app.modules.semantic.schemas import SemanticSearchHit, SemanticSearchRequest
 from fastapi import FastAPI
 from httpx import AsyncClient
 from sqlalchemy import inspect, select, text
@@ -1071,6 +1071,24 @@ async def test_multi_table_close_score_triggers_clarification(
         allowed_domain_ids={fx["dom_police"].id},
         allowed_datasource_ids=allowed_ds,
         settings=test_settings,
+    )
+    # Pin equal lexical metric evidence for both competing fixtures. The database
+    # search fixture currently returns only the archive metric, which correctly
+    # makes it a clear winner and never reaches the near-tie clarification path.
+    metric_hit = next(hit for hit in s_resp.hits if hit.entity_type == "metric")
+    s_resp.hits.append(
+        SemanticSearchHit(
+            entity_type="metric",
+            id=fx["m_case_cnt"].id,
+            dataset_id=fx["ds_case"].id,
+            domain_id=fx["dom_police"].id,
+            code=fx["m_case_cnt"].code,
+            name=fx["m_case_cnt"].name,
+            score=metric_hit.score,
+            match_source=metric_hit.match_source,
+            snippet=metric_hit.snippet,
+            metadata={**metric_hit.metadata, "status": "certified"},
+        )
     )
     decision = await select_candidate_table(
         db_session,

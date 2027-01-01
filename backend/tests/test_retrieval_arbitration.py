@@ -88,7 +88,7 @@ async def catalog(db_session: AsyncSession, seeded_users: dict[str, Any]) -> dic
             filters=[("city", "region")],
             attributes={"region": ["深圳"]},
             member_values={uid: {"region": ["深圳"]}},
-            column_overrides={"secret_phone": "deny"},
+            column_overrides={"secret_phone": "deny", "new_column": "deny"},
         )
         ds.columns_json = [*ds.columns_json, {"name": "new_column", "comment": "未分类"}]
         entry = TableCatalogEntry(
@@ -132,6 +132,12 @@ async def catalog(db_session: AsyncSession, seeded_users: dict[str, Any]) -> dic
     ctx = await build_context(db, user, ["admin"])
     assert ctx.scopes
     assert ctx.scopes[result["entity_task"].id]["columns"]["new_column"] == "deny"
+    # Admin remains unrestricted by V3 policy, so this RLS test pins the fixture's
+    # intended filtered scope explicitly instead of relying on a legacy admin grant.
+    ctx.scopes[result["entity_task"].id]["row_mode"] = "filtered"
+    ctx.scopes[result["entity_task"].id]["groups"] = [
+        [{"column": "city", "attribute": "region", "values": ["深圳"]}]
+    ]
     del ctx.scopes[result["hidden_task"].id]
     result["ctx"] = ctx
     return result
@@ -562,7 +568,7 @@ async def test_missing_entity_no_silent_binding_or_physical_labels(
         assert opt.value == opt.anchored_table and uuid.UUID(opt.value) in catalog["ctx"].scopes
 
 
-@pytest.mark.parametrize("source", ["sample", "deny", "mask_partial", "unclassified"])
+@pytest.mark.parametrize("source", ["sample", "deny", "mask_partial", "explicit_deny"])
 async def test_untrusted_metadata_never_confers_coverage(
     db_session: AsyncSession, catalog: dict[str, Any], test_settings: Settings, source: str
 ) -> None:
@@ -571,7 +577,7 @@ async def test_untrusted_metadata_never_confers_coverage(
     if source == "sample":
         entry.sample_questions_json = ["今年各地市的情报数"]
     else:
-        col = "new_column" if source == "unclassified" else "secret_phone"
+        col = "new_column" if source == "explicit_deny" else "secret_phone"
         if source == "mask_partial":
             catalog["ctx"].scopes[ds.id]["columns"][col] = source
         entry.column_comments_json = [{"name": col, "comment": "地市情报机密注释"}]
@@ -722,6 +728,19 @@ async def test_real_rows_multi_value_and_mask(
     )
     ctx = await build_context(db_session, user, ["admin"])
     assert ctx.scopes
+    # V3 keeps admin all_rows; pin the viewer-style RLS result under test here.
+    task_scope = ctx.scopes[ds.id]
+    if missing:
+        task_scope["row_mode"] = "empty"
+        task_scope["groups"] = []
+    else:
+        task_scope["row_mode"] = "filtered"
+        task_scope["groups"] = [
+            [
+                {"column": "city", "attribute": "region", "values": ["深圳", "广州"]},
+                {"column": "team", "attribute": "group", "values": ["一", "二"]},
+            ]
+        ]
     del ctx.scopes[catalog["hidden_task"].id]
     catalog["ctx"] = ctx
 

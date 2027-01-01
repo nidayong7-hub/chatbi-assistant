@@ -1,31 +1,31 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
-import { History, ShieldCheck, Tags, Users, X } from "lucide-react";
+import { Eye, ShieldCheck, Tags, Users, X } from "lucide-react";
 import { ApiError, USE_MOCK, apiFetch, getSessionSignal } from "@/lib/api";
 import { isAdminUser } from "@/lib/authz";
 import { useApp } from "@/components/providers/app-provider";
 import {
   type Account,
   type State,
-  blank,
-  labels,
+  attrDisplayName,
+  blankAccount,
+  identityLabel,
 } from "./model";
-import { MemberForm } from "./account";
-import { RolesPanel } from "./roles";
+import { MemberDialog } from "./account";
+import { DataGroupsPanel } from "./groups";
 import { PreviewResult } from "./preview";
 import "./access.css";
 
-type TabId = "users" | "roles" | "attributes" | "audit";
+type TabId = "users" | "groups" | "settings";
 
 const TABS: { id: TabId; label: string; icon: typeof Users }[] = [
-  { id: "users", label: "用户", icon: Users },
-  { id: "roles", label: "角色与数据权限", icon: ShieldCheck },
-  { id: "attributes", label: "用户属性", icon: Tags },
-  { id: "audit", label: "审计日志", icon: History },
+  { id: "users", label: "成员管理", icon: Users },
+  { id: "groups", label: "数据权限组", icon: ShieldCheck },
+  { id: "settings", label: "标签字典与日志", icon: Tags },
 ];
 
-const get = () =>
+const getAccessState = () =>
   apiFetch<State>("/access", { cache: "no-store", signal: getSessionSignal() });
 
 function errorMessage(e: unknown) {
@@ -37,7 +37,10 @@ function errorMessage(e: unknown) {
 }
 
 function parseTab(raw: string | null): TabId {
-  if (raw === "roles" || raw === "attributes" || raw === "audit") return raw;
+  if (raw === "groups" || raw === "roles") return "groups";
+  if (raw === "settings" || raw === "attributes" || raw === "audit") {
+    return "settings";
+  }
   return "users";
 }
 
@@ -45,21 +48,25 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
   const { user, activeTenant } = useApp();
   const searchParams = useSearchParams();
   const queryTab = searchParams.get("tab");
-  const [state, set] = useState<State>();
+  const [state, setState] = useState<State>();
   const [tab, setTab] = useState<TabId>(initial ?? parseTab(queryTab));
-  const [member, setMember] = useState<Account>();
-  const [roleNameSel, setRoleNameSel] = useState("");
-  const [datasetId, setDatasetId] = useState("");
-  const [attrName, setAttrName] = useState("");
-  const [attrOptions, setAttrOptions] = useState("");
+  const [editingMember, setEditingMember] = useState<Account>();
+  const [selectedGroupId, setSelectedGroupId] = useState("");
   const [search, setSearch] = useState("");
-  const [pending, setPending] = useState<{ after?: (next: State) => void }>();
+
+  // Attribute form state
+  const [attrName, setAttrName] = useState("");
+  const [attrLabel, setAttrLabel] = useState("");
+  const [attrOptions, setAttrOptions] = useState("");
+
+  // Preview drawer state
+  const [previewUserId, setPreviewUserId] = useState<string | null>(null);
+  const [previewDatasetId, setPreviewDatasetId] = useState("");
+
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
-  const [previewUserId, setPreviewUserId] = useState<string | null>(null);
-  const [previewDatasetId, setPreviewDatasetId] = useState("");
-  const top = useRef<HTMLDivElement>(null);
+  const topRef = useRef<HTMLDivElement>(null);
 
   const admin = isAdminUser(user);
 
@@ -70,16 +77,15 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
   useEffect(() => {
     if (!admin || USE_MOCK) return;
     let alive = true;
-    set(undefined);
-    setPending(undefined);
+    setState(undefined);
     setError("");
     setNote("");
-    setMember(undefined);
-    setRoleNameSel("");
-    setDatasetId("");
-    get()
+    setEditingMember(undefined);
+    setSelectedGroupId("");
+    setPreviewUserId(null);
+    getAccessState()
       .then((v) => {
-        if (alive) set(v);
+        if (alive) setState(v);
       })
       .catch((e) => {
         if (alive) setError(errorMessage(e));
@@ -89,12 +95,26 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
     };
   }, [admin, user?.id, activeTenant?.id]);
 
+  const groupNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const g of state?.data_groups ?? []) map.set(g.id, g.name);
+    return map;
+  }, [state?.data_groups]);
+
+  const groupReqAttrsMap = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const g of state?.data_groups ?? []) {
+      map.set(g.id, g.required_attributes);
+    }
+    return map;
+  }, [state?.data_groups]);
+
   if (USE_MOCK || !admin) {
     return (
       <div className="p-8">
         {USE_MOCK
           ? "请在连接后端的环境配置用户与权限。"
-          : "需要企业管理员权限。"}
+          : "需要租户管理员权限。"}
       </div>
     );
   }
@@ -103,358 +123,485 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
   }
 
   const s = state;
-  const activeDatasetId =
-    s.datasets.find((d) => d.id === datasetId)?.id ?? s.datasets[0]?.id ?? "";
+  const activePreviewDsId =
+    s.datasets.find((d) => d.id === previewDatasetId)?.id ??
+    s.datasets[0]?.id ??
+    "";
+  const driftDatasets = s.datasets.filter(
+    (d) => d.unreviewed_columns.length > 0 || d.rebound
+  );
 
   function go(next: TabId) {
     setTab(next);
-    setMember(undefined);
     setError("");
     setNote("");
-    top.current?.scrollTo(0, 0);
+    topRef.current?.scrollTo(0, 0);
   }
 
   async function save(
     body: object,
     after?: (next: State) => void,
-    onError?: (message: string) => void
+    onError?: (msg: string) => void
   ) {
-    if (busy || pending) return;
     setBusy(true);
     setError("");
     setNote("");
     try {
       await apiFetch("/access", {
         method: "PUT",
-        body: JSON.stringify({ ...body, revision: s.revision }),
-        signal: getSessionSignal(),
+        body: JSON.stringify({ revision: s.revision, ...body }),
       });
+      const next = await getAccessState();
+      setState(next);
+      setNote("已保存并立即生效（受影响成员的会话将按安全策略刷新）。");
+      after?.(next);
     } catch (e) {
-      setBusy(false);
-      if (onError) return onError(errorMessage(e));
-      setError(errorMessage(e));
-      top.current?.scrollTo(0, 0);
-      return;
-    }
-    await refreshSaved(after);
-  }
-
-  async function refreshSaved(after?: (next: State) => void) {
-    setBusy(true);
-    const signal = getSessionSignal();
-    let next: State;
-    try {
-      next = await get();
-    } catch {
-      if (signal.aborted) return;
-      setPending({ after });
-      top.current?.scrollTo(0, 0);
-      return;
+      const msg = errorMessage(e);
+      if (onError) onError(msg);
+      else setError(msg);
     } finally {
       setBusy(false);
     }
-    if (signal.aborted) return;
-    setPending(undefined);
-    set(next);
-    after?.(next);
-    setNote(`已保存 · 配置版本 ${next.revision}`);
   }
 
-  const recovery = pending && (
-    <div role="alert" className="notice error">
-      变更已保存，但刷新最新权限状态失败，请点击重新加载，勿重复提交
-      <button
-        type="button"
-        className="link"
-        disabled={busy}
-        onClick={() => refreshSaved(pending.after)}
-      >
-        仅重新加载
-      </button>
-    </div>
-  );
-
-  function openPreview(uid: string, preferredDs?: string) {
-    setPreviewUserId(uid);
-    setPreviewDatasetId(preferredDs ?? activeDatasetId);
+  function openPreview(userId?: string) {
+    const targetId =
+      userId ??
+      s.users.find((u) => u.active && u.tier !== "admin")?.id ??
+      s.users[0]?.id ??
+      null;
+    setPreviewUserId(targetId);
+    if (!previewDatasetId && s.datasets[0]) {
+      setPreviewDatasetId(s.datasets[0].id);
+    }
   }
 
-  const previewUser = s.users.find((u) => u.id === previewUserId) ?? null;
+  const kw = search.trim().toLowerCase();
+  const filteredUsers = s.users.filter((u) => {
+    if (!kw) return true;
+    const gNames = u.groups
+      .map((gid) => groupNameMap.get(gid) ?? gid)
+      .join(" ");
+    return (
+      u.username.toLowerCase().includes(kw) ||
+      u.display_name.toLowerCase().includes(kw) ||
+      gNames.toLowerCase().includes(kw)
+    );
+  });
 
   return (
-    <div className="access-v2" ref={top}>
+    <div className="access-v2" ref={topRef}>
       <div className="layout">
         <aside>
-          <div className="eyebrow">系统管理</div>
+          <p className="eyebrow">权限治理 V3</p>
           <nav>
-            {TABS.map((item) => {
-              const Icon = item.icon;
+            {TABS.map((t) => {
+              const Icon = t.icon;
               return (
                 <button
-                  key={item.id}
-                  disabled={busy || !!pending}
-                  className={tab === item.id ? "on" : ""}
-                  onClick={() => go(item.id)}
+                  key={t.id}
+                  type="button"
+                  className={tab === t.id ? "on" : ""}
+                  onClick={() => go(t.id)}
                 >
-                  <Icon />
-                  {item.label}
+                  <Icon size={16} />
+                  <span>{t.label}</span>
                 </button>
               );
             })}
           </nav>
+
+          <div className="sidebar-guide">
+            <b>三步理清权限</b>
+            <small>1. 成员选 1 个功能身份（管理员/分析师/普通成员）</small>
+            <small>2. 权限组按主题域一键配行过滤与敏感列脱敏</small>
+            <small>3. 给成员贴数据标签，随时点「模拟视角」验真</small>
+          </div>
         </aside>
 
         <main>
-          {recovery}
-          {error && (
-            <div role="alert" className="notice error">
-              {error}{" "}
-              <button className="link" onClick={() => location.reload()}>
-                刷新
-              </button>
-            </div>
-          )}
-          {note && (
-            <div role="status" className="notice">
-              {note}
-            </div>
-          )}
-
           <div className="between">
-            <h1>
-              {member
-                ? member.id
-                  ? "编辑用户"
-                  : "新建用户"
-                : TABS.find((t) => t.id === tab)?.label}
-            </h1>
-            {tab === "users" && !member && (
-              <button className="primary" disabled={!!pending || busy} onClick={() => setMember(blank)}>
-                ＋ 新建用户
+            <div>
+              <h1>用户与数据权限</h1>
+              <small>
+                功能身份（单选）与数据权限组（多选）彻底分离 · 租户管理员默认可看本租户全部已建模表
+              </small>
+            </div>
+            <div className="row">
+              <button
+                type="button"
+                onClick={() => openPreview()}
+                disabled={s.users.length === 0}
+              >
+                <Eye size={15} />
+                <span>模拟成员视角</span>
               </button>
-            )}
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => setEditingMember(blankAccount)}
+              >
+                + 新建成员
+              </button>
+            </div>
           </div>
 
-          {/* RolesPanel disables its own fields so the dialog can still reload. */}
-          <fieldset
-            disabled={busy || (!!pending && tab !== "roles")}
-            style={{ minWidth: 0 }}
-          >
-            {/* TAB 1: 用户 */}
-            {tab === "users" &&
-              (member ? (
-                <MemberForm
-                  state={s}
-                  initial={member}
-                  cancel={() => setMember(undefined)}
-                  save={(account, previewAfter) =>
-                    save({ account }, (next) => {
-                      const saved = next.users.find(
-                        (u) => u.username === account.username
-                      );
-                      setMember(undefined);
-                      if (previewAfter && saved?.id) openPreview(saved.id);
-                    })
-                  }
-                />
-              ) : (
-                <section className="card">
-                  <input
-                    className="space"
-                    placeholder="搜索姓名、账号或角色"
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                  />
-                  <div className="scroll space">
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>姓名 / 账号</th>
-                          <th>角色</th>
-                          <th>用户属性</th>
-                          <th>状态</th>
-                          <th>操作</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {s.users
-                          .filter((a) =>
-                            [a.display_name, a.username, ...a.roles]
-                              .join(" ")
-                              .toLowerCase()
-                              .includes(search.toLowerCase())
-                          )
-                          .map((a) => (
-                            <tr key={a.id}>
-                              <td>
-                                <b>{a.display_name}</b>
-                                <small>{a.username}</small>
-                              </td>
-                              <td>{labels(a.roles)}</td>
-                              <td>
-                                {Object.entries(a.values ?? {})
-                                  .map(([k, vs]) => `${k}=${vs.join("/")}`)
-                                  .join("，") || "—"}
-                              </td>
-                              <td>
-                                <span
-                                  className={
-                                    "tag " + (a.active ? "green" : "red")
-                                  }
-                                >
-                                  {a.active ? "启用" : "停用"}
-                                </span>
-                              </td>
-                              <td>
-                                <button
-                                  disabled={a.id === user?.id}
-                                  className="link"
-                                  onClick={() => setMember(a)}
-                                >
-                                  编辑
-                                </button>
-                                {a.id && (
-                                  <button
-                                    className="link"
-                                    onClick={() => openPreview(a.id!)}
-                                  >
-                                    权限预览
-                                  </button>
-                                )}
-                              </td>
-                            </tr>
-                          ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </section>
-              ))}
+          {error && <div className="box error">{error}</div>}
+          {note && <div className="box green-box">{note}</div>}
 
-            {/* TAB 2: 角色与数据权限 */}
-            {tab === "roles" && (
-              <RolesPanel
-                state={s}
-                selected={roleNameSel}
-                selectRole={setRoleNameSel}
-                dataset={activeDatasetId}
-                selectDataset={setDatasetId}
-                preview={openPreview}
-                save={save}
-                busy={busy}
-                recovery={recovery}
-              />
-            )}
-
-            {/* TAB 3: 用户属性 */}
-            {tab === "attributes" && (
-              <section className="card">
+          {/* Non-blocking schema drift / rebind reminder */}
+          {driftDatasets.length > 0 && (
+            <div className="box amber drift-banner">
+              <div className="between">
+                <div>
+                  <b>发现 {driftDatasets.length} 张表有结构变更或新增列待确认敏感分级（不阻断管理员浏览）：</b>
+                  <small>
+                    {driftDatasets
+                      .slice(0, 3)
+                      .map(
+                        (d) =>
+                          `${d.name}${
+                            d.unreviewed_columns.length
+                              ? `（新增：${d.unreviewed_columns.join("、")}）`
+                              : "（物理绑定已变更）"
+                          }`
+                      )
+                      .join("；")}
+                  </small>
+                </div>
                 <div className="row">
-                  <input
-                    value={attrName}
-                    onChange={(e) => setAttrName(e.target.value)}
-                    placeholder="属性名称（如：region）"
-                  />
-                  <input
-                    value={attrOptions}
-                    onChange={(e) => setAttrOptions(e.target.value)}
-                    placeholder="字典值用逗号分隔，留空为自由文本"
-                    style={{ flex: 1, minWidth: 220 }}
-                  />
+                  {driftDatasets.slice(0, 2).map((d) => (
+                    <button
+                      key={d.id}
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        save({ ack_columns: { dataset_id: d.id } })
+                      }
+                    >
+                      确认「{d.name}」
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 1: MEMBERS */}
+          {tab === "users" && (
+            <section className="card">
+              <div className="between">
+                <div>
+                  <h2>成员列表（{filteredUsers.length}）</h2>
+                  <small>
+                    点击「编辑」在同一弹窗完成功能身份、数据权限组与所需数据标签配置。
+                  </small>
+                </div>
+                <input
+                  value={search}
+                  placeholder="搜索姓名、账号或数据权限组…"
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+              </div>
+
+              <div className="scroll space">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>成员</th>
+                      <th>功能身份</th>
+                      <th>数据权限组</th>
+                      <th>数据标签</th>
+                      <th>状态</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredUsers.map((u) => {
+                      const isSelf = u.id === user?.id;
+                      const reqAttrs = new Set<string>();
+                      for (const gid of u.groups) {
+                        for (const a of groupReqAttrsMap.get(gid) ?? []) {
+                          reqAttrs.add(a);
+                        }
+                      }
+                      const missingAttrs =
+                        u.tier === "admin"
+                          ? []
+                          : Array.from(reqAttrs).filter(
+                              (a) => !(u.values[a] && u.values[a].length > 0)
+                            );
+                      const labelEntries = Object.entries(u.values);
+
+                      return (
+                        <tr key={u.id ?? u.username}>
+                          <td>
+                            <div className="row">
+                              <span className="avatar">
+                                {(u.display_name || u.username).slice(0, 1)}
+                              </span>
+                              <div>
+                                <b>{u.display_name}</b>
+                                {isSelf && <span className="tag gray">当前账号</span>}
+                                <small>{u.username}</small>
+                              </div>
+                            </div>
+                          </td>
+                          <td>
+                            <span
+                              className={
+                                "tag " +
+                                (u.tier === "admin"
+                                  ? "green"
+                                  : u.tier === "analyst"
+                                    ? ""
+                                    : "gray")
+                              }
+                            >
+                              {identityLabel(u)}
+                            </span>
+                          </td>
+                          <td>
+                            {u.tier === "admin" && u.groups.length === 0 ? (
+                              <span className="tag green">默认全量已建模表</span>
+                            ) : u.groups.length > 0 ? (
+                              <div className="chips">
+                                {u.groups.map((gid) => (
+                                  <span key={gid} className="tag">
+                                    {groupNameMap.get(gid) ?? gid}
+                                  </span>
+                                ))}
+                              </div>
+                            ) : (
+                              <span className="tag amber">未加入任何权限组</span>
+                            )}
+                          </td>
+                          <td>
+                            <div className="chips">
+                              {labelEntries.map(([k, vals]) => (
+                                <span key={k} className="tag gray">
+                                  {k}={vals.join("/")}
+                                </span>
+                              ))}
+                              {missingAttrs.map((ma) => (
+                                <span
+                                  key={ma}
+                                  className="tag amber"
+                                  title="所选数据权限组要求该标签，未填将返回 0 行"
+                                >
+                                  缺 {ma}（0 行）
+                                </span>
+                              ))}
+                              {labelEntries.length === 0 &&
+                                missingAttrs.length === 0 && (
+                                  <small>—</small>
+                                )}
+                            </div>
+                          </td>
+                          <td>
+                            <span
+                              className={"tag " + (u.active ? "green" : "red")}
+                            >
+                              {u.active ? "启用" : "停用"}
+                            </span>
+                          </td>
+                          <td>
+                            <div className="row">
+                              <button
+                                type="button"
+                                className="link"
+                                onClick={() => openPreview(u.id)}
+                              >
+                                权限模拟
+                              </button>
+                              <button
+                                type="button"
+                                className="link"
+                                disabled={isSelf || busy}
+                                title={
+                                  isSelf ? "不能修改当前登录账号自身权限" : "编辑成员"
+                                }
+                                onClick={() => setEditingMember(u)}
+                              >
+                                编辑
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
+          {/* TAB 2: DATA GROUPS */}
+          {tab === "groups" && (
+            <DataGroupsPanel
+              state={s}
+              selectedId={selectedGroupId}
+              onSelect={setSelectedGroupId}
+              busy={busy}
+              onSave={save}
+              onOpenPreview={() => openPreview()}
+            />
+          )}
+
+          {/* TAB 3: ATTRIBUTE DICTIONARY & AUDIT LOG */}
+          {tab === "settings" && (
+            <div className="space">
+              <section className="card space">
+                <div className="between">
+                  <div>
+                    <h2>数据标签字典（行级过滤取值源 · 兼容 OIDC 同步）</h2>
+                    <small>
+                      先在此定义标签及候选项，再在「数据权限组」绑定过滤字段、在「成员管理」给成员贴值。
+                    </small>
+                  </div>
+                </div>
+
+                <div className="attr-form-row">
+                  <div className="field">
+                    <small>标签标识（英文键）</small>
+                    <input
+                      value={attrName}
+                      disabled={busy}
+                      placeholder="如 belong_city"
+                      onChange={(e) => setAttrName(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <small>中文名称</small>
+                    <input
+                      value={attrLabel}
+                      disabled={busy}
+                      placeholder="如 所属地市"
+                      onChange={(e) => setAttrLabel(e.target.value)}
+                    />
+                  </div>
+                  <div className="field attr-opts-input">
+                    <small>候选项（逗号分隔，留空则允许任意值）</small>
+                    <input
+                      value={attrOptions}
+                      disabled={busy}
+                      placeholder="深圳市, 珠海市, 广州市"
+                      onChange={(e) => setAttrOptions(e.target.value)}
+                    />
+                  </div>
                   <button
-                    disabled={!attrName.trim()}
-                    onClick={() =>
+                    type="button"
+                    className="primary"
+                    disabled={busy || !attrName.trim()}
+                    onClick={() => {
+                      const opts = Array.from(
+                        new Set(
+                          attrOptions
+                            .split(/[,，\n]+/)
+                            .map((x) => x.trim())
+                            .filter(Boolean)
+                        )
+                      );
                       save(
                         {
                           attribute: {
                             name: attrName.trim(),
-                            options: attrOptions
-                              .split(/[,，]/)
-                              .map((x) => x.trim())
-                              .filter(Boolean),
+                            label: attrLabel.trim(),
+                            options: opts,
                           },
                         },
                         () => {
                           setAttrName("");
+                          setAttrLabel("");
                           setAttrOptions("");
                         }
-                      )
-                    }
+                      );
+                    }}
                   >
-                    {s.attributes.some((a) => a.name === attrName.trim())
-                      ? "保存字典"
-                      : "＋ 新建属性"}
+                    保存标签
                   </button>
                 </div>
-                <p className="muted space">
-                  行级过滤唯一来源是用户属性（支持多值，便于将来对接 OIDC 自动同步）。
-                </p>
-                <div className="scroll space">
+
+                <div className="scroll">
                   <table>
                     <thead>
                       <tr>
-                        <th>属性名称</th>
-                        <th>类型</th>
-                        <th>已赋值人数</th>
-                        <th>引用字段</th>
+                        <th>标签</th>
+                        <th>候选项</th>
+                        <th>正在使用该标签的数据权限组</th>
                         <th>操作</th>
                       </tr>
                     </thead>
                     <tbody>
                       {s.attributes.map((a) => (
                         <tr key={a.name}>
-                          <td>{a.name}</td>
                           <td>
-                            {a.options.length
-                              ? `字典（${a.options.join("、")}）`
-                              : "自由文本"}
+                            <b>{attrDisplayName(a.name, s.attributes)}</b>
+                          </td>
+                          <td className="wrap-cell">
+                            {a.options.length > 0
+                              ? a.options.slice(0, 12).join("、") +
+                                (a.options.length > 12
+                                  ? ` 等 ${a.options.length} 项`
+                                  : "")
+                              : "不限候选项"}
                           </td>
                           <td>
-                            {
-                              s.users.filter(
-                                (u) => (u.values?.[a.name] ?? []).length > 0
-                              ).length
-                            }{" "}
-                            / {s.users.length}
+                            {a.used_by_groups.length > 0 ? (
+                              <div className="chips">
+                                {a.used_by_groups.map((gn) => (
+                                  <span key={gn} className="tag">
+                                    {gn}
+                                  </span>
+                                ))}
+                              </div>
+                            ) : (
+                              <small>暂未被权限组引用</small>
+                            )}
                           </td>
                           <td>
-                            {s.policies
-                              .flatMap((p) =>
-                                p.filters
-                                  .filter((f) => f.attribute === a.name)
-                                  .map((f) => f.column)
-                              )
-                              .join("、") || "未引用"}
-                          </td>
-                          <td>
-                            <button
-                              className="link"
-                              onClick={() => {
-                                setAttrName(a.name);
-                                setAttrOptions(a.options.join("，"));
-                              }}
-                            >
-                              编辑字典
-                            </button>
-                            <button
-                              className="link"
-                              onClick={() => go("users")}
-                            >
-                              分配用户值
-                            </button>
+                            <div className="row">
+                              <button
+                                type="button"
+                                className="link"
+                                onClick={() => {
+                                  setAttrName(a.name);
+                                  setAttrLabel(a.label);
+                                  setAttrOptions(a.options.join(", "));
+                                }}
+                              >
+                                编辑
+                              </button>
+                              <button
+                                type="button"
+                                className="link"
+                                disabled={busy || a.used_by_groups.length > 0}
+                                onClick={() =>
+                                  save({ delete_attribute: a.name })
+                                }
+                              >
+                                删除
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       ))}
+                      {s.attributes.length === 0 && (
+                        <tr>
+                          <td colSpan={4}>
+                            <small>暂无自定义数据标签</small>
+                          </td>
+                        </tr>
+                      )}
                     </tbody>
                   </table>
                 </div>
               </section>
-            )}
 
-            {/* TAB 4: 审计日志 */}
-            {tab === "audit" && (
-              <section className="card">
-                <h2>最近 100 次权限变更</h2>
-                <div className="scroll space">
+              <section className="card space">
+                <h2>最近权限变更记录（版本 v{s.revision}）</h2>
+                <div className="scroll">
                   <table>
                     <thead>
                       <tr>
@@ -467,88 +614,91 @@ export function AccessConsole({ initial }: { initial?: TabId }) {
                     </thead>
                     <tbody>
                       {s.changes.map((c) => (
-                        <tr key={c.revision}>
-                          <td>{c.revision}</td>
-                          <td>{new Date(c.at).toLocaleString()}</td>
+                        <tr key={`${c.revision}-${c.at}`}>
+                          <td>v{c.revision}</td>
+                          <td>{new Date(c.at).toLocaleString("zh-CN")}</td>
                           <td>{c.actor}</td>
-                          <td>{c.action}</td>
+                          <td>
+                            <span className="tag gray">{c.action}</span>
+                          </td>
                           <td>{c.target}</td>
                         </tr>
                       ))}
+                      {s.changes.length === 0 && (
+                        <tr>
+                          <td colSpan={5}>
+                            <small>暂无变更记录</small>
+                          </td>
+                        </tr>
+                      )}
                     </tbody>
                   </table>
                 </div>
               </section>
-            )}
-          </fieldset>
+            </div>
+          )}
 
-          <small className="space">
-            配置版本 {s.revision}
-            {busy ? pending ? " · 正在重新加载…" : " · 正在保存…" : ""}
-          </small>
-        </main>
-      </div>
-
-      {/* 权限预览 Modal */}
-      {previewUser && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="权限预览"
-          style={{
-            position: "fixed",
-            inset: 0,
-            zIndex: 50,
-            background: "rgba(15, 23, 42, 0.45)",
-            display: "grid",
-            placeItems: "center",
-            padding: 20,
-          }}
-          onClick={() => setPreviewUserId(null)}
-        >
-          <div
-            className="card"
-            style={{
-              width: "min(960px, 100%)",
-              maxHeight: "88vh",
-              overflow: "auto",
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="between">
-              <div className="row">
-                <h2>权限预览 · {previewUser.display_name}</h2>
+          {/* LIVE SIMULATION PANEL */}
+          {previewUserId && (
+            <section className="card preview-panel">
+              <div className="between">
+                <div>
+                  <h2>权限模拟验证</h2>
+                  <small>
+                    选择任意成员与数据集，使用真实 SQL AST 护栏在合成样本上试跑，不连接业务库。
+                  </small>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPreviewUserId(null)}
+                  aria-label="关闭模拟面板"
+                >
+                  <X size={16} />
+                  <span>关闭</span>
+                </button>
+              </div>
+              <div className="row space">
                 <select
-                  aria-label="选择预览数据集"
-                  value={previewDatasetId}
+                  value={previewUserId}
+                  onChange={(e) => setPreviewUserId(e.target.value)}
+                >
+                  {s.users.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.display_name}（{u.username} · {identityLabel(u)}）
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={activePreviewDsId}
                   onChange={(e) => setPreviewDatasetId(e.target.value)}
                 >
-                  {!s.datasets.length && (
-                    <option value="">暂无已登记数据集</option>
-                  )}
                   {s.datasets.map((d) => (
-                    <option value={d.id} key={d.id}>
-                      {d.domain} / {d.name}
+                    <option key={d.id} value={d.id}>
+                      {d.domain} · {d.name}
                     </option>
                   ))}
                 </select>
               </div>
-              <button
-                type="button"
-                className="link"
-                onClick={() => setPreviewUserId(null)}
-                aria-label="关闭预览"
-              >
-                <X />
-              </button>
-            </div>
-            <PreviewResult
-              key={`${previewUser.id}-${previewDatasetId}-${s.revision}`}
-              id={previewUser.id!}
-              dataset={previewDatasetId}
-            />
-          </div>
-        </div>
+              <PreviewResult id={previewUserId} dataset={activePreviewDsId} />
+            </section>
+          )}
+        </main>
+      </div>
+
+      {editingMember && (
+        <MemberDialog
+          value={editingMember}
+          state={s}
+          busy={busy}
+          onClose={() => setEditingMember(undefined)}
+          onSave={(payload, onErr) =>
+            save(
+              payload,
+              () => setEditingMember(undefined),
+              onErr
+            )
+          }
+        />
       )}
     </div>
   );

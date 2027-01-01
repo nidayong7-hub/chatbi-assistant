@@ -54,6 +54,9 @@ def simulate(ctx: UserSecurityContext, bundle: ResolvedDatasetBundle) -> dict[st
     def ident(n: str) -> str:
         return exp.to_identifier(n, quoted=True).sql(dialect="duckdb")
 
+    if not visible:
+        return {"columns": [], "rows": [], "warning": "该表所有列均被隐藏，无可读列。"}
+
     cfg = bundle.build_guard_config()
     cfg.dialect = "duckdb"
     cfg.allowed_tables = ["access_sample"]
@@ -85,7 +88,7 @@ def simulate(ctx: UserSecurityContext, bundle: ResolvedDatasetBundle) -> dict[st
     details = []
     for i, r in enumerate(rows):
         hit = [
-            g["role"]
+            g.get("group_name") or g["role"]
             for g in grants
             if g["mode"] == "all_rows" or (g["mode"] == "by_attributes" and matches(r, g["terms"]))
         ]
@@ -93,4 +96,4 @@ def simulate(ctx: UserSecurityContext, bundle: ResolvedDatasetBundle) -> dict[st
         details.append(
             {"index": i + 1, "state": status, "hit": hit, "blocked": [], "values": result.get(i)}
         )
-    return {"columns": visible, "rows": details}
+    return {"columns": visible, "rows": details, "guarded_sql": query.guarded_sql}

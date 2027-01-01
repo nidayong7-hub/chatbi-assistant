@@ -36,7 +36,14 @@ from app.modules.access.engine import (
     register_dataset_classified_columns,
     rules_for,
 )
-from app.modules.access.models import Config, Membership, Policy
+from app.modules.access.models import (
+    ColumnRule,
+    Config,
+    DataGroup,
+    DatasetOverride,
+    MemberBinding,
+    Membership,
+)
 from app.modules.auth.repository import AuthRepository
 from app.modules.chat.repository import ChatRepository
 from app.modules.chat.service import ChatService
@@ -244,15 +251,20 @@ async def test_c2_analyst_cannot_rebind_and_admin_rebind_resets_grants(
 
     state = await db_session.get(AccessState, DEFAULT_TENANT_ID)
     cfg = Config(
-        policies=[
-            Policy(
-                role="viewer",
-                dataset=ds.id,
-                mode="all_rows",
-                columns={"region": "allow", "amount": "allow"},
+        data_groups={
+            "rebind_grp": DataGroup(
+                id="rebind_grp",
+                name="重绑测试组",
+                extra_datasets=[ds.id],
+                overrides={
+                    str(ds.id): DatasetOverride(
+                        row_mode="all_rows",
+                        columns={"region": "allow", "amount": "allow"},
+                    )
+                },
             )
-        ],
-        dataset_classified={str(ds.id): ["region", "amount"]},
+        },
+        known_columns={str(ds.id): ["region", "amount"]},
     )
     state.config = cfg.model_dump(mode="json")
     await db_session.commit()
@@ -283,8 +295,10 @@ async def test_c2_analyst_cannot_rebind_and_admin_rebind_resets_grants(
     await sem_svc.update_dataset(ds.id, DatasetUpdate(datasource_id=src2.id), admin_ctx)
     state_after = await db_session.get(AccessState, DEFAULT_TENANT_ID)
     cfg_after = Config.model_validate(state_after.config)
-    assert all(p.dataset != ds.id for p in cfg_after.policies)
-    assert cfg_after.dataset_classified[str(ds.id)] == []
+    assert ds.id not in cfg_after.data_groups["rebind_grp"].extra_datasets
+    assert str(ds.id) not in cfg_after.data_groups["rebind_grp"].overrides
+    assert cfg_after.known_columns[str(ds.id)] == []
+    assert str(ds.id) in cfg_after.rebound_datasets
 
 
 async def test_c3_super_admin_delegation_strips_home_business_roles(
@@ -324,14 +338,14 @@ async def test_c3_super_admin_delegation_strips_home_business_roles(
             tenant_id=t2.id,
             revision=1,
             config=Config(
-                policies=[
-                    Policy(
-                        role="analyst",
-                        dataset=b_ds.id,
-                        mode="all_rows",
-                        columns={"amt": "allow"},
+                data_groups={
+                    "b_all": DataGroup(
+                        id="b_all",
+                        name="B 全量组",
+                        extra_datasets=[b_ds.id],
                     )
-                ]
+                },
+                members={str(seeded_users["admin"]["id"]): MemberBinding(groups=["b_all"])},
             ).model_dump(mode="json"),
         )
     )
@@ -356,7 +370,7 @@ async def test_c3_super_admin_delegation_strips_home_business_roles(
 async def test_h4_admin_also_denied_unclassified_columns_four_entries(
     db_session: AsyncSession, seeded_users: dict[str, dict[str, object]]
 ) -> None:
-    """High #4: New unclassified column defaults to deny across ALL tiers including admin."""
+    """V3: Drift shows unreviewed_columns for admin; sensitive group rule blocks cols."""
     dom_id = seeded_users["viewer"]["domain_id"]
     src = DataSource(
         tenant_id=DEFAULT_TENANT_ID,
@@ -388,20 +402,35 @@ async def test_h4_admin_also_denied_unclassified_columns_four_entries(
         dataset_id=ds.id,
         column_names=["region", "amount"],
     )
-    # Schema drift: new unclassified column appears.
+    # Schema drift: new column appears; admin is NOT locked out and sees unreviewed_columns.
     ds.columns_json = [{"name": "region"}, {"name": "amount"}, {"name": "new_margin"}]
     await db_session.commit()
 
     state = await db_session.get(AccessState, DEFAULT_TENANT_ID)
     cfg = Config.model_validate(state.config or {})
-    res = decision(ds, cfg, Membership(), ["admin"], has_admin_tier=True)
-    assert res["columns"]["region"] == "allow"
-    assert res["columns"]["amount"] == "allow"
-    assert res["columns"]["new_margin"] == "deny"
-    assert res["unclassified_columns"] == ["new_margin"]
+    res_admin = decision(ds, cfg, Membership(), ["admin"], has_admin_tier=True)
+    assert res_admin["columns"]["region"] == "allow"
+    assert res_admin["columns"]["amount"] == "allow"
+    assert res_admin["columns"]["new_margin"] == "allow"
+    assert res_admin["unreviewed_columns"] == ["new_margin"]
 
-    # 1. NL2SQL / QueryGuard blocks `new_margin` for admin!
-    rls, cls = rules_for(res)
+    # A data group configured to deny `*margin` strictly blocks `new_margin` across Guardrail & BI!
+    cfg.data_groups["strict_grp"] = DataGroup(
+        id="strict_grp",
+        name="严格脱敏组",
+        extra_datasets=[ds.id],
+        column_rule=ColumnRule(sensitive_action="deny", match_columns=["*margin"]),
+    )
+    res_grp = decision(
+        ds,
+        cfg,
+        MemberBinding(groups=["strict_grp"]),
+        ["viewer"],
+        has_admin_tier=False,
+    )
+    assert res_grp["columns"]["new_margin"] == "deny"
+
+    rls, cls = rules_for(res_grp)
     dom = await db_session.get(Domain, dom_id)
     bundle = ResolvedDatasetBundle(
         domain=dom,
@@ -412,23 +441,22 @@ async def test_h4_admin_also_denied_unclassified_columns_four_entries(
         cls_rules=cls,
         mapped=True,
     )
-    admin_ctx = UserSecurityContext(
-        user_id=seeded_users["admin"]["id"],
-        username="admin",
-        email="admin@example.com",
-        roles=["admin"],
-        tier="admin",
-        can_export=True,
-        scopes={ds.id: res},
+    viewer_ctx = UserSecurityContext(
+        user_id=seeded_users["viewer"]["id"],
+        username="viewer",
+        email="viewer@example.com",
+        roles=["viewer"],
+        tier="viewer",
+        can_export=False,
+        scopes={ds.id: res_grp},
         allowed_domain_ids=[dom_id],
     )
     with pytest.raises(QueryGuardError):
         SqlGlotQueryGuardrail().validate_and_rewrite(
             'SELECT "new_margin" FROM "public"."orders"',
-            user_ctx=admin_ctx,
+            user_ctx=viewer_ctx,
             dataset_cfg=bundle.build_guard_config(),
         )
-    # 2. Dashboard safe_column blocks `new_margin`!
     assert safe_column(bundle, "region") is True
     assert safe_column(bundle, "new_margin") is False
 
@@ -727,7 +755,6 @@ async def test_r2_2_yaml_rebind_and_base_sql_invalidate_policies(
 ) -> None:
     """R2 Item 2: YAML base_sql change requires admin and invalidates old policies/classified."""
     from app.core.errors import ForbiddenError
-    from app.modules.access.models import Policy
     from app.modules.semantic.repository import SemanticRepository
     from app.modules.semantic.yaml_io import import_yaml_bundle
 
@@ -760,10 +787,13 @@ async def test_r2_2_yaml_rebind_and_base_sql_invalidate_policies(
     await db_session.flush()
     state = await db_session.get(AccessState, DEFAULT_TENANT_ID)
     cfg = Config.model_validate(state.config or {})
-    cfg.policies.append(
-        Policy(role="viewer", dataset=ds.id, mode="all_rows", columns={"region": "allow"})
+    cfg.data_groups["yaml_grp"] = DataGroup(
+        id="yaml_grp",
+        name="YAML 组",
+        extra_datasets=[ds.id],
+        overrides={str(ds.id): DatasetOverride(row_mode="all_rows", columns={"region": "allow"})},
     )
-    cfg.dataset_classified[str(ds.id)] = ["region"]
+    cfg.known_columns[str(ds.id)] = ["region"]
     state.config = cfg.model_dump(mode="json")
     await db_session.commit()
 
@@ -819,8 +849,10 @@ async def test_r2_2_yaml_rebind_and_base_sql_invalidate_policies(
     )
     await db_session.refresh(state)
     new_cfg = Config.model_validate(state.config or {})
-    assert not any(p.dataset == ds.id for p in new_cfg.policies)
-    assert new_cfg.dataset_classified[str(ds.id)] == []
+    assert ds.id not in new_cfg.data_groups["yaml_grp"].extra_datasets
+    assert str(ds.id) not in new_cfg.data_groups["yaml_grp"].overrides
+    assert new_cfg.known_columns[str(ds.id)] == []
+    assert str(ds.id) in new_cfg.rebound_datasets
 
 
 async def test_r2_3_tenant_scoped_fake_super_admin_role_ignored(
@@ -854,7 +886,7 @@ async def test_r2_3_tenant_scoped_fake_super_admin_role_ignored(
 async def test_r2_4_missing_classified_inventory_fails_closed_for_admin(
     db_session: AsyncSession, seeded_users: dict[str, dict[str, object]]
 ) -> None:
-    """R2 Item 4: Missing dataset_classified + no policy denies ALL columns even for admin."""
+    """V3: Empty known_columns never locks out admin; sensitive dims stay in restricted columns."""
     from app.modules.access.engine import restricted_columns_by_dataset
 
     dom_id = seeded_users["viewer"]["domain_id"]
@@ -881,13 +913,24 @@ async def test_r2_4_missing_classified_inventory_fails_closed_for_admin(
         columns_json=[{"name": "secret_amount"}],
     )
     db_session.add(ds)
+    await db_session.flush()
+    db_session.add(
+        Dimension(
+            tenant_id=DEFAULT_TENANT_ID,
+            dataset_id=ds.id,
+            code="secret_amount",
+            name="机密金额",
+            column_expr="secret_amount",
+            is_sensitive=True,
+            is_active=True,
+        )
+    )
     await db_session.commit()
 
     state = await db_session.get(AccessState, DEFAULT_TENANT_ID)
     cfg = Config.model_validate(state.config or {})
     res = decision(ds, cfg, Membership(), ["admin"], has_admin_tier=True)
-    assert res["columns"]["secret_amount"] == "deny"
-    assert res["unclassified_columns"] == ["secret_amount"]
+    assert res["columns"]["secret_amount"] == "allow"
     restricted = await restricted_columns_by_dataset(
         db_session, tenant_id=DEFAULT_TENANT_ID, dataset_ids=[ds.id]
     )

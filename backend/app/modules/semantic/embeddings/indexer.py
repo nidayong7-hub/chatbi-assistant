@@ -504,6 +504,14 @@ class SemanticEmbeddingIndexer:
             (r.entity_type, r.entity_id): r
             for r in (await self._session.execute(existing_stmt)).scalars().all()
         }
+        all_profile_rows_by_key: dict[tuple[str, uuid.UUID], list[SemanticEmbedding]] = {}
+        if docs:
+            all_existing_stmt = select(SemanticEmbedding).where(
+                SemanticEmbedding.tenant_id == eff_tenant_id,
+                SemanticEmbedding.entity_id.in_({d.entity_id for d in docs}),
+            )
+            for row in (await self._session.execute(all_existing_stmt)).scalars().all():
+                all_profile_rows_by_key.setdefault((row.entity_type, row.entity_id), []).append(row)
 
         def _bump(etype: str, field_name: str) -> None:
             bucket = report.per_type.setdefault(etype, {})
@@ -512,6 +520,7 @@ class SemanticEmbeddingIndexer:
         seen_keys: set[tuple[str, uuid.UUID]] = set()
         to_embed: list[EmbeddingDocument] = []
         force_rebuild = mode == "rebuild"
+        cleared_stale = False
 
         for doc in docs:
             key = (doc.entity_type, doc.entity_id)
@@ -521,23 +530,27 @@ class SemanticEmbeddingIndexer:
                 if doc.skip_reason in ("no_egress_policy", "no_egress_or_sensitive"):
                     report.skipped_no_egress += 1
                     _bump(doc.entity_type, "skipped_no_egress")
+                    target_rows = [existing] if existing is not None else []
                 else:
                     report.skipped_ineligible += 1
                     _bump(doc.entity_type, "skipped_ineligible")
-                if existing is not None and existing.status != "invalidated":
-                    report.invalidated_count += 1
-                    _bump(doc.entity_type, "invalidated")
-                    if not dry_run:
-                        existing.status = (
-                            "blocked_no_egress"
-                            if doc.skip_reason in ("no_egress_policy", "no_egress_or_sensitive")
-                            else "invalidated"
-                        )
-                        existing.embedding = None
-                        existing.no_egress = doc.no_egress
-                        existing.is_sensitive = doc.is_sensitive
-                        existing.error_code = doc.skip_reason.upper()
-                        existing.error_message = "资产已停用、未验证或受出网/脱敏策略限制"
+                    target_rows = all_profile_rows_by_key.get(key, [])
+                for target_row in target_rows:
+                    if target_row.status != "invalidated":
+                        report.invalidated_count += 1
+                        _bump(doc.entity_type, "invalidated")
+                        if not dry_run:
+                            target_row.status = (
+                                "blocked_no_egress"
+                                if doc.skip_reason in ("no_egress_policy", "no_egress_or_sensitive")
+                                else "invalidated"
+                            )
+                            target_row.embedding = None
+                            target_row.no_egress = doc.no_egress
+                            target_row.is_sensitive = doc.is_sensitive
+                            target_row.error_code = doc.skip_reason.upper()
+                            target_row.error_message = "资产已停用、未验证或受出网/脱敏策略限制"
+                            cleared_stale = True
                 if not dry_run and doc.skip_reason in (
                     "no_egress_policy",
                     "no_egress_or_sensitive",
@@ -545,32 +558,41 @@ class SemanticEmbeddingIndexer:
                     "restricted_metadata",
                 ):
                     if doc.entity_type == "dataset":
-                        await self._session.execute(
+                        res_skip = await self._session.execute(
                             update(Dataset)
                             .where(
                                 Dataset.tenant_id == eff_tenant_id,
                                 Dataset.id == doc.entity_id,
+                                Dataset.embedding.is_not(None),
                             )
                             .values(embedding=None)
                         )
+                        if (getattr(res_skip, "rowcount", 0) or 0) > 0:
+                            cleared_stale = True
                     elif doc.entity_type == "metric":
-                        await self._session.execute(
+                        res_skip = await self._session.execute(
                             update(Metric)
                             .where(
                                 Metric.tenant_id == eff_tenant_id,
                                 Metric.id == doc.entity_id,
+                                Metric.embedding.is_not(None),
                             )
                             .values(embedding=None)
                         )
+                        if (getattr(res_skip, "rowcount", 0) or 0) > 0:
+                            cleared_stale = True
                     elif doc.entity_type == "golden_sql":
-                        await self._session.execute(
+                        res_skip = await self._session.execute(
                             update(GoldenSQL)
                             .where(
                                 GoldenSQL.tenant_id == eff_tenant_id,
                                 GoldenSQL.id == doc.entity_id,
+                                GoldenSQL.embedding.is_not(None),
                             )
                             .values(embedding=None)
                         )
+                        if (getattr(res_skip, "rowcount", 0) or 0) > 0:
+                            cleared_stale = True
                 continue
 
             report.eligible_count += 1
@@ -605,50 +627,47 @@ class SemanticEmbeddingIndexer:
             report.status = "dry_run"
             return report
 
-        # Synchronously clear any existing vectors whose content_hash changed before rebuilding
-        # (including legacy Dataset/Metric/GoldenSQL embedding columns) so failed or aborted
-        # rebuilds never leave stale restricted vectors readable by retrieval.
-        cleared_stale = False
+        # Synchronously invalidate any existing vectors across ALL model/version/dimension
+        # profiles whose content_hash differs from the new corpus hash, and independently clear
+        # legacy Dataset/Metric/GoldenSQL embedding columns whenever they cannot be confirmed to
+        # match doc.content_hash (e.g., no current-profile row, legacy-only vector, or profile
+        # switch). Commit BEFORE calling embed_texts so failed or aborted rebuilds leave no
+        # stale vectors readable by retrieval.
+        legacy_table_map: dict[str, type[Dataset] | type[Metric] | type[GoldenSQL]] = {
+            "dataset": Dataset,
+            "metric": Metric,
+            "golden_sql": GoldenSQL,
+        }
         for doc in to_embed:
-            prev = existing_rows.get((doc.entity_type, doc.entity_id))
-            if prev is not None and prev.content_hash != doc.content_hash:
-                if prev.status == "ready" or prev.embedding is not None:
-                    prev.status = "stale"
-                    prev.embedding = None
-                    prev.error_code = "CONTENT_CHANGED"
-                    prev.error_message = "文档内容或过滤策略已变更，旧向量已失效等待重建"
-                    report.invalidated_count += 1
-                    _bump(doc.entity_type, "invalidated")
-                    cleared_stale = True
-                if doc.entity_type == "dataset":
-                    await self._session.execute(
-                        update(Dataset)
-                        .where(
-                            Dataset.tenant_id == eff_tenant_id,
-                            Dataset.id == doc.entity_id,
-                        )
-                        .values(embedding=None)
+            key = (doc.entity_type, doc.entity_id)
+            prev = existing_rows.get(key)
+            all_rows = all_profile_rows_by_key.get(key, [])
+            mismatched_any = False
+            for row in all_rows:
+                if row.content_hash != doc.content_hash:
+                    mismatched_any = True
+                    if row.status == "ready" or row.embedding is not None:
+                        row.status = "stale"
+                        row.embedding = None
+                        row.error_code = "CONTENT_CHANGED"
+                        row.error_message = "文档内容或过滤策略已变更，旧向量已失效等待重建"
+                        report.invalidated_count += 1
+                        _bump(doc.entity_type, "invalidated")
+                        cleared_stale = True
+            legacy_model = legacy_table_map.get(doc.entity_type)
+            if legacy_model is not None and (
+                prev is None or prev.status != "ready" or mismatched_any
+            ):
+                res_legacy = await self._session.execute(
+                    update(legacy_model)
+                    .where(
+                        legacy_model.tenant_id == eff_tenant_id,
+                        legacy_model.id == doc.entity_id,
+                        legacy_model.embedding.is_not(None),
                     )
-                    cleared_stale = True
-                elif doc.entity_type == "metric":
-                    await self._session.execute(
-                        update(Metric)
-                        .where(
-                            Metric.tenant_id == eff_tenant_id,
-                            Metric.id == doc.entity_id,
-                        )
-                        .values(embedding=None)
-                    )
-                    cleared_stale = True
-                elif doc.entity_type == "golden_sql":
-                    await self._session.execute(
-                        update(GoldenSQL)
-                        .where(
-                            GoldenSQL.tenant_id == eff_tenant_id,
-                            GoldenSQL.id == doc.entity_id,
-                        )
-                        .values(embedding=None)
-                    )
+                    .values(embedding=None)
+                )
+                if (getattr(res_legacy, "rowcount", 0) or 0) > 0:
                     cleared_stale = True
         if cleared_stale:
             await self._session.flush()

@@ -2084,6 +2084,322 @@ async def test_tightened_filter_clears_stale_and_legacy_vectors_on_failed_or_abo
     assert ds.embedding is None
 
 
+async def test_cross_profile_rebuild_failure_invalidates_old_profile_and_clears_legacy_vectors(
+    db_session: AsyncSession,
+    catalog: dict[str, Any],
+    test_settings: Settings,
+) -> None:
+    """Switching profile A -> B with no B history invalidates A and clears legacy cols first."""
+    from app.db.models.semantic import SemanticEmbedding
+    from app.modules.semantic.embeddings.config import EmbeddingProfile
+    from app.modules.semantic.embeddings.indexer import (
+        SemanticEmbeddingIndexer,
+        load_embedding_documents,
+    )
+    from app.modules.semantic.embeddings.provider import EmbeddingProviderError
+    from app.modules.semantic.retrieval import hybrid_search
+    from app.modules.semantic.schemas import SemanticSearchRequest
+
+    class _NamedStubEmbProvider:
+        def __init__(self, model_name: str, dim: int, fail_mode: str | None = None) -> None:
+            self.fail_mode = fail_mode
+            self.profile = EmbeddingProfile(
+                provider="local_openai_compatible",
+                endpoint_url="http://127.0.0.1:11434/v1/embeddings",
+                model_name=model_name,
+                model_version="v1",
+                dimension=dim,
+                send_dimensions_param=False,
+                allow_external=False,
+                is_external_endpoint=False,
+                timeout_seconds=5.0,
+                batch_size=16,
+                max_retries=0,
+                api_key_source="none",
+            )
+
+        async def embed_texts(
+            self, texts: list[str], *, content_kind: str, no_egress: bool = False
+        ) -> list[list[float]]:
+            if self.fail_mode == "provider_error":
+                raise EmbeddingProviderError("simulated failure", code="EMBEDDING_AUTH_ERROR")
+            if self.fail_mode == "crash":
+                raise RuntimeError("simulated profile-b abort")
+            vec = [0.8, 0.5, 0.1] + [0.0] * max(0, self.profile.dimension - 3)
+            return [vec[: self.profile.dimension] for _ in texts]
+
+    ds = catalog["entity_task"]
+    ds.embedding = [0.8, 0.5, 0.1]
+    metric = Metric(
+        dataset_id=ds.id,
+        code="cross_prof_metric",
+        name="跨配置任务指标",
+        status="certified",
+        expression_sql="COUNT(city)",
+        embedding=[0.8, 0.5, 0.1],
+    )
+    golden = GoldenSQL(
+        dataset_id=ds.id,
+        code="cross_prof_golden",
+        question="跨配置任务查询",
+        sql_text="SELECT city FROM public.entity_task",
+        is_verified=True,
+        status="verified",
+        embedding=[0.8, 0.5, 0.1],
+    )
+    db_session.add_all([metric, golden])
+    await db_session.commit()
+
+    # Profile A builds ready embeddings alongside all three legacy embedding columns.
+    prof_a = _NamedStubEmbProvider("profile-a", 3)
+    rep_a = await SemanticEmbeddingIndexer(
+        session=db_session,
+        provider=prof_a,  # type: ignore[arg-type]
+    ).sync(mode="build", tenant_id=ds.tenant_id, domain_id=ds.domain_id)
+    assert rep_a.embedded_count > 0
+
+    emb_a_ds = await db_session.scalar(
+        select(SemanticEmbedding).where(
+            SemanticEmbedding.entity_type == "dataset",
+            SemanticEmbedding.entity_id == ds.id,
+            SemanticEmbedding.model_name == "profile-a",
+        )
+    )
+    emb_a_m = await db_session.scalar(
+        select(SemanticEmbedding).where(
+            SemanticEmbedding.entity_type == "metric",
+            SemanticEmbedding.entity_id == metric.id,
+            SemanticEmbedding.model_name == "profile-a",
+        )
+    )
+    assert emb_a_ds is not None and emb_a_ds.status == "ready"
+    assert emb_a_m is not None and emb_a_m.status == "ready"
+
+    # Tighten filtering by marking city sensitive (ds remains rebuildable with new content_hash).
+    db_session.add(
+        Dimension(
+            dataset_id=ds.id,
+            code="city_sens_cross",
+            name="跨配置敏感地市维度",
+            column_expr="city",
+            description="敏感地市",
+            is_sensitive=True,
+        )
+    )
+    await db_session.commit()
+    docs_after = await load_embedding_documents(
+        db_session, tenant_id=ds.tenant_id, domain_id=ds.domain_id, for_external=False
+    )
+    ds_doc = next(d for d in docs_after if d.entity_type == "dataset" and d.entity_id == ds.id)
+    assert ds_doc.skip_reason is None and ds_doc.content_hash != emb_a_ds.content_hash
+
+    # Profile B has NO history and aborts mid-flight -> Profile A invalidated & legacy cols wiped.
+    prof_b_crash = _NamedStubEmbProvider("profile-b", 4, fail_mode="crash")
+    with pytest.raises(RuntimeError, match="simulated profile-b abort"):
+        await SemanticEmbeddingIndexer(
+            session=db_session,
+            provider=prof_b_crash,  # type: ignore[arg-type]
+        ).sync(mode="incremental", tenant_id=ds.tenant_id, domain_id=ds.domain_id)
+
+    await db_session.refresh(emb_a_ds)
+    await db_session.refresh(emb_a_m)
+    await db_session.refresh(ds)
+    await db_session.refresh(metric)
+    await db_session.refresh(golden)
+    assert emb_a_ds.status == "stale" and emb_a_ds.embedding is None
+    assert emb_a_m.status == "invalidated" and emb_a_m.embedding is None
+    assert ds.embedding is None and metric.embedding is None and golden.embedding is None
+
+    # Searching under Profile A or explicit legacy query_embedding cannot read stale vectors.
+    resp_a = await hybrid_search(
+        db_session,
+        SemanticSearchRequest(
+            query="任务",
+            domain_id=ds.domain_id,
+            dataset_id=ds.id,
+            entity_types=["dataset"],
+            top_k=10,
+        ),
+        allowed_domain_ids={ds.domain_id},
+        tenant_id=ds.tenant_id,
+        allowed_datasource_ids={ds.datasource_id},
+        embedding_provider=prof_a,  # type: ignore[arg-type]
+    )
+    assert resp_a.vector_status != "used"
+    assert not any(
+        h.entity_type == "dataset"
+        and h.id == ds.id
+        and h.metadata.get("channel_scores", {}).get("vector", 0.0) > 0
+        for h in resp_a.hits
+    )
+
+    resp_legacy = await hybrid_search(
+        db_session,
+        SemanticSearchRequest(
+            query="任务",
+            domain_id=ds.domain_id,
+            dataset_id=ds.id,
+            entity_types=["dataset"],
+            top_k=10,
+            query_embedding=[0.8, 0.5, 0.1],
+        ),
+        allowed_domain_ids={ds.domain_id},
+        tenant_id=ds.tenant_id,
+        allowed_datasource_ids={ds.datasource_id},
+        settings=test_settings,
+    )
+    assert not any(
+        h.entity_type == "dataset"
+        and h.id == ds.id
+        and h.metadata.get("channel_scores", {}).get("vector", 0.0) > 0
+        for h in resp_legacy.hits
+    )
+
+    # Restore Profile A ready vector & legacy col, then fail Profile B with EmbeddingProviderError.
+    emb_a_ds.status = "ready"
+    emb_a_ds.embedding = [0.8, 0.5, 0.1]
+    ds.embedding = [0.8, 0.5, 0.1]
+    await db_session.commit()
+    prof_b_err = _NamedStubEmbProvider("profile-b", 4, fail_mode="provider_error")
+    rep_b_err = await SemanticEmbeddingIndexer(
+        session=db_session,
+        provider=prof_b_err,  # type: ignore[arg-type]
+    ).sync(mode="incremental", tenant_id=ds.tenant_id, domain_id=ds.domain_id)
+    assert rep_b_err.failed_count > 0
+    await db_session.refresh(emb_a_ds)
+    await db_session.refresh(ds)
+    assert emb_a_ds.status == "stale" and emb_a_ds.embedding is None
+    assert ds.embedding is None
+
+
+async def test_legacy_only_vector_cleared_before_failed_rebuild_without_profile_history(
+    db_session: AsyncSession,
+    catalog: dict[str, Any],
+    test_settings: Settings,
+) -> None:
+    """Legacy-only embedding columns with zero profile history are cleared before rebuild fails."""
+    from app.db.models.semantic import SemanticEmbedding
+    from app.modules.semantic.embeddings.config import EmbeddingProfile
+    from app.modules.semantic.embeddings.indexer import (
+        SemanticEmbeddingIndexer,
+        load_embedding_documents,
+    )
+    from app.modules.semantic.embeddings.provider import EmbeddingProviderError
+    from app.modules.semantic.retrieval import hybrid_search
+    from app.modules.semantic.schemas import SemanticSearchRequest
+
+    class _FailingStubProvider:
+        def __init__(self, fail_mode: str) -> None:
+            self.fail_mode = fail_mode
+            self.profile = EmbeddingProfile(
+                provider="local_openai_compatible",
+                endpoint_url="http://127.0.0.1:11434/v1/embeddings",
+                model_name="legacy-only-model",
+                model_version="v1",
+                dimension=3,
+                send_dimensions_param=False,
+                allow_external=False,
+                is_external_endpoint=False,
+                timeout_seconds=5.0,
+                batch_size=16,
+                max_retries=0,
+                api_key_source="none",
+            )
+
+        async def embed_texts(
+            self, texts: list[str], *, content_kind: str, no_egress: bool = False
+        ) -> list[list[float]]:
+            if self.fail_mode == "provider_error":
+                raise EmbeddingProviderError("simulated failure", code="EMBEDDING_AUTH_ERROR")
+            raise RuntimeError("simulated legacy-only abort")
+
+    ds = catalog["entity_task"]
+    ds.embedding = [0.8, 0.5, 0.1]
+    metric = Metric(
+        dataset_id=ds.id,
+        code="legacy_only_metric",
+        name="旧列任务指标",
+        status="certified",
+        expression_sql="COUNT(city)",
+        embedding=[0.8, 0.5, 0.1],
+    )
+    golden = GoldenSQL(
+        dataset_id=ds.id,
+        code="legacy_only_golden",
+        question="旧列任务查询",
+        sql_text="SELECT city FROM public.entity_task",
+        is_verified=True,
+        status="verified",
+        embedding=[0.8, 0.5, 0.1],
+    )
+    db_session.add_all([metric, golden])
+    await db_session.commit()
+
+    # Confirm zero SemanticEmbedding history and all three docs are rebuildable (skip_reason=None).
+    assert (
+        await db_session.scalars(
+            select(SemanticEmbedding).where(
+                SemanticEmbedding.entity_id.in_([ds.id, metric.id, golden.id])
+            )
+        )
+    ).all() == []
+    docs = await load_embedding_documents(
+        db_session, tenant_id=ds.tenant_id, domain_id=ds.domain_id, for_external=False
+    )
+    doc_by_id = {d.entity_id: d for d in docs}
+    assert doc_by_id[ds.id].skip_reason is None
+    assert doc_by_id[metric.id].skip_reason is None
+    assert doc_by_id[golden.id].skip_reason is None
+
+    # Abort mid-flight -> all three legacy columns MUST already be cleared and committed.
+    with pytest.raises(RuntimeError, match="simulated legacy-only abort"):
+        await SemanticEmbeddingIndexer(
+            session=db_session,
+            provider=_FailingStubProvider("crash"),  # type: ignore[arg-type]
+        ).sync(mode="incremental", tenant_id=ds.tenant_id, domain_id=ds.domain_id)
+
+    await db_session.refresh(ds)
+    await db_session.refresh(metric)
+    await db_session.refresh(golden)
+    assert ds.embedding is None
+    assert metric.embedding is None
+    assert golden.embedding is None
+
+    resp_legacy = await hybrid_search(
+        db_session,
+        SemanticSearchRequest(
+            query="任务",
+            domain_id=ds.domain_id,
+            dataset_id=ds.id,
+            entity_types=["dataset", "metric", "golden_sql"],
+            top_k=10,
+            query_embedding=[0.8, 0.5, 0.1],
+        ),
+        allowed_domain_ids={ds.domain_id},
+        tenant_id=ds.tenant_id,
+        allowed_datasource_ids={ds.datasource_id},
+        settings=test_settings,
+    )
+    assert not any(
+        h.metadata.get("channel_scores", {}).get("vector", 0.0) > 0 for h in resp_legacy.hits
+    )
+
+    # Also verify EmbeddingProviderError path clears legacy-only columns prior to failure.
+    ds.embedding = [0.8, 0.5, 0.1]
+    metric.embedding = [0.8, 0.5, 0.1]
+    golden.embedding = [0.8, 0.5, 0.1]
+    await db_session.commit()
+    rep_err = await SemanticEmbeddingIndexer(
+        session=db_session,
+        provider=_FailingStubProvider("provider_error"),  # type: ignore[arg-type]
+    ).sync(mode="incremental", tenant_id=ds.tenant_id, domain_id=ds.domain_id)
+    assert rep_err.failed_count > 0
+    await db_session.refresh(ds)
+    await db_session.refresh(metric)
+    await db_session.refresh(golden)
+    assert ds.embedding is None and metric.embedding is None and golden.embedding is None
+
+
 async def test_catalog_resync_preserves_manual_no_egress_on_modeled_physical_table(
     db_session: AsyncSession,
 ) -> None:

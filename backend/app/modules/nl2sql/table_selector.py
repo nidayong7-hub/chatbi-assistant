@@ -873,6 +873,7 @@ def _detect_metric_conflict(
     question: str,
     metric_hits: list[SemanticSearchHit],
     metrics: list[Metric],
+    dialect: str | None = None,
 ) -> tuple[Metric, Metric] | None:
     """Detect two competing active metrics in the selected dataset with differing expressions."""
     if len(metric_hits) < 2:
@@ -885,7 +886,7 @@ def _detect_metric_conflict(
         m = metric_by_id.get(h.id)
         if m is None or m.status != "certified":
             continue
-        key = metric_key(m, None)
+        key = metric_key(m, None, dialect=dialect)
         if not key or key in seen_keys:
             continue
         seen_keys.add(key)
@@ -1887,6 +1888,7 @@ async def select_candidate_table(
                                 question=question,
                                 metric_hits=winner_m_hits,
                                 metrics=bundle.metrics,
+                                dialect=bundle.dialect,
                             )
                             if conflict is not None:
                                 m1, m2 = conflict
@@ -2005,6 +2007,7 @@ async def select_candidate_table(
             question=question,
             metric_hits=winner_m_hits,
             metrics=bundle.metrics,
+            dialect=bundle.dialect,
         )
         if conflict is not None:
             m1, m2 = conflict

@@ -34,6 +34,7 @@ from app.modules.catalog_policy import (
     physical_inventory,
     safe_text,
 )
+from app.modules.query_guard.rules import normalize_dialect
 from app.modules.semantic.embeddings.config import EmbeddingProfile
 from app.modules.semantic.embeddings.provider import (
     EmbeddingProvider,
@@ -181,15 +182,18 @@ async def load_embedding_documents(
         m_ds = datasets.get(m.dataset_id)
         if domain_id is not None and (m_ds is None or m_ds.domain_id != domain_id):
             continue
+        m_src = sources.get(m_ds.datasource_id) if m_ds is not None else None
+        m_dialect = normalize_dialect(m_src.engine_type) if m_src is not None else "postgres"
         docs.append(
             build_metric_document(
                 m,
                 ds=m_ds,
                 restricted_cols=restricted_by_ds.get(m.dataset_id),
-                inventory_complete=complete.get(m.dataset_id, False),
+                inventory_complete=complete.get(m_ds.id, False) if m_ds is not None else False,
                 domain=domains.get(m_ds.domain_id) if m_ds else None,
                 source_no_egress=_src_no_egress(m_ds),
                 for_external=for_external,
+                dialect=m_dialect,
             )
         )
 
@@ -601,16 +605,54 @@ class SemanticEmbeddingIndexer:
             report.status = "dry_run"
             return report
 
-        # Mark any existing rows with changed content_hash stale if batch fails later
-        if not dry_run:
-            for doc in to_embed:
-                prev = existing_rows.get((doc.entity_type, doc.entity_id))
-                if (
-                    prev is not None
-                    and prev.status == "ready"
-                    and prev.content_hash != doc.content_hash
-                ):
+        # Synchronously clear any existing vectors whose content_hash changed before rebuilding
+        # (including legacy Dataset/Metric/GoldenSQL embedding columns) so failed or aborted
+        # rebuilds never leave stale restricted vectors readable by retrieval.
+        cleared_stale = False
+        for doc in to_embed:
+            prev = existing_rows.get((doc.entity_type, doc.entity_id))
+            if prev is not None and prev.content_hash != doc.content_hash:
+                if prev.status == "ready" or prev.embedding is not None:
                     prev.status = "stale"
+                    prev.embedding = None
+                    prev.error_code = "CONTENT_CHANGED"
+                    prev.error_message = "文档内容或过滤策略已变更，旧向量已失效等待重建"
+                    report.invalidated_count += 1
+                    _bump(doc.entity_type, "invalidated")
+                    cleared_stale = True
+                if doc.entity_type == "dataset":
+                    await self._session.execute(
+                        update(Dataset)
+                        .where(
+                            Dataset.tenant_id == eff_tenant_id,
+                            Dataset.id == doc.entity_id,
+                        )
+                        .values(embedding=None)
+                    )
+                    cleared_stale = True
+                elif doc.entity_type == "metric":
+                    await self._session.execute(
+                        update(Metric)
+                        .where(
+                            Metric.tenant_id == eff_tenant_id,
+                            Metric.id == doc.entity_id,
+                        )
+                        .values(embedding=None)
+                    )
+                    cleared_stale = True
+                elif doc.entity_type == "golden_sql":
+                    await self._session.execute(
+                        update(GoldenSQL)
+                        .where(
+                            GoldenSQL.tenant_id == eff_tenant_id,
+                            GoldenSQL.id == doc.entity_id,
+                        )
+                        .values(embedding=None)
+                    )
+                    cleared_stale = True
+        if cleared_stale:
+            await self._session.flush()
+            await self._session.commit()
 
         prof_row = await _get_or_create_profile_row(self._session, profile, tenant_id=eff_tenant_id)
         prof_row.provider = profile.provider

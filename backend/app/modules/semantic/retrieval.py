@@ -9,7 +9,7 @@ import time
 import uuid
 from typing import Any
 
-from sqlalchemy import func, select, text
+from sqlalchemy import String, column, func, select, text, values
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
@@ -952,6 +952,7 @@ async def hybrid_search(
 
     # Build authorized candidate specs: (hit, primary_text, extras, legacy_vec_1536)
     records: list[tuple[SemanticSearchHit, str, list[str], Any]] = []
+    safe_ds_texts: dict[uuid.UUID, tuple[str, str]] = {}
     eligible_ids_by_type: dict[str, set[uuid.UUID]] = {}
     scope_has_no_egress = bool(query_no_egress)
     if datasource_id is not None and _src_no_egress(None, datasource_id):
@@ -986,6 +987,7 @@ async def hybrid_search(
                 else None
             )
             safe_ds_name = safe_text(ds.name, ds_denied, ds_complete) or ds.code
+            safe_ds_texts[ds.id] = (safe_ds_name, safe_desc)
             safe_col_terms = (
                 []
                 if no_eg
@@ -1586,19 +1588,32 @@ async def hybrid_search(
     pg_ds_sims: dict[uuid.UUID, float] = {}
     if is_pg and has_trgm and eligible_ids_by_type.get("dataset"):
         try:
-            sim_expr = func.greatest(
-                func.similarity(Dataset.name, q),
-                func.similarity(Dataset.code, q),
-                func.similarity(Dataset.description, q),
-            )
-            pg_stmt = (
-                select(Dataset.id, sim_expr.label("sim"))
-                .where(Dataset.id.in_(eligible_ids_by_type["dataset"]))
-                .order_by(sim_expr.desc())
-                .limit(channel_k)
-            )
-            for row in (await session.execute(pg_stmt)).all():
-                pg_ds_sims[row[0]] = float(row[1] or 0.0)
+            ds_items = [
+                (str(did), safe_name, safe_desc)
+                for did in eligible_ids_by_type["dataset"]
+                if (pair := safe_ds_texts.get(did)) is not None
+                for safe_name, safe_desc in (pair,)
+            ]
+            if ds_items:
+                # Score pg_trgm strictly on the already-filtered name and description,
+                # never against raw Dataset.name/code/description columns.
+                sim_rows = values(
+                    column("id", String),
+                    column("safe_name", String),
+                    column("safe_desc", String),
+                    name="filtered_ds_texts",
+                ).data(ds_items)
+                sim_expr = func.greatest(
+                    func.similarity(sim_rows.c.safe_name, q),
+                    func.similarity(sim_rows.c.safe_desc, q),
+                )
+                pg_stmt = (
+                    select(sim_rows.c.id, sim_expr.label("sim"))
+                    .order_by(sim_expr.desc())
+                    .limit(channel_k)
+                )
+                for row in (await session.execute(pg_stmt)).all():
+                    pg_ds_sims[uuid.UUID(str(row[0]))] = float(row[1] or 0.0)
             fz_engine = "pg_trgm"
         except Exception as exc:
             logger.warning("PG trigram query fell back to portable: %s", type(exc).__name__)

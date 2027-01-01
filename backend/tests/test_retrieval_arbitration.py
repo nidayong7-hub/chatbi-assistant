@@ -1444,6 +1444,14 @@ async def test_expression_alias_sanitization_semantic_router_and_prompt_guards(
         description="按 secret_phone 划分",
         synonyms_json=["区域", "映射secret_phone"],
     )
+    sensitive_base_dim = Dimension(
+        dataset_id=ds.id,
+        code="secret_phone_dim",
+        name="敏感电话维度",
+        column_expr="secret_phone",
+        description="敏感电话信息情报",
+        is_sensitive=True,
+    )
     bad_rule = BusinessRule(
         domain_id=ds.domain_id,
         dataset_id=ds.id,
@@ -1474,6 +1482,7 @@ async def test_expression_alias_sanitization_semantic_router_and_prompt_guards(
             bad_comment_metric,
             good_alias_metric,
             sens_dim,
+            sensitive_base_dim,
             bad_rule,
             bad_golden,
             good_golden,
@@ -1540,7 +1549,11 @@ async def test_expression_alias_sanitization_semantic_router_and_prompt_guards(
         grants={ds.id: {"city"}},
     )
     task_row = next((c for c in st1.candidates if c.get("dataset_id") == str(ds.id)), None)
-    assert task_row is None or "情报" not in task_row.get("covered_terms", [])
+    assert task_row is not None
+    assert "情报" not in task_row["covered_terms"]
+    assert "情报" in task_row["missing_terms"]
+    assert task_row["coverage_ratio"] == 0.0
+    assert any(g.get("dataset_id") == str(ds.id) for g in st1.gated_out_modeled)
 
     # prompts.py NEVER emits restricted default_time_column, restricted synonyms, or raw alias SQL.
     t1_msgs = build_track1_spec_messages(
@@ -1636,3 +1649,554 @@ async def test_real_retrieval_reaches_both_sides_of_conflict_margin(
     )
     win_strong = steps_win["retrieve"]["two_stage_retrieval"]["strong_bypass"][0]["score"]
     assert abs(win_stage1["score"] - win_strong) >= 0.10
+
+
+async def test_secondary_entity_check_excludes_sensitive_dim_comment_and_pg_trgm_uses_safe_texts(
+    db_session: AsyncSession,
+    catalog: dict[str, Any],
+    test_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sensitive dimension base-column comments never confer coverage in Stage-1 or Stage-2."""
+    from app.modules.semantic import retrieval as sem_retrieval
+    from app.modules.semantic.schemas import SemanticSearchRequest
+    from sqlalchemy.dialects import postgresql
+
+    case = catalog["entity_case"]
+    case.columns_json = [
+        *case.columns_json,
+        {"name": "intel_note", "type": "text", "comment": "情报关联备注"},
+    ]
+    # Grant intel_note in the caller scope so ONLY the sensitive dimension rule blocks it.
+    catalog["ctx"].scopes[case.id]["columns"]["intel_note"] = "allow"
+    case_entry = await entry_for(db_session, case)
+    case_entry.column_comments_json = [
+        {
+            "name": "",
+            "_physical_columns": ["city", "secret_phone", "new_column", "intel_note"],
+        },
+        {"name": "city", "comment": "所属地市"},
+        {"name": "intel_note", "comment": "情报线索来源"},
+    ]
+    db_session.add_all(
+        [
+            Dimension(
+                dataset_id=case.id,
+                code="intel_note_dim",
+                name="内部敏感维度",
+                column_expr="intel_note",
+                description="机密情报维度",
+                is_sensitive=True,
+            ),
+            Metric(
+                dataset_id=case.id,
+                code="case_close_rate",
+                name="办结率",
+                status="certified",
+                expression_sql="COUNT(city)",
+            ),
+        ]
+    )
+    await db_session.flush()
+
+    # Full orchestrator flow: "情报的办结率" matches certified metric "办结率" on case
+    # with residual_terms=["情报"]. It MUST NOT pass secondary entity coverage via intel_note.
+    _, tr, steps, events = await ask(db_session, test_settings, catalog, "情报的办结率")
+    assert tr.execution_status == "clarification_required"
+    assert steps["table_selection"]["arbitration_level"] == 4
+    assert steps["table_selection"]["arbitration_rule"] == "entity_asset_conflict"
+    assert any(e.event == "clarification" for e in events)
+
+    # Also verify direct select_candidate_table without Stage-1 corpora still excludes it.
+    bypass = await recall_strong_assets(
+        db_session,
+        question="情报的办结率",
+        user_ctx=catalog["ctx"],
+        domain=catalog["domain"],
+        allowed_datasource_ids={catalog["source"].id},
+    )
+    assert any(h.entity_type == "metric" and h.code == "case_close_rate" for h in bypass)
+    direct_sel = await select_candidate_table(
+        db_session,
+        question="情报的办结率",
+        hits=bypass,
+        open_entity_dataset_ids=set(),
+        user_ctx=catalog["ctx"],
+        domain_obj=catalog["domain"],
+        datasource_id=None,
+        allowed_datasource_ids={catalog["source"].id},
+        anchored_table=None,
+        dataset_ref=None,
+        default_dataset_id=None,
+        catalog_entries_by_ds_id={case.id: case_entry},
+    )
+    assert direct_sel.selected_bundle is None
+    assert direct_sel.arbitration is not None
+    assert direct_sel.arbitration.level == 4
+    assert direct_sel.arbitration.rule == "entity_asset_conflict"
+
+    # Verify semantic/retrieval.py pg_trgm path scores ONLY filtered name/description.
+    case.name = "案件汇总表"
+    case.description = "内部说明包含 secret_phone 机密词"
+    await db_session.flush()
+
+    captured_pg_sql: list[tuple[str, dict[str, Any]]] = []
+    real_execute = db_session.execute
+
+    async def _capturing_execute(stmt: Any, *args: Any, **kwargs: Any) -> Any:
+        sql_str = str(stmt)
+        if "similarity" in sql_str.lower():
+            compiled = stmt.compile(dialect=postgresql.dialect())
+            captured_pg_sql.append((str(compiled), dict(compiled.params or {})))
+
+            class _FakeResult:
+                def all(self) -> list[tuple[str, float]]:
+                    return [(str(case.id), 0.72)]
+
+            return _FakeResult()
+        return await real_execute(stmt, *args, **kwargs)
+
+    async def _fake_pg_caps(_session: Any) -> tuple[bool, bool, bool]:
+        return (True, True, False)
+
+    monkeypatch.setattr(sem_retrieval, "_detect_pg_capabilities", _fake_pg_caps)
+    monkeypatch.setattr(db_session, "execute", _capturing_execute)
+    resp = await sem_retrieval.hybrid_search(
+        db_session,
+        SemanticSearchRequest(
+            query="secret_phone",
+            domain_id=case.domain_id,
+            entity_types=["dataset"],
+            top_k=10,
+        ),
+        allowed_domain_ids={case.domain_id},
+        tenant_id=case.tenant_id,
+        allowed_datasource_ids={case.datasource_id},
+        grants={case.id: {"city"}},
+    )
+    assert len(captured_pg_sql) == 1
+    pg_sql, pg_params = captured_pg_sql[0]
+    assert "filtered_ds_texts" in pg_sql
+    assert "datasets" not in pg_sql.lower()
+    assert "secret_phone" not in " ".join(
+        str(v) for k, v in pg_params.items() if "similarity" not in k
+    )
+    assert "机密词" not in " ".join(str(v) for v in pg_params.values())
+    assert resp.channels[1].engine == "pg_trgm"
+
+
+async def test_metric_alias_and_dialect_guards_across_indexer_strong_assets_selector_orchestrator(
+    db_session: AsyncSession,
+    catalog: dict[str, Any],
+    test_settings: Settings,
+) -> None:
+    """Denied aliases and dialect-quoted identifiers are checked across all 4 call sites."""
+    from app.modules.semantic.embeddings.indexer import load_embedding_documents
+    from app.modules.semantic.embeddings.texts import build_metric_document
+
+    ds = catalog["entity_task"]
+    src = catalog["source"]
+    src.engine_type = "mysql"
+    # Clean metric with raw alias -> only canonical expression may enter index document.
+    clean_alias_m = Metric(
+        dataset_id=ds.id,
+        code="clean_alias_metric",
+        name="规范任务指标",
+        status="certified",
+        expression_sql="COUNT(`city`) AS raw_total_alias",
+    )
+    # Denied column disguised as alias -> blocked in indexer, strong_assets, selector, orchestrator.
+    denied_alias_m = Metric(
+        dataset_id=ds.id,
+        code="denied_alias_metric",
+        name="禁列别名指标",
+        status="certified",
+        expression_sql="COUNT(city) AS `secret_phone`",
+    )
+    db_session.add_all([clean_alias_m, denied_alias_m])
+    await db_session.flush()
+
+    # 1. texts.py + indexer.py (load_embedding_documents passes denied set and MySQL dialect)
+    direct_doc = build_metric_document(
+        clean_alias_m,
+        ds=ds,
+        domain=catalog["domain"],
+        restricted_cols={"secret_phone", "new_column"},
+        dialect="mysql",
+    )
+    assert direct_doc.skip_reason is None
+    assert "raw_total_alias" not in direct_doc.text
+    assert "COUNT(`city`)" in direct_doc.text
+
+    docs = await load_embedding_documents(db_session, tenant_id=ds.tenant_id, for_external=False)
+    doc_by_id = {d.entity_id: d for d in docs if d.entity_type == "metric"}
+    assert doc_by_id[clean_alias_m.id].skip_reason is None
+    assert "raw_total_alias" not in doc_by_id[clean_alias_m.id].text
+    assert "COUNT(`city`)" in doc_by_id[clean_alias_m.id].text
+    assert doc_by_id[denied_alias_m.id].skip_reason == "restricted_dependency"
+    assert doc_by_id[denied_alias_m.id].text == ""
+
+    # 2. strong_assets.py blocks denied alias metric and allows clean canonical metric
+    strong_hits = await recall_strong_assets(
+        db_session,
+        question="禁列别名指标",
+        user_ctx=catalog["ctx"],
+        domain=catalog["domain"],
+        allowed_datasource_ids={src.id},
+    )
+    assert not any(h.id == denied_alias_m.id for h in strong_hits)
+    strong_clean = await recall_strong_assets(
+        db_session,
+        question="规范任务指标",
+        user_ctx=catalog["ctx"],
+        domain=catalog["domain"],
+        allowed_datasource_ids={src.id},
+    )
+    assert any(h.id == clean_alias_m.id for h in strong_clean)
+
+    # 3. table_selector.py rejects denied alias metric from usable evidence / Level 1 arbitration
+    fake_denied_hit = SemanticSearchHit(
+        entity_type="metric",
+        id=denied_alias_m.id,
+        dataset_id=ds.id,
+        domain_id=ds.domain_id,
+        code=denied_alias_m.code,
+        name=denied_alias_m.name,
+        score=0.99,
+        match_source="strong_asset",
+        snippet="",
+        metadata={"matched_label": denied_alias_m.name, "residual_terms": []},
+    )
+    sel = await select_candidate_table(
+        db_session,
+        question="禁列别名指标",
+        hits=[fake_denied_hit],
+        open_entity_dataset_ids=set(),
+        user_ctx=catalog["ctx"],
+        domain_obj=catalog["domain"],
+        datasource_id=None,
+        allowed_datasource_ids={src.id},
+        anchored_table=None,
+        dataset_ref=None,
+        default_dataset_id=None,
+    )
+    assert sel.selected_bundle is None
+
+    # 4. orchestrator.py rejects explicit selected_metric_id with denied alias under MySQL dialect
+    provider = Recorder("SELECT city, COUNT(*) AS n FROM entity_task GROUP BY city")
+    gateway = LLMGateway(settings=test_settings, session=db_session, provider=provider)
+    orch = NL2SQLOrchestrator(
+        session=db_session,
+        llm_gateway=gateway,
+        llm_configured=True,
+        connector_resolver=lambda _: _FakeConnector([]),
+        settings=test_settings,
+        sql_model="stub-model",
+    )
+    events = [
+        ev
+        async for ev in orch.stream_ask(
+            question="禁列别名指标",
+            user_ctx=catalog["ctx"],
+            domain_id=ds.domain_id,
+            selected_metric_id=denied_alias_m.id,
+        )
+    ]
+    err_ev = next((e for e in events if e.event == "error"), None)
+    assert err_ev is not None and err_ev.code == "METRIC_UNAVAILABLE"
+    assert not any(e.event == "result" for e in events)
+
+
+async def test_tightened_filter_clears_stale_and_legacy_vectors_on_failed_or_aborted_rebuild(
+    db_session: AsyncSession,
+    catalog: dict[str, Any],
+    test_settings: Settings,
+) -> None:
+    """When filter tightening changes content_hash, old vectors are cleared before rebuild."""
+    from app.db.models.semantic import SemanticEmbedding
+    from app.modules.semantic.embeddings.config import EmbeddingProfile
+    from app.modules.semantic.embeddings.indexer import SemanticEmbeddingIndexer
+    from app.modules.semantic.embeddings.provider import EmbeddingProviderError
+    from app.modules.semantic.retrieval import hybrid_search
+    from app.modules.semantic.schemas import SemanticSearchRequest
+
+    class _StubEmbProvider:
+        def __init__(self, fail_mode: str | None = None) -> None:
+            self.fail_mode = fail_mode
+            self.profile = EmbeddingProfile(
+                provider="local_openai_compatible",
+                endpoint_url="http://127.0.0.1:11434/v1/embeddings",
+                model_name="stub-emb",
+                model_version="v1",
+                dimension=3,
+                send_dimensions_param=False,
+                allow_external=False,
+                is_external_endpoint=False,
+                timeout_seconds=5.0,
+                batch_size=16,
+                max_retries=0,
+                api_key_source="none",
+            )
+
+        async def embed_texts(
+            self, texts: list[str], *, content_kind: str, no_egress: bool = False
+        ) -> list[list[float]]:
+            if self.fail_mode == "provider_error":
+                raise EmbeddingProviderError("simulated failure", code="EMBEDDING_AUTH_ERROR")
+            if self.fail_mode == "crash":
+                raise RuntimeError("simulated mid-flight abort")
+            return [[0.8, 0.5, 0.1] for _ in texts]
+
+    ds = catalog["entity_task"]
+    ds.columns_json = [
+        {"name": "city", "type": "text", "comment": "所属地市"},
+        {"name": "region_note", "type": "text", "comment": "区域补充说明"},
+        {"name": "secret_phone", "type": "text", "comment": "保密字段"},
+    ]
+    ds.description = "任务描述"
+    ds.embedding = [0.8, 0.5, 0.1]
+    task_entry = await entry_for(db_session, ds)
+    task_entry.column_comments_json = [
+        {
+            "name": "",
+            "_physical_columns": ["city", "region_note", "secret_phone"],
+        },
+        {"name": "city", "comment": "所属地市"},
+        {"name": "region_note", "comment": "区域补充说明"},
+    ]
+    await db_session.commit()
+
+    # Step 1: initial build populates ready SemanticEmbedding row + legacy vector.
+    ok_provider = _StubEmbProvider(fail_mode=None)
+    indexer_ok = SemanticEmbeddingIndexer(session=db_session, provider=ok_provider)  # type: ignore[arg-type]
+    rep1 = await indexer_ok.sync(mode="build", tenant_id=ds.tenant_id, domain_id=ds.domain_id)
+    assert rep1.embedded_count > 0
+    ds_emb_before = await db_session.scalar(
+        select(SemanticEmbedding).where(
+            SemanticEmbedding.entity_type == "dataset",
+            SemanticEmbedding.entity_id == ds.id,
+        )
+    )
+    assert ds_emb_before is not None and ds_emb_before.status == "ready"
+    assert ds_emb_before.embedding is not None
+    old_hash = ds_emb_before.content_hash
+
+    # Step 2: tighten filtering by adding a sensitive dimension on city (previously allowed).
+    # The dataset document remains rebuildable (skip_reason=None), but its content_hash changes.
+    db_session.add(
+        Dimension(
+            dataset_id=ds.id,
+            code="city_sens",
+            name="敏感地市维度",
+            column_expr="city",
+            description="敏感地市",
+            is_sensitive=True,
+        )
+    )
+    await db_session.commit()
+    from app.modules.semantic.embeddings.indexer import load_embedding_documents
+
+    rechecked_docs = await load_embedding_documents(
+        db_session, tenant_id=ds.tenant_id, domain_id=ds.domain_id, for_external=False
+    )
+    ds_doc_after = next(
+        d for d in rechecked_docs if d.entity_type == "dataset" and d.entity_id == ds.id
+    )
+    assert ds_doc_after.skip_reason is None
+    assert ds_doc_after.content_hash != old_hash
+
+    # Step 3a: rebuild aborts mid-flight with unexpected RuntimeError -> stale vector MUST be gone.
+    crash_indexer = SemanticEmbeddingIndexer(
+        session=db_session,
+        provider=_StubEmbProvider(fail_mode="crash"),  # type: ignore[arg-type]
+    )
+    with pytest.raises(RuntimeError, match="simulated mid-flight abort"):
+        await crash_indexer.sync(mode="incremental", tenant_id=ds.tenant_id, domain_id=ds.domain_id)
+    await db_session.refresh(ds_emb_before)
+    await db_session.refresh(ds)
+    assert ds_emb_before.content_hash == old_hash
+    assert ds_emb_before.status == "stale"
+    assert ds_emb_before.embedding is None
+    assert ds.embedding is None
+
+    # Retrieval MUST NOT read the cleared vector via profile path OR legacy query_embedding path.
+    resp_profile = await hybrid_search(
+        db_session,
+        SemanticSearchRequest(
+            query="任务",
+            domain_id=ds.domain_id,
+            dataset_id=ds.id,
+            entity_types=["dataset"],
+            top_k=10,
+        ),
+        allowed_domain_ids={ds.domain_id},
+        tenant_id=ds.tenant_id,
+        allowed_datasource_ids={ds.datasource_id},
+        embedding_provider=ok_provider,  # type: ignore[arg-type]
+    )
+    assert resp_profile.vector_status != "used"
+    assert not any(
+        h.entity_type == "dataset"
+        and h.id == ds.id
+        and h.metadata.get("channel_scores", {}).get("vector", 0.0) > 0
+        for h in resp_profile.hits
+    )
+
+    resp_legacy = await hybrid_search(
+        db_session,
+        SemanticSearchRequest(
+            query="任务",
+            domain_id=ds.domain_id,
+            dataset_id=ds.id,
+            entity_types=["dataset"],
+            top_k=10,
+            query_embedding=[0.8, 0.5, 0.1],
+        ),
+        allowed_domain_ids={ds.domain_id},
+        tenant_id=ds.tenant_id,
+        allowed_datasource_ids={ds.datasource_id},
+        settings=test_settings,
+    )
+    assert not any(
+        h.entity_type == "dataset"
+        and h.id == ds.id
+        and h.metadata.get("channel_scores", {}).get("vector", 0.0) > 0
+        for h in resp_legacy.hits
+    )
+
+    # Step 3b: restore ready vector with old_hash & legacy embedding; fail with provider error.
+    ds_emb_before.status = "ready"
+    ds_emb_before.embedding = [0.8, 0.5, 0.1]
+    ds.embedding = [0.8, 0.5, 0.1]
+    await db_session.commit()
+    err_indexer = SemanticEmbeddingIndexer(
+        session=db_session,
+        provider=_StubEmbProvider(fail_mode="provider_error"),  # type: ignore[arg-type]
+    )
+    rep_err = await err_indexer.sync(
+        mode="incremental", tenant_id=ds.tenant_id, domain_id=ds.domain_id
+    )
+    assert rep_err.failed_count > 0
+    await db_session.refresh(ds_emb_before)
+    await db_session.refresh(ds)
+    assert ds_emb_before.status == "failed"
+    assert ds_emb_before.embedding is None
+    assert ds.embedding is None
+
+
+async def test_catalog_resync_preserves_manual_no_egress_on_modeled_physical_table(
+    db_session: AsyncSession,
+) -> None:
+    """Modeled physical table with manual no_egress=True retains restriction across resyncs."""
+    from app.db.models.semantic import SemanticEmbedding
+    from app.modules.datasources.connectors.base import ColumnMeta, TableMeta
+    from app.modules.semantic.catalog import sync_table_catalog
+    from app.modules.semantic.embeddings.indexer import load_embedding_documents
+
+    dom = Domain(code="modeled_resync_dom", name="已建模重同步域", no_egress=False)
+    src = DataSource(
+        name="已建模重同步库",
+        engine_type="postgresql",
+        credentials_encrypted="unused",
+        last_test_status="ok_readonly",
+        connection_meta_json={"no_egress": False},
+    )
+    db_session.add_all([dom, src])
+    await db_session.flush()
+    modeled_ds = Dataset(
+        domain_id=dom.id,
+        datasource_id=src.id,
+        code="modeled_phys_tbl",
+        name="已建模物理业务表",
+        source_schema="public",
+        source_table="modeled_phys_tbl",
+        description="初始描述",
+        columns_json=[{"name": "city", "type": "text", "comment": "所属地市"}],
+        no_egress=False,
+    )
+    db_session.add(modeled_ds)
+    await db_session.flush()
+
+    connector = _FakeConnector(
+        [
+            TableMeta(
+                schema_name="public",
+                table_name="modeled_phys_tbl",
+                table_type="table",
+                comment="初始物理表注释",
+                columns=[ColumnMeta(name="city", data_type="text", comment="初始地市注释")],
+            )
+        ]
+    )
+    await sync_table_catalog(
+        db_session,
+        connector_resolver=lambda _: connector,
+        tenant_id=dom.tenant_id,
+        datasource_id=src.id,
+    )
+    entry = await db_session.scalar(
+        select(TableCatalogEntry).where(
+            TableCatalogEntry.datasource_id == src.id,
+            TableCatalogEntry.table_name == "modeled_phys_tbl",
+        )
+    )
+    assert entry is not None and entry.is_modeled is True and entry.no_egress is False
+
+    # Operator manually enables no_egress on the modeled physical table entry.
+    entry.no_egress = True
+    emb = SemanticEmbedding(
+        tenant_id=dom.tenant_id,
+        entity_type="table_catalog",
+        entity_id=entry.id,
+        domain_id=dom.id,
+        dataset_id=modeled_ds.id,
+        provider="local",
+        model_name="m",
+        model_version="v1",
+        dimension=2,
+        content_hash="h",
+        status="ready",
+        embedding=[0.1, 0.2],
+    )
+    db_session.add(emb)
+    await db_session.flush()
+
+    # Mutate physical table metadata and resync -> manual no_egress MUST stay True.
+    connector._tables = [
+        TableMeta(
+            schema_name="public",
+            table_name="modeled_phys_tbl",
+            table_type="table",
+            comment="更新后机密物理注释",
+            columns=[ColumnMeta(name="city", data_type="text", comment="更新后地市注释")],
+        )
+    ]
+    await sync_table_catalog(
+        db_session,
+        connector_resolver=lambda _: connector,
+        tenant_id=dom.tenant_id,
+        datasource_id=src.id,
+    )
+    await db_session.refresh(entry)
+    await db_session.refresh(emb)
+    assert entry.is_modeled is True
+    assert entry.no_egress is True
+    assert entry.table_comment == ""
+    assert emb.status == "invalidated" and emb.embedding is None
+
+    # External embedding loader blocks this modeled entry.
+    docs = await load_embedding_documents(db_session, tenant_id=dom.tenant_id, for_external=True)
+    doc_by_id = {d.entity_id: d for d in docs}
+    assert doc_by_id[entry.id].skip_reason == "no_egress_policy"
+
+    # Legacy row lacking _manual_no_egress marker fails closed on resync.
+    entry.column_comments_json = []
+    await db_session.flush()
+    await sync_table_catalog(
+        db_session,
+        connector_resolver=lambda _: connector,
+        tenant_id=dom.tenant_id,
+        datasource_id=src.id,
+    )
+    await db_session.refresh(entry)
+    assert entry.is_modeled is True and entry.no_egress is True

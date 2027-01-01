@@ -126,6 +126,7 @@ def build_metric_document(
     inventory_complete: bool = True,
     source_no_egress: bool = False,
     for_external: bool = False,
+    dialect: str | None = None,
 ) -> EmbeddingDocument:
     no_egress = bool(
         source_no_egress
@@ -160,10 +161,11 @@ def build_metric_document(
             "metric", m.id, domain_id, m.dataset_id, "", "", True, False, "no_egress_policy"
         )
 
-    denied = set(restricted_cols or set())
+    denied = {c.casefold() for c in (restricted_cols or set())}
     allowed = authorized_names(ds, denied)
     denied.update(field_names(ds) - allowed)
-    if not metric_key(m, allowed):
+    canonical_expr = metric_key(m, allowed, denied=denied, dialect=dialect)
+    if not canonical_expr:
         return EmbeddingDocument(
             "metric",
             m.id,
@@ -190,9 +192,9 @@ def build_metric_document(
         ("聚合", m.agg_type),
         ("状态", m.status),
     ]
-    # Never embed expression_sql for no_egress metrics (even locally keep expression masked)
-    if not no_egress and m.compute_mode == "sql" and m.expression_sql:
-        parts.append(("口径表达式", m.expression_sql[:300]))
+    # Never embed expression_sql for no_egress metrics; emit only the validated canonical form.
+    if not no_egress and m.compute_mode == "sql" and canonical_expr:
+        parts.append(("口径表达式", canonical_expr[:300]))
     text = _join_parts(
         [
             (

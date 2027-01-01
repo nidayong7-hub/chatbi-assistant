@@ -10,14 +10,24 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
-from app.db.models.semantic import Dataset, Dimension, Domain, GoldenSQL, Metric
-from app.modules.access.engine import extract_column_names
+from app.db.models.datasources import DataSource
+from app.db.models.semantic import (
+    Dataset,
+    Dimension,
+    Domain,
+    GoldenSQL,
+    Metric,
+    TableCatalogEntry,
+)
+from app.modules.access.engine import extract_column_names, restricted_columns_by_dataset
 from app.modules.catalog_policy import (
     ambiguous_datasets,
     authorized_names,
+    bound_to,
     column_grants,
     field_names,
     permitted_columns,
+    physical_inventory,
     usable_metric,
 )
 from app.modules.nl2sql.context_builder import (
@@ -26,6 +36,7 @@ from app.modules.nl2sql.context_builder import (
 )
 from app.modules.nl2sql.table_catalog_retrieval import extract_core_business_terms
 from app.modules.query_guard import UserSecurityContext
+from app.modules.query_guard.rules import normalize_dialect
 from app.modules.semantic.schemas import SemanticSearchHit
 
 
@@ -119,6 +130,40 @@ async def recall_strong_assets(
             if dim.no_egress or dim.is_sensitive:
                 sensitive[did].update(extract_column_names(dim.column_expr) or visible[did])
         visible[did] -= sensitive[did]
+    src_ids = {ds.datasource_id for ds in datasets.values()}
+    sources = {
+        s.id: s
+        for s in await session.scalars(
+            select(DataSource).where(DataSource.tenant_id == tenant, DataSource.id.in_(src_ids))
+        )
+    }
+    catalog = {
+        e.dataset_id: e
+        for e in await session.scalars(
+            select(TableCatalogEntry).where(
+                TableCatalogEntry.tenant_id == tenant,
+                TableCatalogEntry.dataset_id.in_(datasets),
+                TableCatalogEntry.is_active.is_(True),
+            )
+        )
+        if e.dataset_id in datasets and bound_to(e, datasets[e.dataset_id])
+    }
+    restricted_by_ds = (
+        await restricted_columns_by_dataset(session, tenant_id=tenant, dataset_ids=list(datasets))
+        if user_ctx.scopes is not None
+        else {}
+    )
+    dialect_by_ds: dict[uuid.UUID, str] = {}
+    denied_by_ds: dict[uuid.UUID, set[str]] = {}
+    for did, ds in datasets.items():
+        src_obj = sources.get(ds.datasource_id)
+        dialect_by_ds[did] = normalize_dialect(src_obj.engine_type if src_obj else "postgres")
+        phys, _ = physical_inventory(catalog.get(did))
+        denied = (
+            phys | field_names(ds) | sensitive[did] | restricted_by_ds.get(did, set())
+        ) - visible[did]
+        denied |= sensitive[did]
+        denied_by_ds[did] = denied
     query = _normalize(question)
     hits: list[SemanticSearchHit] = []
     metrics = (
@@ -155,7 +200,12 @@ async def recall_strong_assets(
             key=len,
             default="",
         )
-        if not match or not usable_metric(metric, visible[did]):
+        if not match or not usable_metric(
+            metric,
+            visible[did],
+            denied=denied_by_ds[did],
+            dialect=dialect_by_ds[did],
+        ):
             continue
         hits.append(
             SemanticSearchHit(
@@ -223,7 +273,12 @@ async def recall_strong_assets(
                 metrics_by_code={
                     m.code.casefold(): m
                     for m in candidates.get(did, [])
-                    if usable_metric(m, visible[did])
+                    if usable_metric(
+                        m,
+                        visible[did],
+                        denied=denied_by_ds[did],
+                        dialect=dialect_by_ds[did],
+                    )
                 },
                 dims_by_code={d.code.casefold(): d for d in dims},
                 allowed_col_names=visible[did],

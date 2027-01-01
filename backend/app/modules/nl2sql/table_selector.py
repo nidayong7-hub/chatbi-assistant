@@ -24,7 +24,7 @@ from app.db.models.semantic import (
     Metric,
     TableCatalogEntry,
 )
-from app.modules.access.engine import extract_column_names, restricted_columns_by_dataset
+from app.modules.access.engine import extract_column_names, fields, restricted_columns_by_dataset
 from app.modules.catalog_policy import (
     ambiguous_datasets,
     authorized_names,
@@ -47,6 +47,7 @@ from app.modules.nl2sql.table_catalog_retrieval import (
     extract_core_business_terms,
 )
 from app.modules.query_guard import UserSecurityContext
+from app.modules.query_guard.rules import normalize_dialect
 from app.modules.semantic.retrieval import _pure_keyword_score_detail
 from app.modules.semantic.schemas import SemanticSearchHit
 
@@ -407,7 +408,13 @@ def _choice_label(candidate: CandidateScoreBreakdown, hits: list[SemanticSearchH
 
 
 def _usable_evidence(
-    question: str, hits: list[SemanticSearchHit], metrics: list[Metric], allowed: set[str] | None
+    question: str,
+    hits: list[SemanticSearchHit],
+    metrics: list[Metric],
+    allowed: set[str] | None,
+    *,
+    denied: set[str] | None = None,
+    dialect: str | None = None,
 ) -> set[str]:
     """Require label evidence even for a high overall score (e.g. from SQL or descriptions)."""
     by_id = {m.id: m for m in metrics}
@@ -419,7 +426,7 @@ def _usable_evidence(
             measures.add("verified_question")
         elif h.entity_type == "metric" and h.id in by_id:
             metric = by_id[h.id]
-            if not usable_metric(metric, allowed):
+            if not usable_metric(metric, allowed, denied=denied, dialect=dialect):
                 continue
             if h.match_source != "strong_asset":
                 lexical, _, _ = _pure_keyword_score_detail(
@@ -428,7 +435,7 @@ def _usable_evidence(
                 if lexical < 0.6 or h.score < 0.45:
                     continue
             # A duplicate alias of the same calculation cannot inflate coverage.
-            if key := metric_key(metric, allowed):
+            if key := metric_key(metric, allowed, denied=denied, dialect=dialect):
                 measures.add(key)
     return measures
 
@@ -950,6 +957,10 @@ async def select_candidate_table(
     reliable_vector_threshold: float = 0.62,
     core_terms: list[str] | None = None,
     catalog_entries_by_ds_id: dict[uuid.UUID, TableCatalogEntry] | None = None,
+    catalog_corpora_by_ds_id: dict[uuid.UUID, str] | None = None,
+    catalog_allowed_columns_by_ds_id: dict[uuid.UUID, set[str]] | None = None,
+    catalog_denied_columns_by_ds_id: dict[uuid.UUID, set[str]] | None = None,
+    catalog_inventory_complete_by_ds_id: dict[uuid.UUID, bool] | None = None,
     catalog_unmodeled_matches: list[dict[str, Any]] | None = None,
     allow_unmodeled_fallback: bool = True,
     catalog_rows: dict[uuid.UUID, dict[str, Any]] | None = None,
@@ -1079,12 +1090,28 @@ async def select_candidate_table(
             grouped_hits.setdefault(did, [])
     candidate_ids = list(grouped_hits.keys())
 
-    # 4. Preload metadata (dimensions/metrics/rules/goldens) for candidate tables
+    # 4. Preload metadata (dimensions/metrics/rules/goldens/source dialects) for candidate tables
     dims_by_ds: dict[uuid.UUID, list[Dimension]] = {}
     metrics_by_ds: dict[uuid.UUID, list[Metric]] = {}
     rules_by_ds: dict[uuid.UUID, list[BusinessRule]] = {}
     goldens_by_ds: dict[uuid.UUID, list[GoldenSQL]] = {}
+    dialect_by_ds: dict[uuid.UUID, str] = {}
     if candidate_ids:
+        cand_src_ids = {eligible_datasets[did].datasource_id for did in candidate_ids}
+        cand_sources = {
+            s.id: s
+            for s in (
+                await session.execute(
+                    select(DataSource).where(
+                        DataSource.tenant_id == tenant,
+                        DataSource.id.in_(cand_src_ids),
+                    )
+                )
+            ).scalars()
+        }
+        for did in candidate_ids:
+            src_obj = cand_sources.get(eligible_datasets[did].datasource_id)
+            dialect_by_ds[did] = normalize_dialect(src_obj.engine_type if src_obj else "postgres")
         for d in (
             await session.execute(
                 select(Dimension).where(
@@ -1140,7 +1167,41 @@ async def select_candidate_table(
             for h in grouped_hits[ds_id]
             if not _is_weak_vector_only_hit(h, reliable_vector_threshold)
         ]
-        allowed = permitted_columns(ds, grants.get(ds_id, set()))
+        sensitive_cols: set[str] = set()
+        for d in dims_by_ds.get(ds_id, []):
+            if d.is_sensitive or d.no_egress:
+                extracted = extract_column_names(d.column_expr)
+                if extracted is None:
+                    sensitive_cols.update(field_names(ds))
+                else:
+                    sensitive_cols.update(extracted)
+        stage1_denied = (
+            {c.casefold() for c in catalog_denied_columns_by_ds_id.get(ds_id, set())}
+            if catalog_denied_columns_by_ds_id is not None
+            else set()
+        )
+        raw_allowed = permitted_columns(ds, grants.get(ds_id, set()))
+        if (
+            catalog_allowed_columns_by_ds_id is not None
+            and ds_id in catalog_allowed_columns_by_ds_id
+        ):
+            stage1_allowed_cf = {c.casefold() for c in catalog_allowed_columns_by_ds_id[ds_id]}
+            source_pool = (
+                permitted_columns(ds, set(fields(ds))) if user_ctx.scopes is None else raw_allowed
+            )
+            allowed = {
+                c
+                for c in source_pool
+                if c.casefold() in stage1_allowed_cf
+                and c.casefold() not in sensitive_cols
+                and c.casefold() not in stage1_denied
+            }
+        else:
+            allowed = {
+                c
+                for c in raw_allowed
+                if c.casefold() not in sensitive_cols and c.casefold() not in stage1_denied
+            }
         allowed_lower = {n.casefold() for n in allowed}
         ds_dims = [
             d
@@ -1153,14 +1214,40 @@ async def select_candidate_table(
         ]
         col_texts = [t.casefold() for t in column_terms(ds.columns_json or [], allowed)]
         entry = (catalog_entries_by_ds_id or {}).get(ds_id)
-        entity_corpus = (
-            build_catalog_entry_corpus(entry, dataset=ds, allowed_columns=allowed)
-            if entry
-            else build_dataset_only_corpus(ds, allowed_columns=allowed)
+        phys_names, phys_complete = physical_inventory(entry)
+        inv_complete = (
+            catalog_inventory_complete_by_ds_id[ds_id]
+            if catalog_inventory_complete_by_ds_id is not None
+            and ds_id in catalog_inventory_complete_by_ds_id
+            else phys_complete
         )
-        if user_ctx.scopes is None:
-            allowed_lower = authorized_names(ds, set())
-        usable = {m.id: m for m in metrics_by_ds.get(ds_id, []) if usable_metric(m, allowed_lower)}
+        metric_allowed = (
+            (authorized_names(ds, set()) - sensitive_cols - stage1_denied)
+            if user_ctx.scopes is None
+            else allowed_lower
+        )
+        denied_cols = (phys_names | field_names(ds) | sensitive_cols | stage1_denied) - (
+            metric_allowed
+        )
+        denied_cols |= sensitive_cols | stage1_denied
+        if catalog_corpora_by_ds_id is not None and ds_id in catalog_corpora_by_ds_id:
+            entity_corpus = catalog_corpora_by_ds_id[ds_id]
+        elif entry is not None:
+            entity_corpus = build_catalog_entry_corpus(
+                entry,
+                dataset=ds,
+                allowed_columns=allowed,
+                denied_columns=denied_cols,
+                inventory_complete=inv_complete,
+            )
+        else:
+            entity_corpus = build_dataset_only_corpus(ds, allowed_columns=allowed)
+        ds_dialect = dialect_by_ds.get(ds_id, "postgres")
+        usable = {
+            m.id: m
+            for m in metrics_by_ds.get(ds_id, [])
+            if usable_metric(m, metric_allowed, denied=denied_cols, dialect=ds_dialect)
+        }
         for hit in ds_hits:
             if hit.match_source == "strong_asset":
                 residual = hit.metadata.get("residual_terms") or []
@@ -1181,7 +1268,9 @@ async def select_candidate_table(
             question,
             ds_hits,
             list(usable.values()),
-            allowed_lower if user_ctx.scopes is not None else None,
+            metric_allowed if user_ctx.scopes is not None else None,
+            denied=denied_cols,
+            dialect=ds_dialect,
         )
 
         m_hits = [h for h in ds_hits if h.entity_type == "metric" and h.id in usable]
@@ -1205,10 +1294,18 @@ async def select_candidate_table(
             cov_ratio = catalog_row.get("coverage_ratio", 0.0)
         else:
             cat_entry = (catalog_entries_by_ds_id or {}).get(ds_id)
-            corpus = (
-                build_catalog_entry_corpus(cat_entry, dataset=ds, allowed_columns=allowed)
-                if cat_entry is not None
-                else build_dataset_only_corpus(
+            if catalog_corpora_by_ds_id is not None and ds_id in catalog_corpora_by_ds_id:
+                corpus = catalog_corpora_by_ds_id[ds_id]
+            elif cat_entry is not None:
+                corpus = build_catalog_entry_corpus(
+                    cat_entry,
+                    dataset=ds,
+                    allowed_columns=allowed,
+                    denied_columns=denied_cols,
+                    inventory_complete=inv_complete,
+                )
+            else:
+                corpus = build_dataset_only_corpus(
                     ds,
                     allowed_columns=allowed,
                     metrics=list(usable.values()),
@@ -1216,7 +1313,6 @@ async def select_candidate_table(
                     rules=rules_by_ds.get(ds_id),
                     goldens=goldens_by_ds.get(ds_id),
                 )
-            )
             covered_terms, missing_terms, cov_ratio = check_core_term_coverage(
                 eff_core_terms, corpus
             )

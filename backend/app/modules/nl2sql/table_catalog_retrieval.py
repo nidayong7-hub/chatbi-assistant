@@ -323,7 +323,9 @@ def build_catalog_entry_corpus(
     phys_names, phys_complete = physical_inventory(entry)
     parts: list[str] = [entry.table_name]
     if dataset is not None:
-        denied = (set(denied_columns or set()) | phys_names | field_names(dataset)) - allowed_cf
+        denied_in = {c.casefold() for c in (denied_columns or set())}
+        allowed_cf = {c.casefold() for c in allowed} - denied_in
+        denied = (denied_in | phys_names | field_names(dataset)) - allowed_cf
         complete = (
             phys_complete if inventory_complete is None else (phys_complete and inventory_complete)
         )
@@ -412,6 +414,10 @@ class Stage1CatalogResult:
     gated_out_modeled: list[dict[str, Any]] = field(default_factory=list)
     channels: list[RetrievalChannelDiagnostic] = field(default_factory=list)
     entries_by_dataset_id: dict[uuid.UUID, TableCatalogEntry] = field(default_factory=dict)
+    safe_corpora_by_dataset_id: dict[uuid.UUID, str] = field(default_factory=dict)
+    safe_allowed_columns_by_dataset_id: dict[uuid.UUID, set[str]] = field(default_factory=dict)
+    safe_denied_columns_by_dataset_id: dict[uuid.UUID, set[str]] = field(default_factory=dict)
+    inventory_complete_by_dataset_id: dict[uuid.UUID, bool] = field(default_factory=dict)
     preferred_route: Literal["modeled", "unmodeled_cold_start", "clarify_scope", "fallback"] = (
         "fallback"
     )
@@ -592,12 +598,18 @@ async def run_stage1_catalog_retrieval(
         if ds_obj is not None:
             raw_allowed = permitted_columns(ds_obj, grants.get(ds_obj.id, set()))
             sens_cols = sensitive_by_ds.get(ds_obj.id, set())
-            allowed = {c for c in raw_allowed if c.casefold() not in sens_cols}
+            restricted_cols = restricted.get(ds_obj.id, set())
+            allowed = {
+                c
+                for c in raw_allowed
+                if c.casefold() not in sens_cols and c.casefold() not in restricted_cols
+            }
             allowed_cf = {c.casefold() for c in allowed}
             phys_names, phys_complete = physical_inventory(e)
-            denied_cols = (
-                phys_names | field_names(ds_obj) | restricted.get(ds_obj.id, set()) | sens_cols
-            ) - allowed_cf
+            denied_cols = (phys_names | field_names(ds_obj) | restricted_cols | sens_cols) - (
+                allowed_cf
+            )
+            denied_cols |= sens_cols | restricted_cols
             no_eg_entry = bool(e.no_egress or ds_obj.no_egress)
             safe_display = "" if no_eg_entry else safe_text(e.display_name, denied_cols, True)
             safe_comment = (
@@ -623,6 +635,10 @@ async def run_stage1_catalog_retrieval(
                 denied_columns=denied_cols,
                 inventory_complete=phys_complete,
             )
+            res.safe_corpora_by_dataset_id[ds_obj.id] = corpus
+            res.safe_allowed_columns_by_dataset_id[ds_obj.id] = set(allowed)
+            res.safe_denied_columns_by_dataset_id[ds_obj.id] = set(denied_cols)
+            res.inventory_complete_by_dataset_id[ds_obj.id] = phys_complete
         else:
             allowed = set()
             no_eg_entry = bool(e.no_egress)

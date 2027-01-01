@@ -1065,13 +1065,38 @@ class NL2SQLOrchestrator:
                             n.casefold()
                             for n in permitted_columns(ds, (grants or {}).get(ds.id, set()))
                         }
+                        explicit_sensitive: set[str] = set()
                         for dim in explicit_bundle.dimensions:
                             if dim.is_sensitive or dim.no_egress:
-                                visible -= extract_column_names(dim.column_expr) or visible
+                                extracted = extract_column_names(dim.column_expr)
+                                if extracted is None:
+                                    explicit_sensitive.update(field_names(ds))
+                                    visible.clear()
+                                else:
+                                    explicit_sensitive.update(extracted)
+                                    visible -= extracted
+                        explicit_phys, _ = physical_inventory(explicit_bundle.catalog_entry)
+                        explicit_cls_restricted = {
+                            rule.column_name.casefold()
+                            for rule in explicit_bundle.cls_rules
+                            if rule.action != "allow"
+                        }
+                        explicit_denied = (
+                            explicit_phys
+                            | field_names(ds)
+                            | explicit_cls_restricted
+                            | explicit_sensitive
+                        ) - visible
+                        explicit_denied |= explicit_sensitive | explicit_cls_restricted
                         if (
                             selected_metric.dataset_id != ds.id
                             or ds.datasource_id not in allowed_ds_ids
-                            or not usable_metric(selected_metric, visible)
+                            or not usable_metric(
+                                selected_metric,
+                                visible,
+                                denied=explicit_denied,
+                                dialect=explicit_bundle.dialect,
+                            )
                         ):
                             raise ForbiddenError(
                                 "所选指标不可用，请重新选择。", code="METRIC_UNAVAILABLE"
@@ -1374,6 +1399,20 @@ class NL2SQLOrchestrator:
                     else 0.10,
                     catalog_rows=stage1_res.scoped_rows if stage1_res.catalog_available else None,
                     catalog_entries_by_ds_id=stage1_res.entries_by_dataset_id or None,
+                    catalog_corpora_by_ds_id=stage1_res.safe_corpora_by_dataset_id
+                    if stage1_res.catalog_available
+                    else None,
+                    catalog_allowed_columns_by_ds_id=stage1_res.safe_allowed_columns_by_dataset_id
+                    if stage1_res.catalog_available
+                    else None,
+                    catalog_denied_columns_by_ds_id=stage1_res.safe_denied_columns_by_dataset_id
+                    if stage1_res.catalog_available
+                    else None,
+                    catalog_inventory_complete_by_ds_id=(
+                        stage1_res.inventory_complete_by_dataset_id
+                        if stage1_res.catalog_available
+                        else None
+                    ),
                     catalog_unmodeled_matches=stage1_res.unmodeled_matches or None,
                     allow_unmodeled_fallback=allow_unmodeled_fallback,
                 )
@@ -1889,11 +1928,29 @@ class NL2SQLOrchestrator:
                         bundle.dataset, (grants or {}).get(bundle.dataset.id, set())
                     )
                 }
+                refreshed_sensitive: set[str] = set()
                 for dim in bundle.dimensions:
                     if dim.is_sensitive or dim.no_egress:
-                        refreshed_visible -= (
-                            extract_column_names(dim.column_expr) or refreshed_visible
-                        )
+                        extracted = extract_column_names(dim.column_expr)
+                        if extracted is None:
+                            refreshed_sensitive.update(field_names(bundle.dataset))
+                            refreshed_visible.clear()
+                        else:
+                            refreshed_sensitive.update(extracted)
+                            refreshed_visible -= extracted
+                refreshed_phys, _ = physical_inventory(bundle.catalog_entry)
+                refreshed_cls_restricted = {
+                    rule.column_name.casefold()
+                    for rule in bundle.cls_rules
+                    if rule.action != "allow"
+                }
+                refreshed_denied = (
+                    refreshed_phys
+                    | field_names(bundle.dataset)
+                    | refreshed_cls_restricted
+                    | refreshed_sensitive
+                ) - refreshed_visible
+                refreshed_denied |= refreshed_sensitive | refreshed_cls_restricted
                 refreshed_metric = next(
                     (
                         m
@@ -1911,6 +1968,7 @@ class NL2SQLOrchestrator:
                     or not usable_metric(
                         refreshed_metric,
                         refreshed_visible,
+                        denied=refreshed_denied,
                         dialect=bundle.dialect,
                     )
                 ):

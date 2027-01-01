@@ -252,7 +252,7 @@ async def test_platform_tenant_lifecycle_super_admin_guard_and_m3_l3(
     )
     assert legacy_write.status_code == 404
 
-    v3_sa_in_acme = await client.put(
+    v2_sa_in_acme = await client.put(
         "/api/v1/access",
         headers=_auth(sa_tok, tenant_id=acme_id),
         json={
@@ -262,13 +262,13 @@ async def test_platform_tenant_lifecycle_super_admin_guard_and_m3_l3(
                 "display_name": "Illegal SA",
                 "email": "illegal_sa@acme.example.com",
                 "password": "AcmePass!2026",
-                "is_super_admin": True,
+                "roles": ["super_admin"],
                 "active": True,
             },
         },
     )
-    assert v3_sa_in_acme.status_code == 403
-    assert v3_sa_in_acme.json()["code"] == "PLATFORM_ROLE_FORBIDDEN"
+    assert v2_sa_in_acme.status_code == 403
+    assert v2_sa_in_acme.json()["code"] == "PLATFORM_ROLE_FORBIDDEN"
 
     # Default tenant cannot be suspended
     suspend_default = await client.post(
@@ -282,7 +282,7 @@ async def test_platform_tenant_lifecycle_super_admin_guard_and_m3_l3(
     acme_tok, acme_login = await _login(client, "acme_admin", "AcmePass!2026")
     assert acme_login["user"]["tenant_id"] == acme_id
 
-    # Quota max_users=2 via Access V3: 2nd user succeeds, 3rd rejected
+    # Quota max_users=2 via Access V2: 2nd user succeeds, 3rd rejected
     u2_resp = await client.put(
         "/api/v1/access",
         headers=_auth(acme_tok),
@@ -293,7 +293,7 @@ async def test_platform_tenant_lifecycle_super_admin_guard_and_m3_l3(
                 "display_name": "Acme Viewer",
                 "email": "viewer@acme.example.com",
                 "password": "AcmePass!2026",
-                "tier": "viewer",
+                "roles": ["viewer"],
                 "active": True,
             },
         },
@@ -311,7 +311,7 @@ async def test_platform_tenant_lifecycle_super_admin_guard_and_m3_l3(
                 "username": "acme_viewer",
                 "display_name": "Acme Viewer",
                 "email": "admin@acme.example.com",
-                "tier": "viewer",
+                "roles": ["viewer"],
                 "active": True,
             },
         },
@@ -329,7 +329,7 @@ async def test_platform_tenant_lifecycle_super_admin_guard_and_m3_l3(
                 "display_name": "Acme Extra",
                 "email": "extra@acme.example.com",
                 "password": "AcmePass!2026",
-                "tier": "viewer",
+                "roles": ["viewer"],
                 "active": True,
             },
         },
@@ -348,7 +348,7 @@ async def test_platform_tenant_lifecycle_super_admin_guard_and_m3_l3(
                 "username": "acme_admin",
                 "display_name": "Acme Admin",
                 "email": "admin@acme.example.com",
-                "tier": "admin",
+                "roles": ["admin"],
                 "active": False,
             },
         },

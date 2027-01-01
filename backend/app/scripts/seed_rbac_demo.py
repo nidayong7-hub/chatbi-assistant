@@ -1,17 +1,16 @@
-"""Idempotent V3 RBAC/DataGroup demo seed.
+"""Idempotent simplified RBAC demo seed.
 
 Seeds:
 - Platform role ``super_admin`` (dedicated to tenant lifecycle management)
-- Pure tenant functional identities: ``viewer``, ``analyst``, ``admin``
-- 3 example data permission groups in ``access_state.config``:
-  - ``sales_east_group`` (大区销售组: can_export=True, region-filtered, masked phone)
-  - ``analyst_all_group`` (全量分析组: can_export=False, all_rows, masked phone)
-  - ``finance_view_group`` (财务查看组: can_export=False, region-filtered, denied phone)
+- Tenant built-in roles: ``viewer``, ``analyst``, ``admin``
+- 2 example business roles in ``access_state.config``:
+  - ``华东销售`` (tier=viewer, can_export=True, region-filtered sales dataset, masked phone)
+  - ``财务查看`` (tier=viewer, can_export=False, region-filtered sales dataset, denied phone)
 - 4 contrast accounts:
-  - ``admin`` (identity: ``admin`` — sees all tenant datasets out-of-the-box)
-  - ``sales_east`` (viewer, ``sales_east_group``, label ``region=["华东"]``)
-  - ``analyst_south`` (analyst, ``analyst_all_group``, label ``region=["华南"]``)
-  - ``viewer_finance`` (viewer, ``finance_view_group``, missing ``region`` -> 0 rows)
+  - ``admin`` (role: ``admin`` — sees all tenant datasets, raw browse, unmodeled query, audited)
+  - ``sales_east`` (role: ``华东销售``, attribute ``region=["华东"]``)
+  - ``analyst_south`` (role: ``analyst``, attribute ``region=["华南"]``)
+  - ``viewer_finance`` (role: ``财务查看``, deliberately missing ``region`` -> fail-closed 0 rows)
 
 Usage (from backend/):
     DEMO_RBAC_PASSWORD='...' python -m app.scripts.seed_rbac_demo
@@ -40,13 +39,11 @@ from app.db.session import dispose_db, get_session_factory, init_db
 from app.modules.access.engine import fields
 from app.modules.access.models import (
     Attribute,
-    ColumnRule,
+    AttributeFilter,
     Config,
-    DataGroup,
-    DomainGrant,
-    MemberBinding,
-    RowCondition,
-    RowRule,
+    Membership,
+    Policy,
+    RoleDef,
 )
 
 logger = logging.getLogger("app.scripts.seed_rbac_demo")
@@ -55,9 +52,9 @@ _DEMO_PASSWORD_ENV = "DEMO_RBAC_PASSWORD"  # noqa: S105
 _LOCAL_DEFAULT_DEV_PASS = "ChatBI!Demo2026"  # noqa: S105
 
 BUILTIN_TENANT_ROLES: tuple[tuple[str, str], ...] = (
-    ("viewer", "普通成员（问数、看板、已授权数据集浏览、上传文件、本人链路摘要）"),
-    ("analyst", "分析师（含普通成员全部能力 + 语义层编辑 + 研发链路追踪）"),
-    ("admin", "租户管理员（本租户全部功能与全量已建模数据访问）"),
+    ("viewer", "业务用户（问数、看板、已授权数据集浏览、上传文件、本人链路摘要）"),
+    ("analyst", "分析师（含业务用户全部能力 + 语义层读写与编辑 + 研发链路追踪）"),
+    ("admin", "企业管理员（本租户全部功能 + 原始表浏览 + 未建模问数）"),
 )
 
 
@@ -66,8 +63,7 @@ class DemoUserSpec:
     username: str
     email: str
     display_name: str
-    tier: str
-    groups: tuple[str, ...]
+    roles: tuple[str, ...]
     properties: dict[str, list[str]]
     preserve_existing_password: bool = False
 
@@ -174,7 +170,8 @@ async def _ensure_user(
         status = "updated"
 
     await session.execute(delete(UserRole).where(UserRole.user_id == user.id))
-    session.add(UserRole(user_id=user.id, role_id=role_map[spec.tier].id))
+    for rname in spec.roles:
+        session.add(UserRole(user_id=user.id, role_id=role_map[rname].id))
     await session.flush()
     return user, status
 
@@ -187,7 +184,7 @@ async def seed_rbac_demo(
     demo_password: str | None = None,
     reset_existing_passwords: bool = False,
 ) -> dict[str, Any]:
-    """Idempotently initialize V3 functional identities, data groups, labels, and demo users."""
+    """Idempotently initialize simplified roles, attributes, policies, and demo users."""
     resolved_password = (
         demo_password
         or os.environ.get(_DEMO_PASSWORD_ENV)
@@ -216,14 +213,25 @@ async def seed_rbac_demo(
             scope="tenant",
             is_system=True,
         )
+    for rname, rdesc in (
+        ("华东销售", "示例业务角色：业务用户档 + 允许导出 + 大区属性过滤"),
+        ("财务查看", "示例业务角色：业务用户档 + 禁止导出 + 大区属性过滤 + 手机号隐藏"),
+    ):
+        role_map[rname] = await _ensure_role(
+            session,
+            tenant_id=tenant.id,
+            name=rname,
+            description=rdesc,
+            scope="tenant",
+            is_system=False,
+        )
 
     user_specs = [
         DemoUserSpec(
             username="admin",
             email="admin@chatbi.local",
-            display_name="租户管理员",
-            tier="admin",
-            groups=(),
+            display_name="企业管理员",
+            roles=("admin",),
             properties={"dept": ["数据平台部"]},
             preserve_existing_password=True,
         ),
@@ -231,31 +239,28 @@ async def seed_rbac_demo(
             username="sales_east",
             email="sales_east@chatbi.local",
             display_name="华东销售经理",
-            tier="viewer",
-            groups=("sales_east_group",),
+            roles=("华东销售",),
             properties={"region": ["华东"], "dept": ["销售部"]},
         ),
         DemoUserSpec(
             username="analyst_south",
             email="analyst_south@chatbi.local",
             display_name="华南分析师",
-            tier="analyst",
-            groups=("analyst_all_group",),
+            roles=("analyst",),
             properties={"region": ["华南"], "dept": ["分析部"]},
         ),
         DemoUserSpec(
             username="viewer_finance",
             email="viewer_finance@chatbi.local",
             display_name="财务查看员",
-            tier="viewer",
-            groups=("finance_view_group",),
+            roles=("财务查看",),
             # Deliberately omits `region` to demonstrate fail-closed 0 rows.
             properties={"dept": ["财务部"]},
         ),
     ]
 
     users_summary: list[dict[str, Any]] = []
-    member_entries: dict[str, MemberBinding] = {}
+    member_entries: dict[str, Membership] = {}
     for spec in user_specs:
         user, status = await _ensure_user(
             session,
@@ -265,15 +270,12 @@ async def seed_rbac_demo(
             role_map=role_map,
             reset_existing_passwords=reset_existing_passwords,
         )
-        member_entries[str(user.id)] = MemberBinding(
-            groups=list(spec.groups), values=dict(spec.properties)
-        )
+        member_entries[str(user.id)] = Membership(values=dict(spec.properties))
         users_summary.append(
             {
                 "username": user.username,
                 "status": status,
-                "tier": spec.tier,
-                "groups": list(spec.groups),
+                "roles": list(spec.roles),
                 "properties": dict(spec.properties),
             }
         )
@@ -285,66 +287,65 @@ async def seed_rbac_demo(
             )
         )
     ).scalar_one_or_none()
-    data_groups: dict[str, DataGroup] = {}
-    known_columns: dict[str, list[str]] = {}
+    policies: list[Policy] = []
     if sales_ds is not None:
         ds_cols = fields(sales_ds)
-        known_columns[str(sales_ds.id)] = sorted(ds_cols)
         region_col = next((c for c in ds_cols if "region" in c.lower()), None)
-        phone_patterns = ["*phone", "*mobile", "phone"]
-        region_rule = (
-            RowRule(
-                mode="by_attributes",
-                conditions=[RowCondition(attribute="region", match_columns=[region_col])],
-                when_column_absent="allow_all",
-            )
-            if region_col
-            else RowRule(mode="all_rows")
-        )
-        dom_grant = [DomainGrant(domain_id=sales_ds.domain_id, include_future=True)]
-        data_groups["sales_east_group"] = DataGroup(
-            id="sales_east_group",
-            name="大区销售组",
-            description="按大区过滤行数据，允许导出，手机号部分脱敏",
-            can_export=True,
-            domains=dom_grant,
-            row_rule=region_rule,
-            column_rule=ColumnRule(sensitive_action="mask_partial", match_columns=phone_patterns),
-        )
-        data_groups["analyst_all_group"] = DataGroup(
-            id="analyst_all_group",
-            name="全量分析组",
-            description="全量行可读，手机号部分脱敏",
-            can_export=False,
-            domains=dom_grant,
-            row_rule=RowRule(mode="all_rows"),
-            column_rule=ColumnRule(sensitive_action="mask_partial", match_columns=phone_patterns),
-        )
-        data_groups["finance_view_group"] = DataGroup(
-            id="finance_view_group",
-            name="财务查看组",
-            description="按大区过滤行数据，禁止导出，手机号隐藏",
-            can_export=False,
-            domains=dom_grant,
-            row_rule=region_rule,
-            column_rule=ColumnRule(sensitive_action="deny", match_columns=phone_patterns),
+        phone_col = next((c for c in ds_cols if "phone" in c.lower()), None)
+
+        def _col_map(phone_level: str) -> dict[str, str]:
+            return {c: (phone_level if c == phone_col else "allow") for c in ds_cols}
+
+        row_filters = [AttributeFilter(column=region_col, attribute="region")] if region_col else []
+        row_mode = "by_attributes" if row_filters else "all_rows"
+        policies.extend(
+            [
+                Policy(
+                    role="华东销售",
+                    dataset=sales_ds.id,
+                    mode=row_mode,
+                    filters=row_filters,
+                    columns=_col_map("mask_partial"),
+                ),
+                Policy(
+                    role="财务查看",
+                    dataset=sales_ds.id,
+                    mode=row_mode,
+                    filters=row_filters,
+                    columns=_col_map("deny"),
+                ),
+                Policy(
+                    role="analyst",
+                    dataset=sales_ds.id,
+                    mode="all_rows",
+                    filters=[],
+                    columns=_col_map("mask_partial"),
+                ),
+                Policy(
+                    role="admin",
+                    dataset=sales_ds.id,
+                    mode="all_rows",
+                    filters=[],
+                    columns=_col_map("mask_partial"),
+                ),
+            ]
         )
 
+    dataset_classified: dict[str, list[str]] = {}
+    if sales_ds is not None:
+        dataset_classified[str(sales_ds.id)] = sorted(fields(sales_ds))
     cfg = Config(
-        version=3,
         attributes={
-            "region": Attribute(
-                name="region", label="所属大区", options=["华东", "华南", "华北", "西南"]
-            ),
-            "dept": Attribute(
-                name="dept",
-                label="所属部门",
-                options=["销售部", "分析部", "财务部", "数据平台部"],
-            ),
+            "region": Attribute(name="region", options=["华东", "华南", "华北", "西南"]),
+            "dept": Attribute(name="dept", options=["销售部", "分析部", "财务部", "数据平台部"]),
         },
-        data_groups=data_groups,
         members=member_entries,
-        known_columns=known_columns,
+        role_defs={
+            "华东销售": RoleDef(tier="viewer", can_export=True),
+            "财务查看": RoleDef(tier="viewer", can_export=False),
+        },
+        policies=policies,
+        dataset_classified=dataset_classified,
     )
     state = await session.get(AccessState, tenant.id)
     if state is None:
@@ -363,14 +364,14 @@ async def seed_rbac_demo(
             revision=state.revision,
             actor="seed_rbac_demo",
             action="初始化种子",
-            target=f"{len(users_summary)} 个成员 · {len(data_groups)} 个数据权限组",
+            target=f"{len(users_summary)} 个账号 · {len(policies)} 条数据集授权",
         )
     )
     await session.commit()
     return {
         "tenant": tenant.code,
         "users": users_summary,
-        "groups_count": len(data_groups),
+        "policies_count": len(policies),
         "revision": state.revision,
     }
 
@@ -379,12 +380,14 @@ async def _main() -> None:
     settings = get_settings()
     init_db(settings)
     factory = get_session_factory()
-    try:
-        async with factory() as session:
-            result = await seed_rbac_demo(session, settings)
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-    finally:
-        await dispose_db()
+    async with factory() as session:
+        summary = await seed_rbac_demo(
+            session,
+            settings,
+            reset_existing_passwords=os.environ.get("SEED_RESET_ADMIN_PASSWORD") == "1",
+        )
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+    await dispose_db()
 
 
 if __name__ == "__main__":

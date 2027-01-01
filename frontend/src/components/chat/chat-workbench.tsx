@@ -90,6 +90,8 @@ interface ClarificationInfo {
 
 interface LiveStreamMessage {
   bindings?: DimensionBinding[];
+  selectedMetricId?: string;
+  datasetRef?: string | null;
   notes?: string[];
   alternatives?: Alternative[];
   switching?: boolean;
@@ -403,6 +405,8 @@ function ChatSession({ liveDomains }: { liveDomains: SemanticDomainItem[] }) {
         {
           id: msgId,
           bindings: opts?.bindings,
+          selectedMetricId: opts?.selectedMetricId,
+          datasetRef: opts?.datasetRef,
           datasourceId: source,
           table: activeTbl,
           question: q,
@@ -1190,6 +1194,7 @@ function ChatSession({ liveDomains }: { liveDomains: SemanticDomainItem[] }) {
                               ...selection,
                               datasourceId: msg.datasourceId,
                               overrideTable: msg.table,
+                              datasetRef: msg.datasetRef,
                               bindings: msg.bindings,
                             });
                           }}
@@ -1197,8 +1202,10 @@ function ChatSession({ liveDomains }: { liveDomains: SemanticDomainItem[] }) {
                             if (opt.binding) {
                               void runLiveAsk(msg.question, {
                                 clarificationSelected: true,
+                                selectedMetricId: msg.selectedMetricId,
                                 datasourceId: msg.datasourceId,
                                 overrideTable: msg.table,
+                                datasetRef: msg.datasetRef,
                                 bindings: [...(msg.bindings ?? []), opt.binding],
                               });
                               return;
@@ -1208,8 +1215,10 @@ function ChatSession({ liveDomains }: { liveDomains: SemanticDomainItem[] }) {
                               setDatasourceId(opt.datasource_id ?? null);
                               void runLiveAsk(msg.question, {
                                 clarificationSelected: true,
+                                selectedMetricId: msg.selectedMetricId,
                                 datasourceId: opt.datasource_id,
                                 overrideTable: opt.anchored_table,
+                                bindings: msg.bindings,
                               });
                               return;
                             }
@@ -1220,9 +1229,11 @@ function ChatSession({ liveDomains }: { liveDomains: SemanticDomainItem[] }) {
                               `${msg.question}（确认口径：${opaqueChoice(opt.value) ? opt.label : `${opt.label} / ${opt.value}`}）`,
                               {
                                 clarificationSelected: true,
+                                selectedMetricId: msg.selectedMetricId,
                                 datasourceId: msg.datasourceId,
                                 overrideTable: msg.table,
-                                datasetRef: dsMatch ? dsMatch[1] : undefined,
+                                datasetRef: dsMatch ? dsMatch[1] : msg.datasetRef,
+                                bindings: msg.bindings,
                               }
                             );
                           }}

@@ -470,13 +470,23 @@ class SemanticEmbeddingIndexer:
                     )
                     .values(status="blocked_no_egress", embedding=None, no_egress=True)
                 )
-                for model in (Dataset, Metric):
-                    key_col = Dataset.id if model is Dataset else Metric.dataset_id
-                    await self._session.execute(
-                        update(model)
-                        .where(model.tenant_id == eff_tenant_id, key_col.in_(protected))
-                        .values(embedding=None)
+                await self._session.execute(
+                    update(Dataset)
+                    .where(Dataset.tenant_id == eff_tenant_id, Dataset.id.in_(protected))
+                    .values(embedding=None)
+                )
+                await self._session.execute(
+                    update(Metric)
+                    .where(Metric.tenant_id == eff_tenant_id, Metric.dataset_id.in_(protected))
+                    .values(embedding=None)
+                )
+                await self._session.execute(
+                    update(GoldenSQL)
+                    .where(
+                        GoldenSQL.tenant_id == eff_tenant_id, GoldenSQL.dataset_id.in_(protected)
                     )
+                    .values(embedding=None)
+                )
 
         existing_stmt = select(SemanticEmbedding).where(
             SemanticEmbedding.tenant_id == eff_tenant_id,
@@ -524,6 +534,39 @@ class SemanticEmbeddingIndexer:
                         existing.is_sensitive = doc.is_sensitive
                         existing.error_code = doc.skip_reason.upper()
                         existing.error_message = "资产已停用、未验证或受出网/脱敏策略限制"
+                if not dry_run and doc.skip_reason in (
+                    "no_egress_policy",
+                    "no_egress_or_sensitive",
+                    "restricted_dependency",
+                    "restricted_metadata",
+                ):
+                    if doc.entity_type == "dataset":
+                        await self._session.execute(
+                            update(Dataset)
+                            .where(
+                                Dataset.tenant_id == eff_tenant_id,
+                                Dataset.id == doc.entity_id,
+                            )
+                            .values(embedding=None)
+                        )
+                    elif doc.entity_type == "metric":
+                        await self._session.execute(
+                            update(Metric)
+                            .where(
+                                Metric.tenant_id == eff_tenant_id,
+                                Metric.id == doc.entity_id,
+                            )
+                            .values(embedding=None)
+                        )
+                    elif doc.entity_type == "golden_sql":
+                        await self._session.execute(
+                            update(GoldenSQL)
+                            .where(
+                                GoldenSQL.tenant_id == eff_tenant_id,
+                                GoldenSQL.id == doc.entity_id,
+                            )
+                            .values(embedding=None)
+                        )
                 continue
 
             report.eligible_count += 1

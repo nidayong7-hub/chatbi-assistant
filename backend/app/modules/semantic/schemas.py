@@ -648,7 +648,14 @@ class TableCatalogEntryResponse(BaseModel):
     @field_validator("column_comments_json")
     @classmethod
     def public_columns(cls, value: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        return [c for c in value if c.get("name") and "_physical_columns" not in c]
+        return [
+            c
+            for c in value
+            if c.get("name")
+            and "_physical_columns" not in c
+            and "_manual_no_egress" not in c
+            and "_inherited_no_egress" not in c
+        ]
 
     business_description: str = ""
     aliases_json: list[str] = Field(default_factory=list)

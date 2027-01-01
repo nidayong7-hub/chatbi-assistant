@@ -7,12 +7,43 @@ import re
 from typing import Any
 
 from app.db.models.semantic import BusinessRule, Dataset, Dimension, GoldenSQL, Metric
-from app.modules.catalog_policy import authorized_names, metric_key, safe_text
+from app.modules.access.engine import extract_column_names
+from app.modules.catalog_policy import authorized_names, field_names, metric_key, safe_text
 from app.modules.nl2sql.context_builder import PlannerContext, build_planner_context
 from app.modules.semantic.schemas import SemanticSearchHit
 
 
-def _dimension_context(dimensions: list[Dimension], restricted: set[str]) -> list[dict[str, Any]]:
+def _effective_column_policy(
+    dataset: Dataset,
+    dimensions: list[Dimension],
+    restricted_columns: set[str] | None,
+) -> tuple[set[str], set[str]]:
+    restricted = {c.casefold() for c in (restricted_columns or set()) if c}
+    ds_fields = field_names(dataset)
+    allowed = authorized_names(dataset, restricted)
+    sensitive_ids: set[str] = set()
+    for d in dimensions:
+        if not d.is_active:
+            continue
+        if d.no_egress or d.is_sensitive:
+            extracted = extract_column_names(d.column_expr)
+            if extracted is None:
+                allowed.clear()
+                sensitive_ids.update(ds_fields)
+            else:
+                allowed -= extracted
+                sensitive_ids.update(extracted)
+            sensitive_ids.add(d.code.casefold())
+    denied = restricted | sensitive_ids | (ds_fields - allowed)
+    return allowed, denied
+
+
+def _dimension_context(
+    dimensions: list[Dimension],
+    restricted: set[str],
+    *,
+    inventory_complete: bool = True,
+) -> list[dict[str, Any]]:
     result = []
     for d in dimensions:
         identifiers = set(re.findall(r"\w+", (d.column_expr or "").casefold())) | {
@@ -20,12 +51,21 @@ def _dimension_context(dimensions: list[Dimension], restricted: set[str]) -> lis
         }
         if not d.is_active or d.no_egress or d.is_sensitive or restricted & identifiers:
             continue
+        safe_name = safe_text(d.name, restricted, inventory_complete)
+        if not safe_name:
+            continue
         entry: dict[str, Any] = {
             "code": d.code,
-            "name": d.name,
+            "name": safe_name,
             "type": d.data_type,
             "is_time": d.is_time_dimension,
-            "synonyms": [s for s in (d.synonyms_json or []) if "=" not in s],
+            "synonyms": [
+                cleaned
+                for s in (d.synonyms_json or [])
+                if isinstance(s, str)
+                and "=" not in s
+                and (cleaned := safe_text(s, restricted, inventory_complete))
+            ],
         }
         if d.value_mode == "time" or d.is_time_dimension:
             entry["default_granularity"] = d.default_time_granularity
@@ -34,9 +74,13 @@ def _dimension_context(dimensions: list[Dimension], restricted: set[str]) -> lis
         if 0 < len(raw) <= 50:
             values = list(
                 dict.fromkeys(
-                    v.strip()
+                    cleaned
                     for v in raw
-                    if isinstance(v, str) and v.strip() and len(v) <= 128 and v.isprintable()
+                    if isinstance(v, str)
+                    and v.strip()
+                    and len(v) <= 128
+                    and v.isprintable()
+                    and (cleaned := safe_text(v.strip(), restricted, inventory_complete))
                 )
             )
             if values:
@@ -107,6 +151,7 @@ def build_track1_spec_messages(
     golden_hits: list[SemanticSearchHit] | None = None,
     resolution_dim_codes: set[str] | None = None,
     dialect: str = "postgres",
+    inventory_complete: bool = True,
 ) -> list[dict[str, Any]]:
     """Prompt emitting strict Track 1 SemanticQuerySpec JSON."""
     pctx = planner_context or build_planner_context(
@@ -124,6 +169,7 @@ def build_track1_spec_messages(
         golden_hits=golden_hits,
         resolution_dim_codes=resolution_dim_codes,
         dialect=dialect,
+        inventory_complete=inventory_complete,
     )
     system = (
         "你是企业级 ChatBI 语义规划器（Track 1）。"
@@ -150,33 +196,67 @@ def build_track1_spec_messages(
         "time_range.granularity 仅允许 hour/day/week/month/quarter/year；"
         "order_by[].direction 仅允许 asc/desc。"
     )
+    inv_complete = inventory_complete and pctx.inventory_complete
+    allowed, denied = _effective_column_policy(
+        dataset, [*dimensions, *pctx.dimensions], restricted_columns
+    )
+    raw_time_col = (dataset.default_time_column or "").strip()
+    safe_time_col = (
+        raw_time_col
+        if raw_time_col
+        and raw_time_col.casefold() in allowed
+        and safe_text(raw_time_col, denied, True)
+        else None
+    )
+    safe_ds_name = safe_text(dataset.name, denied, inv_complete) or dataset.code
+    safe_metrics: list[dict[str, Any]] = []
+    for m in pctx.metrics:
+        if not (
+            m.is_active
+            and not m.no_egress
+            and (m.compute_mode != "python" or m.status == "certified")
+        ):
+            continue
+        if not metric_key(m, allowed, denied=denied, dialect=dialect):
+            continue
+        safe_m_name = safe_text(m.name, denied, inv_complete)
+        if not safe_m_name:
+            continue
+        safe_metrics.append(
+            {
+                "code": m.code,
+                "name": safe_m_name,
+                "unit": m.unit or "",
+                "status": m.status,
+                "synonyms": [
+                    cleaned
+                    for raw in (m.synonyms_json or [])
+                    if isinstance(raw, str) and (cleaned := safe_text(raw, denied, inv_complete))
+                ],
+            }
+        )
+    safe_t1_rules: list[dict[str, str]] = []
+    for r in pctx.rules:
+        if not r.is_active:
+            continue
+        safe_t = safe_text(r.title, denied, inv_complete)
+        if not safe_t:
+            continue
+        safe_r = safe_text(r.rule_text, denied, inv_complete) if r.rule_text else ""
+        if r.rule_text and not safe_r:
+            continue
+        safe_t1_rules.append({"title": safe_t, "rule_text": safe_r, "type": r.rule_type})
     ctx = {
         "question": question,
         "dataset": {
             "code": dataset.code,
-            "name": dataset.name,
-            "default_time_column": dataset.default_time_column,
+            "name": safe_ds_name,
+            "default_time_column": safe_time_col,
             "columns": pctx.columns,
         },
-        "metrics": [
-            {
-                "code": m.code,
-                "name": m.name,
-                "unit": m.unit or "",
-                "status": m.status,
-                "synonyms": list(m.synonyms_json or []),
-            }
-            for m in pctx.metrics
-            if m.is_active
-            and not m.no_egress
-            and (m.compute_mode != "python" or m.status == "certified")
-        ],
-        "dimensions": _dimension_context(pctx.dimensions, restricted_columns or set()),
-        "business_rules": [
-            {"title": r.title, "rule_text": r.rule_text, "type": r.rule_type}
-            for r in pctx.rules
-            if r.is_active
-        ],
+        "metrics": safe_metrics,
+        "dimensions": _dimension_context(pctx.dimensions, denied, inventory_complete=inv_complete),
+        "business_rules": safe_t1_rules,
         "golden_examples": list(pctx.golden_examples),
     }
     return [
@@ -201,6 +281,7 @@ def build_track2_sql_messages(
     dim_hits: list[SemanticSearchHit] | None = None,
     rule_hits: list[SemanticSearchHit] | None = None,
     golden_hits: list[SemanticSearchHit] | None = None,
+    inventory_complete: bool = True,
 ) -> list[dict[str, Any]]:
     """Prompt emitting controlled single read-only SELECT SQL (Track 2)."""
     pctx = planner_context or build_planner_context(
@@ -217,6 +298,7 @@ def build_track2_sql_messages(
         rule_hits=rule_hits,
         golden_hits=golden_hits,
         dialect=dialect,
+        inventory_complete=inventory_complete,
     )
     table_ref = (
         f"{dataset.source_schema}.{dataset.source_table}"
@@ -229,24 +311,41 @@ def build_track2_sql_messages(
         f"只能查询表 {table_ref}，必须生成单条只读 SELECT 语句，禁止 DDL/DML/多语句/SELECT *。"
         '只输出严格 JSON：{"sql": "SELECT ...", "explanation": "简短说明"}。'
     )
+    inv_complete = inventory_complete and pctx.inventory_complete
+    allowed, denied = _effective_column_policy(
+        dataset, [*(dimensions or []), *pctx.dimensions], restricted_columns
+    )
+    metrics_ref: list[dict[str, str]] = []
+    for m in pctx.metrics:
+        if not (m.is_active and not m.no_egress and m.compute_mode != "python"):
+            continue
+        canonical_expr = metric_key(m, allowed, denied=denied, dialect=dialect)
+        if not canonical_expr:
+            continue
+        safe_m_name = safe_text(m.name, denied, inv_complete)
+        if not safe_m_name:
+            continue
+        metrics_ref.append({"code": m.code, "name": safe_m_name, "expression": canonical_expr})
+    safe_t2_rules: list[dict[str, str]] = []
+    for r in pctx.rules:
+        if not r.is_active:
+            continue
+        safe_t = safe_text(r.title, denied, inv_complete)
+        if not safe_t:
+            continue
+        safe_r = safe_text(r.rule_text, denied, inv_complete) if r.rule_text else ""
+        if r.rule_text and not safe_r:
+            continue
+        safe_t2_rules.append({"title": safe_t, "rule_text": safe_r})
     ctx = {
         "question": question,
         "table": table_ref,
-        "table_comment": safe_text(table_comment, restricted_columns or set()),
+        "table_comment": safe_text(table_comment, denied, inv_complete),
         "dialect": dialect,
         "columns": pctx.columns,
-        "dimensions": _dimension_context(pctx.dimensions, restricted_columns or set()),
-        "metrics_ref": [
-            {"code": m.code, "name": m.name, "expression": m.expression_sql}
-            for m in pctx.metrics
-            if m.is_active
-            and not m.no_egress
-            and m.compute_mode != "python"
-            and metric_key(m, authorized_names(dataset, restricted_columns or set()))
-        ],
-        "business_rules": [
-            {"title": r.title, "rule_text": r.rule_text} for r in pctx.rules if r.is_active
-        ],
+        "dimensions": _dimension_context(pctx.dimensions, denied, inventory_complete=inv_complete),
+        "metrics_ref": metrics_ref,
+        "business_rules": safe_t2_rules,
         "golden_sql_examples": list(pctx.golden_examples),
     }
     return [
@@ -264,6 +363,7 @@ def build_repair_messages(
     safe_error_code: str,
     safe_error_hint: str,
     restricted_columns: set[str] | None = None,
+    inventory_complete: bool = True,
 ) -> list[dict[str, Any]]:
     """Prompt for controlled SQL self-repair using strictly sanitized error codes/hints."""
     table_ref = (
@@ -276,14 +376,13 @@ def build_repair_messages(
         f"仅允许查询表 {table_ref} 的单条只读 SELECT 语句，明确列出所需列名，禁止 SELECT *。"
         '只输出严格 JSON：{"sql": "SELECT ...", "explanation": "修复说明"}。'
     )
+    allowed, denied = _effective_column_policy(dataset, [], restricted_columns)
     ctx = {
         "question": question,
         "table": table_ref,
         "dialect": dialect,
-        "columns": _schema_columns_summary(
-            dataset, authorized_names(dataset, restricted_columns or set())
-        ),
-        "failed_sql": safe_text(failed_sql, restricted_columns or set()),
+        "columns": _schema_columns_summary(dataset, allowed),
+        "failed_sql": safe_text(failed_sql, denied, inventory_complete),
         "error_code": safe_error_code,
         "error_hint": safe_error_hint,
     }

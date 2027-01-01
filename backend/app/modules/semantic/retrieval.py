@@ -465,6 +465,90 @@ def _fuse_three_channels_rrf(
     return ranked, stats
 
 
+def _safe_column_terms(
+    columns: list[dict[str, Any]],
+    allowed_cf: set[str],
+    denied_cf: set[str],
+    complete: bool,
+) -> list[str]:
+    from app.modules.catalog_policy import safe_text
+
+    terms: list[str] = []
+    for col in columns:
+        if not isinstance(col, dict):
+            continue
+        cname = str(col.get("name") or "").strip()
+        if not cname or cname.casefold() not in allowed_cf:
+            continue
+        terms.append(cname)
+        comment = safe_text(
+            str(col.get("comment") or col.get("description") or ""),
+            denied_cf,
+            complete,
+        )
+        if comment:
+            terms.append(comment)
+    return terms
+
+
+def _rule_sql_allowed(
+    sql_expr: str | None,
+    *,
+    allowed_cf: set[str],
+    denied_cf: set[str],
+    dialect: str,
+    require_all_in_allowed: bool,
+) -> bool:
+    if not sql_expr or not sql_expr.strip():
+        return True
+    import sqlglot
+    from sqlglot import exp
+
+    from app.modules.catalog_policy import safe_text
+    from app.modules.query_guard.bindings import config_column_key, name_key
+    from app.modules.query_guard.errors import QueryGuardError
+    from app.modules.query_guard.rules import normalize_dialect
+
+    if denied_cf and not safe_text(sql_expr, denied_cf):
+        return False
+    norm_dialect = normalize_dialect(dialect)
+    try:
+        parsed = sqlglot.parse(sql_expr.strip(), read=norm_dialect)
+        if len(parsed) != 1 or parsed[0] is None:
+            return False
+        node = parsed[0]
+        if any(n.comments for n in node.walk()):
+            return False
+        if node.find(
+            exp.Table, exp.Query, exp.DDL, exp.DML, exp.Command, exp.Placeholder, exp.Parameter
+        ):
+            return False
+        allowed_keys = {
+            config_column_key(name, norm_dialect) for name in allowed_cf if name.strip()
+        }
+        for col in node.find_all(exp.Column):
+            if col.table or col.db or col.catalog:
+                return False
+            cf = col.name.casefold()
+            if cf in denied_cf:
+                return False
+            if require_all_in_allowed and (
+                cf not in allowed_cf
+                or (
+                    isinstance(col.this, exp.Identifier)
+                    and name_key(col.this, norm_dialect) not in allowed_keys
+                )
+            ):
+                return False
+        if denied_cf:
+            for ident in node.find_all(exp.Identifier):
+                if ident.name.casefold() in denied_cf or not safe_text(ident.name, denied_cf):
+                    return False
+        return True
+    except (sqlglot.errors.SqlglotError, QueryGuardError, ValueError, TypeError):
+        return False
+
+
 def _bump_stat(stats: dict[str, int] | None, key: str) -> None:
     if stats is not None:
         stats[key] = stats.get(key, 0) + 1
@@ -734,13 +818,18 @@ async def hybrid_search(
     from app.modules.catalog_policy import (
         ambiguous_datasets,
         bound_to,
-        column_terms,
         field_names,
         metric_key,
         permitted_columns,
         physical_inventory,
         safe_text,
     )
+    from app.modules.nl2sql.context_builder import (
+        _dim_identifiers,
+        _validate_track1_golden,
+        _validate_track2_golden,
+    )
+    from app.modules.query_guard.rules import normalize_dialect
 
     src_stmt = select(DataSource)
     if tenant_id is not None:
@@ -768,6 +857,8 @@ async def hybrid_search(
         if e.dataset_id in datasets and bound_to(e, datasets[e.dataset_id])
     }
     permissions = {did: {n.casefold() for n in cols} for did, cols in visible.items()}
+    sensitive_by_ds: dict[uuid.UUID, set[str]] = {did: set() for did in datasets}
+    dims_by_ds: dict[uuid.UUID, list[Dimension]] = {}
     dimensions = list(
         await session.scalars(
             select(Dimension).where(
@@ -776,12 +867,32 @@ async def hybrid_search(
         )
     )
     for dim in dimensions:
-        if dim.tenant_id == datasets[dim.dataset_id].tenant_id and (
-            dim.no_egress or dim.is_sensitive
-        ):
-            permissions[dim.dataset_id] -= (
-                extract_column_names(dim.column_expr) or permissions[dim.dataset_id]
-            )
+        if dim.tenant_id != datasets[dim.dataset_id].tenant_id:
+            continue
+        dims_by_ds.setdefault(dim.dataset_id, []).append(dim)
+        if dim.no_egress or dim.is_sensitive:
+            extracted = extract_column_names(dim.column_expr)
+            if extracted is None:
+                sensitive_by_ds[dim.dataset_id].update(field_names(datasets[dim.dataset_id]))
+                sensitive_by_ds[dim.dataset_id].update(_dim_identifiers(dim))
+                permissions[dim.dataset_id].clear()
+            else:
+                sensitive_by_ds[dim.dataset_id].update(extracted)
+                sensitive_by_ds[dim.dataset_id].update(_dim_identifiers(dim))
+                permissions[dim.dataset_id] -= extracted
+    physical_by_ds: dict[uuid.UUID, set[str]] = {}
+    complete_by_ds: dict[uuid.UUID, bool] = {}
+    denied_by_ds: dict[uuid.UUID, set[str]] = {}
+    dialect_by_ds: dict[uuid.UUID, str] = {}
+    for ds_id_k, ds_obj in datasets.items():
+        phys, comp = physical_inventory(catalog.get(ds_id_k))
+        physical_by_ds[ds_id_k] = phys
+        complete_by_ds[ds_id_k] = comp
+        denied_by_ds[ds_id_k] = (
+            phys | field_names(ds_obj) | restricted_by_ds.get(ds_id_k, set())
+        ) - permissions[ds_id_k]
+        src_obj = sources.get(ds_obj.datasource_id)
+        dialect_by_ds[ds_id_k] = normalize_dialect(src_obj.engine_type if src_obj else "postgres")
 
     def _src_no_egress(ds_obj: Dataset | None, src_id: uuid.UUID | None = None) -> bool:
         if ds_obj and ds_obj.id in catalog and catalog[ds_obj.id].no_egress:
@@ -862,20 +973,40 @@ async def hybrid_search(
                 continue
             dom = domains.get(ds.domain_id)
             no_eg = bool(_src_no_egress(ds) or ds.no_egress or (dom.no_egress if dom else False))
+            ds_allowed = permissions[ds.id]
+            ds_denied = denied_by_ds[ds.id]
+            ds_complete = complete_by_ds[ds.id]
+            safe_desc = "" if no_eg else safe_text(ds.description, ds_denied, ds_complete)
+            raw_time_col = (ds.default_time_column or "").strip()
+            safe_time_col = (
+                raw_time_col
+                if raw_time_col
+                and raw_time_col.casefold() in ds_allowed
+                and safe_text(raw_time_col, ds_denied, True)
+                else None
+            )
+            safe_ds_name = safe_text(ds.name, ds_denied, ds_complete) or ds.code
+            safe_col_terms = (
+                []
+                if no_eg
+                else _safe_column_terms(
+                    (ds.columns_json or [])[:60], ds_allowed, ds_denied, ds_complete
+                )
+            )
             hit = SemanticSearchHit(
                 entity_type="dataset",
                 id=ds.id,
                 domain_id=ds.domain_id,
                 dataset_id=ds.id,
                 code=ds.code,
-                name=ds.name,
+                name=safe_ds_name,
                 score=0.0,
                 match_source="pg_trgm" if (is_pg and has_trgm) else "trgm_fallback",
-                snippet=ds.description or ds.source_table,
+                snippet=safe_desc or ds.source_table,
                 no_egress=no_eg,
                 metadata={
                     "source_table": ds.source_table,
-                    "default_time_column": ds.default_time_column,
+                    "default_time_column": safe_time_col,
                     "datasource_id": str(ds.datasource_id),
                     "match_reason": "none",
                     "matched_terms": [],
@@ -883,11 +1014,11 @@ async def hybrid_search(
             )
             extras = [
                 ds.code,
-                ds.description,
+                safe_desc,
                 ds.source_table,
-                *column_terms(ds.columns_json or [], visible[ds.id])[:60],
+                *safe_col_terms,
             ]
-            records.append((hit, ds.name, extras, ds.embedding))
+            records.append((hit, safe_ds_name, extras, ds.embedding))
             eligible_ids_by_type.setdefault("dataset", set()).add(ds.id)
 
     if "metric" in entity_types:
@@ -902,15 +1033,27 @@ async def hybrid_search(
             m_ds = datasets.get(m.dataset_id)
             if m_ds is None or not _allowed_dataset(m_ds):
                 continue
-            if not metric_key(m, permissions[m_ds.id]):
+            complete = complete_by_ds[m_ds.id]
+            denied = denied_by_ds[m_ds.id]
+            canonical_expr = metric_key(
+                m,
+                permissions[m_ds.id],
+                denied=denied,
+                dialect=dialect_by_ds[m_ds.id],
+            )
+            if not canonical_expr:
                 continue
-            physical, complete = physical_inventory(catalog.get(m_ds.id))
-            denied = (physical | field_names(m_ds)) - permissions[m_ds.id]
             desc = safe_text(m.description, denied, complete)
-            extras = [m.code, desc, m.expression_sql, *(m.synonyms_json or [])]
+            safe_syns = [
+                s for raw in (m.synonyms_json or []) if (s := safe_text(str(raw), denied, complete))
+            ]
             m_meta = m.metadata_json or {}
-            if isinstance(m_meta.get("aliases"), list):
-                extras.extend(str(a) for a in m_meta["aliases"])
+            safe_aliases = (
+                [a for raw in m_meta["aliases"] if (a := safe_text(str(raw), denied, complete))]
+                if isinstance(m_meta.get("aliases"), list)
+                else []
+            )
+            safe_m_name = safe_text(m.name, denied, complete) or "业务指标"
             dom = domains.get(m_ds.domain_id)
             no_eg = bool(
                 _src_no_egress(m_ds)
@@ -918,28 +1061,36 @@ async def hybrid_search(
                 or m_ds.no_egress
                 or (dom.no_egress if dom else False)
             )
+            safe_expr = None if no_eg else ("" if m.compute_mode == "python" else canonical_expr)
+            extras = [
+                m.code,
+                "" if no_eg else desc,
+                safe_expr or "",
+                *safe_syns,
+                *safe_aliases,
+            ]
             hit = SemanticSearchHit(
                 entity_type="metric",
                 id=m.id,
                 domain_id=m_ds.domain_id,
                 dataset_id=m_ds.id,
                 code=m.code,
-                name=m.name,
+                name=safe_m_name,
                 score=0.0,
                 match_source="pg_trgm" if (is_pg and has_trgm) else "trgm_fallback",
-                snippet=("[防出网口径]" if no_eg else (desc or m.expression_sql)),
+                snippet=("[防出网口径]" if no_eg else (desc or safe_expr or "")),
                 no_egress=no_eg,
                 metadata={
                     "status": m.status,
                     "version": m.version,
                     "unit": m.unit,
-                    "expression_sql": None if no_eg else m.expression_sql,
+                    "expression_sql": safe_expr,
                     "compute_mode": m.compute_mode,
                     "match_reason": "none",
                     "matched_terms": [],
                 },
             )
-            records.append((hit, m.name, extras, m.embedding))
+            records.append((hit, safe_m_name, extras, m.embedding))
             eligible_ids_by_type.setdefault("metric", set()).add(m.id)
 
     if "dimension" in entity_types:
@@ -951,26 +1102,45 @@ async def hybrid_search(
             dim_ds = datasets.get(dim.dataset_id)
             if dim_ds is None or not _allowed_dataset(dim_ds):
                 continue
-            dim_restricted = restricted_by_ds.get(dim.dataset_id, set())
+            dim_allowed = permissions[dim.dataset_id]
+            dim_denied = denied_by_ds[dim.dataset_id]
+            dim_complete = complete_by_ds[dim.dataset_id]
             dim_cols = extract_column_names(dim.column_expr)
             col_restricted = bool(
-                dim_restricted and (dim_cols is None or dim_cols.intersection(dim_restricted))
+                dim_denied and (dim_cols is None or dim_cols.intersection(dim_denied))
             )
-            if grants is not None and (
-                not dim_cols or not dim_cols <= {c.casefold() for c in visible[dim.dataset_id]}
-            ):
+            if grants is not None and (not dim_cols or not dim_cols <= dim_allowed):
                 continue
             sensitive_dim = bool(dim.is_sensitive or dim.no_egress or col_restricted)
+            safe_dim_name = (
+                "[敏感维度]"
+                if sensitive_dim
+                else (safe_text(dim.name, dim_denied, dim_complete) or "业务维度")
+            )
+            safe_dim_desc = (
+                "" if sensitive_dim else safe_text(dim.description, dim_denied, dim_complete)
+            )
+            safe_dim_syns = [
+                s
+                for raw in (dim.synonyms_json or [])
+                if (not sensitive_dim or "=" not in str(raw))
+                and (s := safe_text(str(raw), dim_denied, dim_complete))
+            ]
+            safe_dim_enums = (
+                []
+                if sensitive_dim
+                else [
+                    v
+                    for raw in (dim.enum_values_json or [])
+                    if (v := safe_text(str(raw), dim_denied, dim_complete))
+                ]
+            )
             extras = [
                 dim.code,
-                dim.description,
+                safe_dim_desc,
                 "" if sensitive_dim else dim.column_expr,
-                *(
-                    [s for s in (dim.synonyms_json or []) if "=" not in str(s)]
-                    if sensitive_dim
-                    else (dim.synonyms_json or [])
-                ),
-                *([] if sensitive_dim else (dim.enum_values_json or [])),
+                *safe_dim_syns,
+                *safe_dim_enums,
             ]
             dom = domains.get(dim_ds.domain_id)
             no_eg = bool(
@@ -987,11 +1157,11 @@ async def hybrid_search(
                 domain_id=dim_ds.domain_id,
                 dataset_id=dim_ds.id,
                 code=dim.code,
-                name=dim.name,
+                name=safe_dim_name,
                 score=0.0,
                 match_source="pg_trgm" if (is_pg and has_trgm) else "trgm_fallback",
                 snippet=(
-                    "[敏感维度已脱敏]" if sensitive_dim else (dim.description or dim.column_expr)
+                    "[敏感维度已脱敏]" if sensitive_dim else (safe_dim_desc or dim.column_expr)
                 ),
                 no_egress=no_eg,
                 metadata={
@@ -1005,7 +1175,7 @@ async def hybrid_search(
                     "matched_terms": [],
                 },
             )
-            records.append((hit, dim.name, extras, None))
+            records.append((hit, safe_dim_name, extras, None))
             eligible_ids_by_type.setdefault("dimension", set()).add(dim.id)
 
     if "business_rule" in entity_types:
@@ -1020,15 +1190,46 @@ async def hybrid_search(
             if rule.dataset_id is not None:
                 if r_ds is None or not _allowed_dataset(r_ds):
                     continue
-            elif req.dataset_id is not None and (
-                req.dataset_id not in datasets or not _allowed_dataset(datasets[req.dataset_id])
-            ):
+                scope_ds_ids = [r_ds.id]
+            elif req.dataset_id is not None:
+                if req.dataset_id not in datasets or not _allowed_dataset(datasets[req.dataset_id]):
+                    continue
+                scope_ds_ids = [req.dataset_id]
+            else:
+                scope_ds_ids = [
+                    ds.id
+                    for ds in datasets.values()
+                    if ds.domain_id == rule.domain_id and ds.is_active
+                ]
+            if any(did in ambiguous for did in scope_ds_ids):
+                _bump_stat(local_filter_stats, "restricted_business_rule")
                 continue
-            extras = [
-                rule.code or "",
-                rule.rule_text,
-                rule.sql_expr or "",
-                *(rule.triggers_json or []),
+            r_denied: set[str] = set()
+            r_allowed: set[str] = set()
+            r_complete = True
+            for did in scope_ds_ids:
+                r_denied.update(denied_by_ds[did])
+                r_allowed.update(permissions[did])
+                r_complete = r_complete and complete_by_ds[did]
+            r_dialect = dialect_by_ds[r_ds.id] if r_ds else "postgres"
+            if not _rule_sql_allowed(
+                rule.sql_expr,
+                allowed_cf=r_allowed,
+                denied_cf=r_denied,
+                dialect=r_dialect,
+                require_all_in_allowed=r_ds is not None,
+            ):
+                _bump_stat(local_filter_stats, "restricted_business_rule")
+                continue
+            safe_title = safe_text(rule.title, r_denied, r_complete)
+            safe_rule_text = safe_text(rule.rule_text, r_denied, r_complete)
+            if not safe_title or (rule.rule_text and not safe_rule_text):
+                _bump_stat(local_filter_stats, "restricted_business_rule")
+                continue
+            safe_triggers = [
+                t
+                for raw in (rule.triggers_json or [])
+                if (t := safe_text(str(raw), r_denied, r_complete))
             ]
             dom = domains.get(rule.domain_id)
             no_eg = bool(
@@ -1036,27 +1237,33 @@ async def hybrid_search(
                 or (r_ds.no_egress if r_ds else False)
                 or (dom.no_egress if dom else False)
             )
+            extras = [
+                rule.code or "",
+                "" if no_eg else safe_rule_text,
+                "" if no_eg else (rule.sql_expr or ""),
+                *safe_triggers,
+            ]
             hit = SemanticSearchHit(
                 entity_type="business_rule",
                 id=rule.id,
                 domain_id=rule.domain_id,
                 dataset_id=rule.dataset_id,
                 code=rule.code,
-                name=rule.title,
+                name=safe_title,
                 score=0.0,
                 match_source="pg_trgm" if (is_pg and has_trgm) else "trgm_fallback",
-                snippet=rule.rule_text,
+                snippet=("[防出网规则]" if no_eg else safe_rule_text),
                 no_egress=no_eg,
                 metadata={
                     "rule_type": rule.rule_type,
                     "priority": rule.priority,
-                    "sql_expr": rule.sql_expr,
+                    "sql_expr": None if no_eg else rule.sql_expr,
                     "scope": "dataset" if rule.dataset_id else "domain",
                     "match_reason": "none",
                     "matched_terms": [],
                 },
             )
-            records.append((hit, rule.title, extras, None))
+            records.append((hit, safe_title, extras, None))
             eligible_ids_by_type.setdefault("business_rule", set()).add(rule.id)
 
     if "golden_sql" in entity_types:
@@ -1066,6 +1273,21 @@ async def hybrid_search(
         if not req.include_unverified:
             g_stmt = g_stmt.where(GoldenSQL.is_verified.is_(True))
         golden_rows = (await session.execute(g_stmt)).scalars().all()
+        metrics_by_ds_cache: dict[uuid.UUID, dict[str, Metric]] = {}
+        if golden_rows:
+            g_ds_ids = {g.dataset_id for g in golden_rows if g.dataset_id in datasets}
+            if g_ds_ids:
+                gm_rows = list(
+                    await session.scalars(
+                        select(Metric).where(
+                            Metric.dataset_id.in_(g_ds_ids),
+                            Metric.is_active.is_(True),
+                        )
+                    )
+                )
+                for gm in gm_rows:
+                    if gm.tenant_id == datasets[gm.dataset_id].tenant_id:
+                        metrics_by_ds_cache.setdefault(gm.dataset_id, {})[gm.code.casefold()] = gm
         for g in golden_rows:
             if not req.include_unverified and str(g.status or "verified").casefold() in (
                 _INELIGIBLE_GOLDEN_STATUSES
@@ -1075,11 +1297,75 @@ async def hybrid_search(
             g_ds = datasets.get(g.dataset_id)
             if g_ds is None or not _allowed_dataset(g_ds):
                 continue
+            g_denied = denied_by_ds[g_ds.id]
+            g_complete = complete_by_ds[g_ds.id]
+            g_allowed = permissions[g_ds.id]
+            g_sens = sensitive_by_ds[g_ds.id]
+            g_dialect = dialect_by_ds[g_ds.id]
+            g_question = safe_text(g.question, g_denied, g_complete)
+            if not g_question:
+                _bump_stat(local_filter_stats, "restricted_golden_sql")
+                continue
+            validated_sql: str | None = None
+            if (g.sql_text or "").strip():
+                validated_sql, _g_err = _validate_track2_golden(
+                    g,
+                    dataset=g_ds,
+                    dialect=g_dialect,
+                    restricted=g_denied,
+                    sensitive_cols=g_sens,
+                    require_verified=not req.include_unverified,
+                )
+                if validated_sql is None:
+                    _bump_stat(local_filter_stats, "invalid_golden_sql")
+                    continue
+            elif isinstance(g.spec_json, dict) and g.spec_json:
+                g_dims = dims_by_ds.get(g_ds.id, [])
+                g_metrics = {
+                    k: m
+                    for k, m in metrics_by_ds_cache.get(g_ds.id, {}).items()
+                    if metric_key(m, g_allowed, denied=g_denied, dialect=g_dialect)
+                }
+                validated_spec, _s_err = _validate_track1_golden(
+                    g,
+                    dataset=g_ds,
+                    metrics_by_code=g_metrics,
+                    dims_by_code={d.code.casefold(): d for d in g_dims},
+                    allowed_col_names=g_allowed,
+                    restricted=g_denied,
+                    sensitive_dim_keys=g_sens,
+                    protected_filter_keys={
+                        d.code.casefold()
+                        for d in g_dims
+                        if d.value_mode == "open_entity" or d.no_egress or d.is_sensitive
+                    },
+                    require_verified=not req.include_unverified,
+                )
+                if validated_spec is None:
+                    _bump_stat(local_filter_stats, "invalid_golden_sql")
+                    continue
+                validated_sql = ""
+            else:
+                _bump_stat(local_filter_stats, "invalid_golden_sql")
+                continue
+            safe_variants = [
+                v
+                for raw in (g.variants_json or [])
+                if (v := safe_text(str(raw), g_denied, g_complete))
+            ]
+            safe_tags = [
+                t for raw in (g.tags_json or []) if (t := safe_text(str(raw), g_denied, g_complete))
+            ]
+            safe_mcodes = [
+                mc
+                for raw in (g.metric_codes_json or [])
+                if (mc := safe_text(str(raw), g_denied, g_complete))
+            ]
             extras = [
                 g.code or "",
-                *(g.variants_json or []),
-                *(g.tags_json or []),
-                *(g.metric_codes_json or []),
+                *safe_variants,
+                *safe_tags,
+                *safe_mcodes,
             ]
             dom = domains.get(g_ds.domain_id)
             no_eg = bool(
@@ -1091,24 +1377,24 @@ async def hybrid_search(
                 domain_id=g_ds.domain_id,
                 dataset_id=g_ds.id,
                 code=g.code,
-                name=g.question,
+                name=g_question,
                 score=0.0,
                 match_source="pg_trgm" if (is_pg and has_trgm) else "trgm_fallback",
-                snippet=g.sql_text[:180],
+                snippet=("[防出网标准问答]" if no_eg else validated_sql[:180]),
                 no_egress=no_eg,
                 metadata={
                     "dialect": g.dialect,
                     "is_verified": g.is_verified,
                     "status": g.status,
                     "has_spec_json": isinstance(g.spec_json, dict) and bool(g.spec_json),
-                    "sql_text": g.sql_text,
-                    "metric_codes": list(g.metric_codes_json or []),
+                    "sql_text": None if no_eg else validated_sql,
+                    "metric_codes": safe_mcodes,
                     "hit_count": g.hit_count,
                     "match_reason": "none",
                     "matched_terms": [],
                 },
             )
-            records.append((hit, g.question, extras, g.embedding))
+            records.append((hit, g_question, extras, g.embedding))
             eligible_ids_by_type.setdefault("golden_sql", set()).add(g.id)
 
     if "table_catalog" in entity_types:
@@ -1154,28 +1440,72 @@ async def hybrid_search(
                 or (dom.no_egress if dom else False)
             )
             qualified = f"{ce.schema_name}.{ce.table_name}" if ce.schema_name else ce.table_name
-            col_extras = (
-                column_terms((ce.column_comments_json or [])[:60], visible[ce_ds.id])
-                if ce_ds and not no_eg
-                else []
-            )
+            if ce_ds is not None:
+                ce_phys, ce_complete = physical_inventory(ce)
+                tc_allowed = permissions[ce_ds.id]
+                tc_denied = denied_by_ds[ce_ds.id] | (ce_phys - tc_allowed)
+                tc_complete = complete_by_ds[ce_ds.id] and ce_complete
+                safe_tc_name = (
+                    safe_text(ce.display_name or ce.table_name, tc_denied, tc_complete)
+                    or ce.table_name
+                )
+                safe_tc_comment = (
+                    "" if no_eg else safe_text(ce.table_comment, tc_denied, tc_complete)
+                )
+                safe_tc_desc = (
+                    "" if no_eg else safe_text(ce.business_description, tc_denied, tc_complete)
+                )
+                safe_aliases = (
+                    []
+                    if no_eg
+                    else [
+                        a
+                        for raw in (ce.aliases_json or [])
+                        if (a := safe_text(str(raw), tc_denied, tc_complete))
+                    ]
+                )
+                safe_samples = (
+                    []
+                    if no_eg
+                    else [
+                        sq
+                        for raw in (ce.sample_questions_json or [])
+                        if (sq := safe_text(str(raw), tc_denied, tc_complete))
+                    ]
+                )
+                col_extras = (
+                    []
+                    if no_eg
+                    else _safe_column_terms(
+                        (ce.column_comments_json or [])[:60], tc_allowed, tc_denied, tc_complete
+                    )
+                )
+            else:
+                safe_tc_name = ce.table_name if no_eg else (ce.display_name or ce.table_name)
+                safe_tc_comment = "" if no_eg else ce.table_comment
+                safe_tc_desc = "" if no_eg else ce.business_description
+                safe_aliases = [] if no_eg else [str(a) for a in (ce.aliases_json or []) if a]
+                safe_samples = (
+                    [] if no_eg else [str(sq) for sq in (ce.sample_questions_json or []) if sq]
+                )
+                col_extras = []
             hit = SemanticSearchHit(
                 entity_type="table_catalog",
                 id=ce.id,
                 domain_id=ce.domain_id,
                 dataset_id=ce.dataset_id,
                 code=ce_ds.code if ce_ds else ce.table_name,
-                name=ce.display_name or ce.table_name,
+                name=safe_tc_name,
                 score=0.0,
                 match_source="pg_trgm" if (is_pg and has_trgm) else "trgm_fallback",
-                snippet=ce.business_description or ce.table_comment or qualified,
+                snippet=safe_tc_desc or safe_tc_comment or qualified,
                 no_egress=no_eg,
                 metadata={
                     "dataset_code": ce_ds.code if ce_ds else None,
                     "table_name": ce.table_name,
                     "schema_name": ce.schema_name,
                     "is_modeled": ce.is_modeled,
-                    "table_comment": ce.table_comment,
+                    "table_comment": safe_tc_comment,
                     "match_reason": "none",
                     "matched_terms": [],
                 },
@@ -1183,17 +1513,19 @@ async def hybrid_search(
             extras = [
                 ce.table_name,
                 qualified,
-                ce.table_comment,
-                ce.business_description,
-                *(str(a) for a in (ce.aliases_json or []) if a),
-                *(str(sq) for sq in (ce.sample_questions_json or []) if sq),
+                safe_tc_comment,
+                safe_tc_desc,
+                *safe_aliases,
+                *safe_samples,
                 *col_extras,
             ]
-            records.append((hit, ce.display_name or ce.table_name, extras, None))
+            records.append((hit, safe_tc_name, extras, None))
             eligible_ids_by_type.setdefault("table_catalog", set()).add(ce.id)
 
     for record, _, _, _ in records:
-        if record.dataset_id in catalog and catalog[record.dataset_id].no_egress:
+        if record.no_egress or (
+            record.dataset_id in catalog and catalog[record.dataset_id].no_egress
+        ):
             eligible_ids_by_type[record.entity_type].discard(record.id)
     total_eligible = sum(len(v) for v in eligible_ids_by_type.values())
     # Fail-closed: if ANY authorized candidate in a mixed scope forbids egress,
@@ -1416,7 +1748,9 @@ async def hybrid_search(
         if not is_pg or len(q_legacy) == 1536:
             vec_invoked = True
             for hit, _primary, _extras, legacy_vec in records:
-                if hit.dataset_id in catalog and catalog[hit.dataset_id].no_egress:
+                if hit.no_egress or (
+                    hit.dataset_id in catalog and catalog[hit.dataset_id].no_egress
+                ):
                     continue
                 if _has_vec(legacy_vec) and len(legacy_vec) == len(q_legacy):
                     sim = cosine_similarity(q_legacy, legacy_vec)
@@ -1528,8 +1862,8 @@ async def hybrid_search(
                 floors=eff_floors,
                 reliable_vector_threshold=eff_reliable_vec,
             )
-            for k, v in st.items():
-                fusion_agg[k] += v
+            for fk, fv in st.items():
+                fusion_agg[fk] += fv
             hits.extend(fused_type[:limit])
         hits.sort(
             key=lambda h: (

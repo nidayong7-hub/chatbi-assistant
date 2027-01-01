@@ -74,6 +74,7 @@ class PlannerContext:
     included: list[ContextDecisionItem] = field(default_factory=list)
     excluded: list[ContextDecisionItem] = field(default_factory=list)
     summary_counts: dict[str, dict[str, int]] = field(default_factory=dict)
+    inventory_complete: bool = True
 
     def to_trace_input(
         self, *, question_len: int, no_egress: bool, dlp_level: str
@@ -149,12 +150,14 @@ def _validate_track1_golden(
     restricted: set[str],
     sensitive_dim_keys: set[str],
     protected_filter_keys: set[str],
+    require_verified: bool = True,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Validate structured GoldenSQL spec_json strictly BEFORE Top-K slicing."""
-    if not getattr(g, "is_verified", False):
-        return None, "unverified"
-    if not _is_golden_status_eligible(g):
-        return None, "ineligible_status"
+    if require_verified:
+        if not getattr(g, "is_verified", False):
+            return None, "unverified"
+        if not _is_golden_status_eligible(g):
+            return None, "ineligible_status"
 
     ds_id = getattr(dataset, "id", None)
     g_ds_id = getattr(g, "dataset_id", None)
@@ -237,12 +240,14 @@ def _validate_track2_golden(
     dialect: str,
     restricted: set[str],
     sensitive_cols: set[str],
+    require_verified: bool = True,
 ) -> tuple[str | None, str | None]:
     """Strictly validate Track 2 golden SQL before slicing so arbitrary SQL is never injected."""
-    if not getattr(g, "is_verified", False):
-        return None, "unverified"
-    if not _is_golden_status_eligible(g):
-        return None, "ineligible_status"
+    if require_verified:
+        if not getattr(g, "is_verified", False):
+            return None, "unverified"
+        if not _is_golden_status_eligible(g):
+            return None, "ineligible_status"
 
     ds_id = getattr(dataset, "id", None)
     g_ds_id = getattr(g, "dataset_id", None)
@@ -478,8 +483,9 @@ def build_planner_context(
     # 2. Metrics (filter ineligible, rank relevant + certified, track column dependencies)
     metrics_by_code: dict[str, Metric] = {}
     metric_candidates: list[tuple[float, int, Metric, str]] = []
+    metric_denied = restricted | sensitive_dim_keys
     for m in metrics:
-        if not metric_key(m, allowed_col_names):
+        if not metric_key(m, allowed_col_names, denied=metric_denied, dialect=target_dialect):
             continue
         metrics_by_code[m.code.casefold()] = m
         if not m.is_active:
@@ -793,4 +799,5 @@ def build_planner_context(
         included=included_log,
         excluded=excluded_log,
         summary_counts=summary_counts,
+        inventory_complete=inventory_complete,
     )

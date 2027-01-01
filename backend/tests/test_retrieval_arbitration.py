@@ -22,6 +22,7 @@ from app.modules.nl2sql.table_catalog_retrieval import run_stage1_catalog_retrie
 from app.modules.nl2sql.table_selector import Arbitration, select_candidate_table
 from app.modules.query_guard import UserSecurityContext
 from app.modules.semantic.schemas import SemanticSearchHit
+from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from tests.access_helpers import grant_dataset_policy
@@ -1217,3 +1218,421 @@ async def test_complete_physical_inventory_and_legacy_truncation(
     )
     for text in ["历史自由文本", "旧的任务主表说明", "所属地市", "按登记地市归属", "late_secret"]:
         assert text not in output
+
+
+async def test_catalog_resync_preserves_manual_no_egress_across_all_branches(
+    db_session: AsyncSession,
+) -> None:
+    from app.db.models.semantic import SemanticEmbedding
+    from app.modules.datasources.connectors.base import ColumnMeta, TableMeta
+    from app.modules.semantic.catalog import sync_table_catalog
+    from app.modules.semantic.embeddings.indexer import load_embedding_documents
+
+    dom = Domain(code="resync_dom", name="重同步域", no_egress=False)
+    src = DataSource(
+        name="重同步库",
+        engine_type="postgresql",
+        credentials_encrypted="unused",
+        last_test_status="ok_readonly",
+        connection_meta_json={"no_egress": False},
+    )
+    db_session.add_all([dom, src])
+    await db_session.flush()
+    virtual_ds = Dataset(
+        domain_id=dom.id,
+        datasource_id=src.id,
+        code="vw_virtual",
+        name="虚拟视图数据集",
+        source_schema="public",
+        source_table="vw_virtual",
+        base_sql="SELECT city FROM public.raw_orders",
+        description="初始虚拟描述",
+        columns_json=[{"name": "city", "type": "text", "comment": "初始地市"}],
+        no_egress=False,
+    )
+    inherited_ds = Dataset(
+        domain_id=dom.id,
+        datasource_id=src.id,
+        code="inherited_tbl",
+        name="继承禁出网表",
+        source_schema="public",
+        source_table="inherited_tbl",
+        columns_json=[{"name": "city", "type": "text", "comment": "地市"}],
+        no_egress=True,
+    )
+    db_session.add_all([virtual_ds, inherited_ds])
+    await db_session.flush()
+
+    connector = _FakeConnector(
+        [
+            TableMeta(
+                schema_name="public",
+                table_name="raw_unmodeled",
+                table_type="table",
+                comment="初始未建模注释",
+                columns=[ColumnMeta(name="col_a", data_type="text", comment="初始列注释")],
+            ),
+            TableMeta(
+                schema_name="public",
+                table_name="inherited_tbl",
+                table_type="table",
+                comment="继承表注释",
+                columns=[ColumnMeta(name="city", data_type="text", comment="地市")],
+            ),
+        ]
+    )
+    await sync_table_catalog(
+        db_session,
+        connector_resolver=lambda _: connector,
+        tenant_id=dom.tenant_id,
+        datasource_id=src.id,
+    )
+    entries = {
+        e.table_name: e
+        for e in await db_session.scalars(
+            select(TableCatalogEntry).where(TableCatalogEntry.datasource_id == src.id)
+        )
+    }
+    raw_entry = entries["raw_unmodeled"]
+    vw_entry = entries["vw_virtual"]
+    inh_entry = entries["inherited_tbl"]
+    assert not raw_entry.no_egress and not vw_entry.no_egress and inh_entry.no_egress
+
+    # Manually flip no_egress=True on unmodeled physical table and base_sql virtual dataset.
+    raw_entry.no_egress = True
+    vw_entry.no_egress = True
+    # Seed fake ready embeddings to ensure resync clears them when manual no_egress is detected.
+    for ent in (raw_entry, vw_entry):
+        db_session.add(
+            SemanticEmbedding(
+                tenant_id=dom.tenant_id,
+                entity_type="table_catalog",
+                entity_id=ent.id,
+                domain_id=dom.id,
+                dataset_id=ent.dataset_id,
+                provider="local",
+                model_name="m",
+                model_version="v1",
+                dimension=2,
+                content_hash="h",
+                status="ready",
+                embedding=[0.1, 0.2],
+            )
+        )
+    await db_session.flush()
+
+    # Mutate metadata on all three entries and lift the inherited flag on inherited_ds.
+    connector._tables = [
+        TableMeta(
+            schema_name="public",
+            table_name="raw_unmodeled",
+            table_type="table",
+            comment="更新后未建模机密注释",
+            columns=[ColumnMeta(name="col_a", data_type="text", comment="更新后列注释")],
+        ),
+        TableMeta(
+            schema_name="public",
+            table_name="inherited_tbl",
+            table_type="table",
+            comment="已解除继承注释",
+            columns=[ColumnMeta(name="city", data_type="text", comment="地市")],
+        ),
+    ]
+    virtual_ds.description = "更新后虚拟视图敏感描述"
+    virtual_ds.columns_json = [{"name": "city", "type": "text", "comment": "更新后地市"}]
+    inherited_ds.no_egress = False
+    await db_session.flush()
+
+    await sync_table_catalog(
+        db_session,
+        connector_resolver=lambda _: connector,
+        tenant_id=dom.tenant_id,
+        datasource_id=src.id,
+    )
+    await db_session.refresh(raw_entry)
+    await db_session.refresh(vw_entry)
+    await db_session.refresh(inh_entry)
+
+    # Manual no_egress MUST stay True and scrub comments on both unmodeled and base_sql entries.
+    assert raw_entry.no_egress is True
+    assert raw_entry.table_comment == "" and "机密注释" not in raw_entry.display_name
+    assert vw_entry.no_egress is True
+    assert vw_entry.table_comment == ""
+    # Inherited-only entry lifts cleanly once upstream flag is disabled.
+    assert inh_entry.no_egress is False
+    assert inh_entry.table_comment == "已解除继承注释"
+
+    # Seeded vectors for manual no_egress entries MUST be invalidated/cleared.
+    embs = list(
+        await db_session.scalars(
+            select(SemanticEmbedding).where(
+                SemanticEmbedding.entity_id.in_([raw_entry.id, vw_entry.id])
+            )
+        )
+    )
+    assert len(embs) == 2 and all(e.status == "invalidated" and e.embedding is None for e in embs)
+
+    # External embedding document loader MUST block both manual no_egress entries.
+    docs = await load_embedding_documents(db_session, tenant_id=dom.tenant_id, for_external=True)
+    doc_by_id = {d.entity_id: d for d in docs}
+    assert doc_by_id[raw_entry.id].skip_reason == "no_egress_policy"
+    assert doc_by_id[vw_entry.id].skip_reason == "no_egress_policy"
+
+    # Resync a third time with a legacy row lacking provenance markers -> fail-closed preserved.
+    raw_entry.column_comments_json = []
+    vw_entry.column_comments_json = []
+    await db_session.flush()
+    await sync_table_catalog(
+        db_session,
+        connector_resolver=lambda _: connector,
+        tenant_id=dom.tenant_id,
+        datasource_id=src.id,
+    )
+    await db_session.refresh(raw_entry)
+    await db_session.refresh(vw_entry)
+    assert raw_entry.no_egress is True and vw_entry.no_egress is True
+
+
+async def test_expression_alias_sanitization_semantic_router_and_prompt_guards(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    catalog: dict[str, Any],
+    seeded_users: dict[str, Any],
+) -> None:
+    from app.modules.catalog_policy import metric_key
+    from app.modules.nl2sql.prompts import build_track1_spec_messages, build_track2_sql_messages
+    from tests.test_semantic import _login
+
+    ds = catalog["entity_task"]
+    ds.default_time_column = "secret_phone"
+    ds.description = "说明中包含 secret_phone"
+    entry = await entry_for(db_session, ds)
+    entry.table_comment = "跨列注释提及 secret_phone 情报"
+    entry.business_description = "包含 secret_phone 的台账"
+    entry.column_comments_json = [
+        {"name": "", "_physical_columns": ["city", "secret_phone", "new_column"]},
+        {"name": "city", "comment": "关联 secret_phone 线索"},
+    ]
+
+    bad_alias_metric = Metric(
+        dataset_id=ds.id,
+        code="alias_leak",
+        name="任务口径",
+        status="certified",
+        expression_sql='COUNT(*) AS "secret_phone"',
+    )
+    bad_comment_metric = Metric(
+        dataset_id=ds.id,
+        code="comment_leak",
+        name="任务口径二",
+        status="certified",
+        expression_sql="(COUNT(*)) /* secret_phone */",
+    )
+    good_alias_metric = Metric(
+        dataset_id=ds.id,
+        code="clean_total",
+        name="合法任务量",
+        status="certified",
+        expression_sql="(COUNT(city)) AS raw_total_alias",
+        synonyms_json=["合法同义词", "包含secret_phone同义词"],
+    )
+    sens_dim = Dimension(
+        dataset_id=ds.id,
+        code="city_dim",
+        name="地市维度",
+        column_expr="city",
+        description="按 secret_phone 划分",
+        synonyms_json=["区域", "映射secret_phone"],
+    )
+    bad_rule = BusinessRule(
+        domain_id=ds.domain_id,
+        dataset_id=ds.id,
+        code="rule_bad",
+        title="规则",
+        rule_text="过滤 secret_phone 字段",
+        sql_expr="secret_phone IS NOT NULL",
+    )
+    bad_golden = GoldenSQL(
+        dataset_id=ds.id,
+        code="golden_bad",
+        question="任务查询泄露",
+        sql_text="SELECT secret_phone FROM public.entity_task",
+        is_verified=True,
+        status="verified",
+    )
+    good_golden = GoldenSQL(
+        dataset_id=ds.id,
+        code="golden_good",
+        question="合法任务查询",
+        sql_text="SELECT city FROM public.entity_task",
+        is_verified=True,
+        status="verified",
+    )
+    db_session.add_all(
+        [
+            bad_alias_metric,
+            bad_comment_metric,
+            good_alias_metric,
+            sens_dim,
+            bad_rule,
+            bad_golden,
+            good_golden,
+        ]
+    )
+    await db_session.commit()
+
+    # metric_key intercepts denied identifiers in Alias and outer comments, emits canonical SQL.
+    assert (
+        metric_key(bad_alias_metric, {"city"}, denied={"secret_phone"}, dialect="postgres") is None
+    )
+    assert (
+        metric_key(bad_comment_metric, {"city"}, denied={"secret_phone"}, dialect="postgres")
+        is None
+    )
+    assert (
+        metric_key(good_alias_metric, {"city"}, denied={"secret_phone"}, dialect="postgres")
+        == "COUNT(city)"
+    )
+
+    # semantic/router POST /api/v1/semantic/search sanitizes ALL 6 entity types.
+    tok = await _login(client, "admin", str(seeded_users["admin"]["password"]))
+    resp = await client.post(
+        "/api/v1/semantic/search",
+        headers={"Authorization": f"Bearer {tok}"},
+        json={
+            "query": "任务",
+            "domain_id": str(ds.domain_id),
+            "entity_types": [
+                "dataset",
+                "metric",
+                "dimension",
+                "business_rule",
+                "golden_sql",
+                "table_catalog",
+            ],
+            "top_k": 50,
+        },
+    )
+    assert resp.status_code == 200
+    body_text = resp.text
+    assert "secret_phone" not in body_text
+    assert "raw_total_alias" not in body_text
+    hits = resp.json()["hits"]
+    metric_hits = {h["code"]: h for h in hits if h["entity_type"] == "metric"}
+    assert "alias_leak" not in metric_hits and "comment_leak" not in metric_hits
+    assert metric_hits["clean_total"]["metadata"]["expression_sql"] == "COUNT(city)"
+    golden_codes = {h["code"] for h in hits if h["entity_type"] == "golden_sql"}
+    assert "golden_bad" not in golden_codes and "golden_good" in golden_codes
+    rule_codes = {h["code"] for h in hits if h["entity_type"] == "business_rule"}
+    assert "rule_bad" not in rule_codes
+    ds_hit = next(h for h in hits if h["entity_type"] == "dataset" and h["code"] == ds.code)
+    assert ds_hit["metadata"]["default_time_column"] is None
+
+    # table_catalog_retrieval entity coverage MUST NOT be polluted by cross-column comment.
+    st1 = await run_stage1_catalog_retrieval(
+        db_session,
+        question="今年情报数",
+        tenant_id=ds.tenant_id,
+        domain_obj=catalog["domain"],
+        allowed_domain_ids={ds.domain_id},
+        datasource_id=None,
+        allowed_datasource_ids={ds.datasource_id},
+        grants={ds.id: {"city"}},
+    )
+    task_row = next((c for c in st1.candidates if c.get("dataset_id") == str(ds.id)), None)
+    assert task_row is None or "情报" not in task_row.get("covered_terms", [])
+
+    # prompts.py NEVER emits restricted default_time_column, restricted synonyms, or raw alias SQL.
+    t1_msgs = build_track1_spec_messages(
+        question="合法任务量",
+        dataset=ds,
+        metrics=[bad_alias_metric, good_alias_metric],
+        dimensions=[sens_dim],
+        rules=[bad_rule],
+        golden_sqls=[bad_golden, good_golden],
+        restricted_columns={"secret_phone", "new_column"},
+        dialect="postgres",
+    )
+    t1_payload = json.loads(t1_msgs[1]["content"])
+    assert t1_payload["dataset"]["default_time_column"] is None
+    assert "secret_phone" not in t1_msgs[1]["content"]
+    assert t1_payload["metrics"][0]["synonyms"] == ["合法同义词"]
+    assert t1_payload["dimensions"][0]["synonyms"] == ["区域"]
+
+    t2_msgs = build_track2_sql_messages(
+        question="合法任务量",
+        table_comment=entry.table_comment,
+        dataset=ds,
+        dialect="postgres",
+        metrics=[bad_alias_metric, good_alias_metric],
+        dimensions=[sens_dim],
+        rules=[bad_rule],
+        golden_sqls=[bad_golden, good_golden],
+        restricted_columns={"secret_phone", "new_column"},
+    )
+    t2_payload = json.loads(t2_msgs[1]["content"])
+    assert "secret_phone" not in t2_msgs[1]["content"]
+    assert "raw_total_alias" not in t2_msgs[1]["content"]
+    assert t2_payload["metrics_ref"] == [
+        {"code": "clean_total", "name": "合法任务量", "expression": "COUNT(city)"}
+    ]
+
+
+async def test_real_retrieval_reaches_both_sides_of_conflict_margin(
+    db_session: AsyncSession,
+    catalog: dict[str, Any],
+    test_settings: Settings,
+) -> None:
+    """Reach both sides of the 0.10 conflict margin through real Stage-1 + bypass retrieval."""
+    case = catalog["entity_case"]
+    task = catalog["entity_task"]
+    # Near-match verified GoldenSQL has residual_terms=[] and whole_question=False,
+    # so real retrieval reaches the exact abs(stage1_score - strong_score) < margin gate.
+    db_session.add(
+        GoldenSQL(
+            dataset_id=case.id,
+            code="gs_near_margin",
+            question="今年任务总量",
+            sql_text="SELECT COUNT(*) FROM public.entity_case",
+            is_verified=True,
+            status="verified",
+        )
+    )
+    await db_session.flush()
+    cfg = test_settings.model_copy(update={"table_arbitration_conflict_margin": 0.10})
+    task_entry = await entry_for(db_session, task)
+
+    # Side 1: tight entity name match -> abs(stage1_score - 0.98) < 0.10 -> Level 4 clarification.
+    task_entry.display_name = "任务主表"
+    task_entry.table_comment = "任务主表"
+    await db_session.flush()
+    _, tr_tie, steps_tie, events_tie = await ask(db_session, cfg, catalog, "今年任务总量呢")
+    assert tr_tie.execution_status == "clarification_required"
+    assert steps_tie["table_selection"]["arbitration_level"] == 4
+    assert steps_tie["table_selection"]["arbitration_rule"] == "entity_asset_conflict"
+    assert any(e.event == "clarification" for e in events_tie)
+    tie_stage1 = next(
+        c
+        for c in steps_tie["retrieve"]["two_stage_retrieval"]["stage1_candidates"]
+        if c["dataset_id"] == str(task.id)
+    )
+    tie_strong = steps_tie["retrieve"]["two_stage_retrieval"]["strong_bypass"][0]["score"]
+    assert abs(tie_stage1["score"] - tie_strong) < 0.10
+
+    # Side 2: diluted display name -> abs(stage1_score - 0.98) >= 0.10 -> Level 2/3 win.
+    task_entry.display_name = "任务信息记录表"
+    task_entry.table_comment = "任务信息记录表"
+    task.name = "任务信息记录表"
+    await db_session.flush()
+    _, tr_win, steps_win, events_win = await ask(db_session, cfg, catalog, "今年任务总量呢")
+    assert tr_win.execution_status == "completed"
+    assert tr_win.dataset_id == task.id
+    assert steps_win["table_selection"]["arbitration_level"] in {2, 3}
+    assert not any(e.event == "clarification" for e in events_win)
+    win_stage1 = next(
+        c
+        for c in steps_win["retrieve"]["two_stage_retrieval"]["stage1_candidates"]
+        if c["dataset_id"] == str(task.id)
+    )
+    win_strong = steps_win["retrieve"]["two_stage_retrieval"]["strong_bypass"][0]["score"]
+    assert abs(win_stage1["score"] - win_strong) >= 0.10

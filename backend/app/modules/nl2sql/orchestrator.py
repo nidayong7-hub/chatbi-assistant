@@ -1883,6 +1883,41 @@ class NL2SQLOrchestrator:
             ):
                 bundle.no_egress = True
             if selected_metric:
+                refreshed_visible = {
+                    n.casefold()
+                    for n in permitted_columns(
+                        bundle.dataset, (grants or {}).get(bundle.dataset.id, set())
+                    )
+                }
+                for dim in bundle.dimensions:
+                    if dim.is_sensitive or dim.no_egress:
+                        refreshed_visible -= (
+                            extract_column_names(dim.column_expr) or refreshed_visible
+                        )
+                refreshed_metric = next(
+                    (
+                        m
+                        for m in bundle.metrics
+                        if m.id == selected_metric.id
+                        and m.dataset_id == bundle.dataset.id
+                        and m.is_active
+                        and m.status == "certified"
+                    ),
+                    None,
+                )
+                if (
+                    refreshed_metric is None
+                    or bundle.dataset.datasource_id not in allowed_ds_ids
+                    or not usable_metric(
+                        refreshed_metric,
+                        refreshed_visible,
+                        dialect=bundle.dialect,
+                    )
+                ):
+                    raise ForbiddenError("所选指标不可用，请重新选择。", code="METRIC_UNAVAILABLE")
+                selected_metric = refreshed_metric
+                if selected_metric.no_egress:
+                    bundle.no_egress = True
                 bundle.metrics = [selected_metric]
                 bundle.golden_sqls = []
             trace.dataset_id = bundle.dataset.id
@@ -2143,6 +2178,8 @@ class NL2SQLOrchestrator:
                         rules=bundle.business_rules,
                         golden_sqls=bundle.golden_sqls,
                         planner_context=t1_ctx,
+                        dialect=bundle.dialect,
+                        inventory_complete=inventory_complete,
                     )
                     try:
                         plan, gw_res = await call_llm(
@@ -2560,6 +2597,7 @@ class NL2SQLOrchestrator:
                     rules=bundle.business_rules,
                     golden_sqls=bundle.golden_sqls,
                     planner_context=t2_ctx,
+                    inventory_complete=inventory_complete,
                 )
                 t2_out, gw_res = await call_llm(
                     response_model=Track2SQLOutput,

@@ -14,6 +14,9 @@ from sqlglot import exp
 from app.core.errors import ForbiddenError
 from app.db.models.semantic import Dataset, Metric, TableCatalogEntry
 from app.modules.query_guard import UserSecurityContext
+from app.modules.query_guard.bindings import config_column_key, name_key
+from app.modules.query_guard.errors import QueryGuardError
+from app.modules.query_guard.rules import normalize_dialect
 
 
 def column_grants(user: UserSecurityContext) -> dict[uuid.UUID, set[str]]:
@@ -153,35 +156,91 @@ def valid_stars(node: exp.Expression) -> bool:
     )
 
 
-def metric_key(metric: Metric, allowed: set[str] | None) -> str | None:
-    """Return a canonical calculation only when every dependency is authorized."""
+def metric_key(
+    metric: Metric,
+    allowed: set[str] | None,
+    *,
+    denied: set[str] | None = None,
+    dialect: str | None = None,
+) -> str | None:
+    """Return a canonical calculation only when the full AST and dependencies are safe."""
+    denied_cf = {d.casefold() for d in (denied or set()) if d}
     if metric.compute_mode == "python":
         deps = python_dependencies(metric)
-        return "python:" + metric.code if deps and (allowed is None or deps <= allowed) else None
+        if not deps:
+            return None
+        if allowed is not None and not deps <= allowed:
+            return None
+        if denied_cf and deps & denied_cf:
+            return None
+        return "python:" + metric.code
+    raw_sql = metric.expression_sql or ""
+    if not raw_sql.strip():
+        return None
+    if denied_cf and not safe_text(raw_sql, denied_cf):
+        return None
+    norm_dialect = normalize_dialect(dialect) if dialect else None
     try:
-        parsed = sqlglot.parse(metric.expression_sql)
+        parsed = sqlglot.parse(raw_sql, read=norm_dialect)
         if len(parsed) != 1 or parsed[0] is None:
             return None
-        expr = parsed[0]
+        full_expr = parsed[0]
+        # Inspect the full AST (including outer Alias/Paren, all aliases, identifiers, comments)
+        # before stripping outer Alias/Paren solely for canonical equivalence output.
+        if any(n.comments for n in full_expr.walk()):
+            return None
+        if full_expr.find(
+            exp.Table, exp.Query, exp.DDL, exp.DML, exp.Command, exp.Placeholder, exp.Parameter
+        ) or not valid_stars(full_expr):
+            return None
+        allowed_keys: set[str] | None = None
+        if allowed is not None and norm_dialect:
+            allowed_keys = {
+                config_column_key(name, norm_dialect) for name in allowed if name.strip()
+            }
+        for col in full_expr.find_all(exp.Column):
+            if col.table or col.db or col.catalog:
+                return None
+            if allowed is not None:
+                if col.name.casefold() not in allowed:
+                    return None
+                if (
+                    norm_dialect
+                    and allowed_keys is not None
+                    and isinstance(col.this, exp.Identifier)
+                    and name_key(col.this, norm_dialect) not in allowed_keys
+                ):
+                    return None
+            if denied_cf and col.name.casefold() in denied_cf:
+                return None
+        if denied_cf:
+            for ident in full_expr.find_all(exp.Identifier):
+                if ident.name.casefold() in denied_cf or not safe_text(ident.name, denied_cf):
+                    return None
+            for alias_node in full_expr.find_all(exp.Alias):
+                alias_text = str(alias_node.alias or "")
+                if alias_text and not safe_text(alias_text, denied_cf):
+                    return None
+        expr = full_expr
         while isinstance(expr, (exp.Alias, exp.Paren)):
             expr = expr.this
-        if expr.find(
-            exp.Table, exp.Query, exp.DDL, exp.DML, exp.Command, exp.Placeholder
-        ) or not valid_stars(expr):
-            return None
-        if allowed is not None and any(
-            c.table or c.name.casefold() not in allowed for c in expr.find_all(exp.Column)
-        ):
-            return None
-        if any(n.comments for n in expr.walk()):
-            return None
-        return expr.sql(normalize=True, comments=False)
-    except (sqlglot.errors.SqlglotError, ValueError, TypeError):
+        return expr.sql(dialect=norm_dialect, normalize=True, comments=False)
+    except (sqlglot.errors.SqlglotError, QueryGuardError, ValueError, TypeError):
         return None
 
 
-def usable_metric(metric: Metric, allowed: set[str] | None) -> bool:
-    return bool(metric.is_active and metric.status == "certified" and metric_key(metric, allowed))
+def usable_metric(
+    metric: Metric,
+    allowed: set[str] | None,
+    *,
+    denied: set[str] | None = None,
+    dialect: str | None = None,
+) -> bool:
+    return bool(
+        metric.is_active
+        and metric.status == "certified"
+        and metric_key(metric, allowed, denied=denied, dialect=dialect)
+    )
 
 
 def python_dependencies(metric: Metric) -> set[str]:

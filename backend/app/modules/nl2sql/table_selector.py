@@ -665,20 +665,73 @@ def _evaluate_granularity(
 def metric_clarification(
     bundle: ResolvedDatasetBundle, metrics: tuple[Metric, Metric]
 ) -> ClarificationEvent:
+    import sqlglot
+    from sqlglot import exp
+
+    from app.modules.access.engine import extract_column_names
+    from app.modules.catalog_policy import authorized_names, safe_text
+    from app.modules.query_guard.rules import normalize_dialect
+
     ds = bundle.dataset
-    options = []
     physical, complete = physical_inventory(bundle.catalog_entry)
-    for index, metric in enumerate(metrics, 1):
-        identities = [
-            metric.code,
-            ds.code,
-            ds.source_table,
-            ds.source_schema or "",
-            *field_names(ds),
-            *physical,
-        ]
-        label = business_label(metric.name, *identities, fallback="业务指标")
-        key = metric_key(metric, None) or ""
+    cls_denied = {r.column_name.casefold() for r in bundle.cls_rules if r.action != "allow"}
+    sensitive_cols: set[str] = set()
+    for dim in bundle.dimensions:
+        if dim.is_active and (dim.is_sensitive or dim.no_egress):
+            sensitive_cols.update(extract_column_names(dim.column_expr) or field_names(ds))
+    ds_fields = field_names(ds)
+    allowed = authorized_names(ds, cls_denied | sensitive_cols)
+    denied = (physical | ds_fields | cls_denied | sensitive_cols) - allowed
+    norm_dialect = normalize_dialect(bundle.dialect)
+    identities = [
+        *(m.code for m in metrics),
+        ds.code,
+        ds.source_table,
+        ds.source_schema or "",
+        *ds_fields,
+        *physical,
+        *denied,
+    ]
+
+    # Safe Chinese business labels for authorized columns (never raw column identifiers).
+    col_labels: dict[str, str] = {}
+    if complete and not bundle.no_egress:
+        for dim in bundle.dimensions:
+            if not dim.is_active or dim.is_sensitive or dim.no_egress:
+                continue
+            d_cols = extract_column_names(dim.column_expr)
+            if d_cols and len(d_cols) == 1:
+                col_cf = next(iter(d_cols))
+                if col_cf in allowed:
+                    lbl = business_label(
+                        safe_text(dim.name, denied, complete), *identities, fallback=""
+                    )
+                    if lbl:
+                        col_labels[col_cf] = lbl
+        for col in ds.columns_json or []:
+            if not isinstance(col, dict):
+                continue
+            cname = str(col.get("name") or "").strip().casefold()
+            if cname not in allowed or cname in col_labels:
+                continue
+            if str(col.get("role") or "").strip().casefold() in {
+                "pii",
+                "secret",
+                "credential",
+                "sensitive",
+            }:
+                continue
+            raw_comment = str(col.get("comment") or col.get("description") or "").strip()
+            lbl = business_label(safe_text(raw_comment, denied, complete), *identities, fallback="")
+            if lbl:
+                col_labels[cname] = lbl
+
+    parsed_info: list[dict[str, Any]] = []
+    for metric in metrics:
+        label = business_label(
+            safe_text(metric.name, denied, complete), *identities, fallback="业务指标"
+        )
+        key = metric_key(metric, allowed, denied=denied, dialect=norm_dialect) or ""
         aggregate = next(
             (
                 desc
@@ -695,14 +748,112 @@ def metric_clarification(
             ),
             "认证口径",
         )
-        # Accept only a standalone business phrase, never SQL, identifiers or mixed text.
-        if complete and not (bundle.no_egress or metric.no_egress):
-            phrase = business_label(metric.description or "", *identities, fallback="")
-            if phrase and phrase != label:
-                aggregate = f"{phrase}，{aggregate}"
+        can_show_text = complete and not (bundle.no_egress or metric.no_egress)
+        desc_phrase = (
+            business_label(
+                safe_text(metric.description or "", denied, complete), *identities, fallback=""
+            )
+            if can_show_text
+            else ""
+        )
+        if desc_phrase == label:
+            desc_phrase = ""
+        m_meta = metric.metadata_json or {}
+        biz_def = (
+            business_label(
+                safe_text(str(m_meta.get("biz_def") or ""), denied, complete),
+                *identities,
+                fallback="",
+            )
+            if can_show_text
+            else ""
+        )
+        if biz_def == label:
+            biz_def = ""
+        syn_phrases: list[str] = []
+        if can_show_text:
+            for raw in [*(metric.synonyms_json or []), *(m_meta.get("aliases") or [])]:
+                p = business_label(safe_text(str(raw), denied, complete), *identities, fallback="")
+                if p and p != label and p not in syn_phrases:
+                    syn_phrases.append(p)
+        cols: set[str] = set()
+        has_cond = False
+        has_ratio = False
+        if key and metric.compute_mode != "python":
+            try:
+                node = sqlglot.parse_one(key, read=norm_dialect)
+                cols = {
+                    c.name.casefold()
+                    for c in node.find_all(exp.Column)
+                    if c.name.casefold() in allowed
+                }
+                has_cond = bool(node.find(exp.Filter, exp.Case, exp.If))
+                has_ratio = bool(node.find(exp.Div))
+            except (sqlglot.errors.SqlglotError, ValueError, TypeError):
+                pass
+        raw_unit = (metric.unit or "").strip()
+        unit_label = (
+            raw_unit
+            if raw_unit
+            and re.fullmatch(r"[\u4e00-\u9fff%‰]{1,8}", raw_unit)
+            and not any(i and i in raw_unit for i in identities)
+            else ""
+        )
+        raw_ver = (metric.version or "").strip()
+        ver_label = raw_ver if re.fullmatch(r"v?\d+(?:\.\d+)*", raw_ver, re.I) else ""
+        parsed_info.append(
+            {
+                "metric": metric,
+                "label": label,
+                "aggregate": aggregate,
+                "desc": desc_phrase,
+                "biz_def": biz_def,
+                "syns": syn_phrases,
+                "cols": cols,
+                "has_cond": has_cond,
+                "has_ratio": has_ratio,
+                "unit": unit_label,
+                "version": ver_label,
+            }
+        )
+
+    same_agg_no_desc = parsed_info[0]["aggregate"] == parsed_info[1]["aggregate"] and (
+        not parsed_info[0]["desc"]
+        or not parsed_info[1]["desc"]
+        or parsed_info[0]["desc"] == parsed_info[1]["desc"]
+    )
+    options = []
+    for idx, info in enumerate(parsed_info):
+        other = parsed_info[1 - idx]
+        parts: list[str] = []
+        if info["desc"] and info["desc"] != other["desc"]:
+            parts.append(info["desc"])
+        elif same_agg_no_desc:
+            if info["biz_def"] and info["biz_def"] != other["biz_def"]:
+                parts.append(info["biz_def"])
+            unique_syns = [s for s in info["syns"] if s not in other["syns"]]
+            if not parts and unique_syns:
+                parts.append(unique_syns[0])
+            if not (bundle.no_egress or info["metric"].no_egress):
+                unique_cols = sorted(
+                    col_labels[c] for c in (info["cols"] - other["cols"]) if c in col_labels
+                )
+                if unique_cols:
+                    parts.append(f"按{unique_cols[0]}")
+            if info["has_cond"] != other["has_cond"]:
+                parts.append("含条件筛选" if info["has_cond"] else "无条件筛选")
+            if info["has_ratio"] != other["has_ratio"]:
+                parts.append("含比率计算" if info["has_ratio"] else "基础聚合")
+            if info["unit"] and info["unit"] != other["unit"]:
+                parts.append(f"单位{info['unit']}")
+            if not parts and info["version"] and info["version"] != other["version"]:
+                parts.append(f"版本{info['version']}")
+        parts.append(info["aggregate"])
+        parts.append(f"口径{idx + 1}")
+        metric = info["metric"]
         options.append(
             ClarificationOption(
-                label=f"{label}（{aggregate}，口径{index}）",
+                label=f"{info['label']}（{'，'.join(parts)}）",
                 value=str(metric.id),
                 metric_id=str(metric.id),
             )

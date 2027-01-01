@@ -1792,8 +1792,8 @@ async def test_cold_start_two_stage_clarification_and_guard(
     assert len(options) == 5 and not provider.recorded_requests
     assert connector.reads == [(False, None)]
     choice = options[0]
-    assert (
-        choice["datasource_id"] == str(source.id) and choice["anchored_table"] == "dws_sales_orders"
+    assert choice["datasource_id"] == str(source.id) and choice["anchored_table"] == str(
+        uuid.uuid5(source.id, "dws_sales_orders")
     )
     result = await _wave1_ask(
         orch,
@@ -2080,3 +2080,195 @@ async def test_explicit_raw_source_scopes_semantic_retrieval_over_sse(
     assert not any(e["event"] == "result" for e in events)
     assert events[-1]["data"]["status"] != "completed"
     assert not provider.recorded_requests
+
+
+async def test_same_name_metric_uuid_binds_compiler(
+    db_session: AsyncSession,
+    test_settings: Settings,
+    seeded_users: dict[str, Any],
+    client: AsyncClient,
+    test_app: FastAPI,
+) -> None:
+    data = await _seed_sales_semantic(
+        db_session, test_settings, sales_domain_id=seeded_users["viewer"]["domain_id"]
+    )
+    ds = data["dataset"]
+    metrics = [
+        Metric(dataset_id=ds.id, name="订单统计", code=code, status="certified", expression_sql=sql)
+        for code, sql in [("row_total", "COUNT(*)"), ("region_total", "COUNT(DISTINCT region)")]
+    ]
+    metrics[0].description = "全部有效订单"
+    metrics[1].description = "按region去重"
+    db_session.add_all(metrics)
+    await db_session.commit()
+    conn = _InMemorySQLiteConnector(_build_sales_sqlite())
+    # The planner deliberately emits the first metric even when the second was chosen.
+    orch, provider = _wave1_pipeline(
+        db_session,
+        test_settings,
+        conn,
+        [{"dataset": ds.code, "metrics": ["row_total"]} for _ in range(2)],
+    )
+    test_app.dependency_overrides[get_nl2sql_orchestrator] = lambda: orch
+    token = await _login(client, "admin", "AdminPass!2026")
+
+    async def send(**extra: Any) -> list[dict[str, Any]]:
+        resp = await client.post(
+            "/api/v1/chat/ask",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"question": "订单统计", "domain": "sales", **extra},
+        )
+        assert resp.status_code == 200
+        return _parse_sse(resp.text)
+
+    events = await send()
+    opts = next(e["data"]["options"] for e in events if e["event"] == "clarification")
+    assert {o["value"] for o in opts} == {str(m.id) for m in metrics}
+    assert all(o["value"] == o["metric_id"] for o in opts)
+    labels = " ".join(o["label"] for o in opts)
+    assert "记录总数" in labels and "去重计数" in labels and "city" not in labels
+    assert "全部有效订单" in labels and "region" not in labels
+    repeated = await send(clarification_selected=True)
+    assert any(e["event"] == "clarification" for e in repeated)
+    assert not provider.recorded_requests
+    for metric, expected in zip(metrics, [4, 2], strict=True):
+        events = await send(selected_metric_id=str(metric.id), clarification_selected=True)
+        result = next(e["data"] for e in events if e["event"] == "result")
+        assert result["rows"] == [[expected]]
+        assert ("DISTINCT" in conn.executed_sqls[-1].upper()) == (expected == 2)
+    # Revoke only the chosen dependency after the card was issued.
+    await grant_dataset_policy(
+        db_session,
+        tenant_id=ds.tenant_id,
+        role_name="admin",
+        dataset=ds,
+        mode="all_rows",
+        column_overrides={"region": "deny", "customer_phone": "mask_partial"},
+    )
+    await db_session.commit()
+    revoked = await send(selected_metric_id=str(metrics[1].id), clarification_selected=True)
+    assert revoked[-1]["data"]["status"] == "failed"
+    metrics[1].expression_sql = "COUNT(customer_phone)"
+    await db_session.commit()
+    for bad_id in [metrics[1].id, uuid.uuid4()]:
+        events = await send(selected_metric_id=str(bad_id), clarification_selected=True)
+        assert events[-1]["data"]["status"] == "failed"
+    assert len(conn.executed_sqls) == len(provider.recorded_requests) == 2
+
+
+async def test_multi_turn_metric_then_entity_clarification_keeps_formula(
+    db_session: AsyncSession,
+    test_settings: Settings,
+    seeded_users: dict[str, Any],
+    client: AsyncClient,
+    test_app: FastAPI,
+) -> None:
+    from app.db.models.semantic import DimensionValueEntry
+
+    data = await _seed_sales_semantic(
+        db_session, test_settings, sales_domain_id=seeded_users["viewer"]["domain_id"]
+    )
+    ds = data["dataset"]
+    # Open_entity dimension with two ambiguous entries so align_planned triggers.
+    prod_dim = Dimension(
+        dataset_id=ds.id,
+        code="city_entity",
+        name="城市",
+        column_expr="region",
+        value_mode="open_entity",
+        multi_match_policy="exact",
+        ambiguity_policy="force_clarify",
+    )
+    # Use two same-aggregate metrics with NO description so safe business differentiation runs.
+    metrics = [
+        Metric(
+            dataset_id=ds.id,
+            name="区域订单量",
+            code="cnt_all",
+            status="certified",
+            description="",
+            expression_sql="COUNT(region)",
+            unit="单",
+        ),
+        Metric(
+            dataset_id=ds.id,
+            name="区域订单量",
+            code="cnt_cond",
+            status="certified",
+            description="",
+            expression_sql="COUNT(CASE WHEN region = 'East' THEN 1 END)",
+            unit="笔",
+        ),
+    ]
+    db_session.add(prod_dim)
+    db_session.add_all(metrics)
+    await db_session.flush()
+    db_session.add_all(
+        [
+            DimensionValueEntry(
+                dimension_id=prod_dim.id,
+                canonical_value="East",
+                normalized_value="east",
+                aliases_json=["华东"],
+            ),
+            DimensionValueEntry(
+                dimension_id=prod_dim.id,
+                canonical_value="North",
+                normalized_value="north",
+                aliases_json=["华东"],
+            ),
+        ]
+    )
+    await db_session.commit()
+    conn = _InMemorySQLiteConnector(_build_sales_sqlite())
+    # Planner always emits the first metric code; backend MUST lock to the selected metric UUID.
+    planned_spec = {
+        "dataset": ds.code,
+        "metrics": ["cnt_all"],
+        "filters": [{"field": "city_entity", "op": "eq", "value": "华东"}],
+    }
+    orch, provider = _wave1_pipeline(db_session, test_settings, conn, [planned_spec, planned_spec])
+    test_app.dependency_overrides[get_nl2sql_orchestrator] = lambda: orch
+    token = await _login(client, "admin", "AdminPass!2026")
+
+    async def send(**extra: Any) -> list[dict[str, Any]]:
+        resp = await client.post(
+            "/api/v1/chat/ask",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"question": "华东区域订单量", "domain": "sales", **extra},
+        )
+        assert resp.status_code == 200
+        return _parse_sse(resp.text)
+
+    # Turn 1: metric conflict card with safe business clues (same aggregate, no description).
+    t1 = await send()
+    m_card = next(e["data"] for e in t1 if e["event"] == "clarification")
+    labels = " ".join(o["label"] for o in m_card["options"])
+    assert "含条件筛选" in labels and "无条件筛选" in labels
+    assert "cnt_all" not in labels and "cnt_cond" not in labels and "dws_sales_orders" not in labels
+
+    # Turn 2: select second metric UUID -> hits entity clarification (binding option).
+    chosen_id = str(metrics[1].id)
+    t2 = await send(selected_metric_id=chosen_id, clarification_selected=True)
+    e_card = next(e["data"] for e in t2 if e["event"] == "clarification")
+    binding_opt = next(o for o in e_card["options"] if o.get("binding"))
+    assert binding_opt["binding"]["canonical_value"] in {"East", "North"}
+
+    # Turn 3: resend selected_metric_id + entity binding -> executes locked formula.
+    t3 = await send(
+        selected_metric_id=chosen_id,
+        clarification_selected=True,
+        bindings=[binding_opt["binding"]],
+    )
+    assert not any(e["event"] == "clarification" for e in t3)
+    assert t3[-1]["data"]["status"] == "completed"
+    assert "CASE" in conn.executed_sqls[-1].upper()
+    assert len(provider.recorded_requests) == 1
+    sent_payload = json.loads(provider.recorded_requests[0].messages[1]["content"])
+    assert [m["code"] for m in sent_payload["metrics"]] == ["cnt_cond"]
+
+    # Turn 4: new question without selected_metric_id triggers metric conflict again.
+    t4 = await send()
+    assert any(e["event"] == "clarification" for e in t4)
+    t4_opts = next(e["data"]["options"] for e in t4 if e["event"] == "clarification")
+    assert {o["metric_id"] for o in t4_opts} == {str(m.id) for m in metrics}

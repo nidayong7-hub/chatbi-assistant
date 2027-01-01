@@ -643,6 +643,16 @@ async def _seed_two_sales_datasets(db_session: AsyncSession) -> dict[str, Any]:
             g_unverified,
         ]
     )
+    from tests.access_helpers import grant_dataset_policy
+
+    for ds in (ds_orders, ds_refunds):
+        await grant_dataset_policy(
+            db_session,
+            tenant_id=ds.tenant_id,
+            role_name="admin",
+            dataset=ds,
+            column_overrides={"customer_phone": "deny"} if ds == ds_orders else {},
+        )
     await db_session.commit()
     return {
         "datasource": ds_src,

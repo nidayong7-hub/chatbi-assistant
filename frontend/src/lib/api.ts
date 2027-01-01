@@ -668,12 +668,21 @@ function parseChannelDiagnostics(raw: unknown): TraceSpanRetrievalChannel[] {
 
 function parseTwoStageSummary(raw: unknown): TraceSpanTwoStageSummary | null {
   if (!isRecord(raw)) return null;
+  const scoreOf = (value: unknown) =>
+    typeof value === "number" && Number.isFinite(value) ? value : undefined;
   const parseCandList = (arr: unknown): TraceSpanTwoStageCandidate[] =>
     (Array.isArray(arr) ? arr : []).filter(isRecord).map((it) => ({
+      datasetId: typeof it.dataset_id === "string" ? it.dataset_id : undefined,
       tableRef: String(it.table_ref ?? it.table_name ?? ""),
       displayName: String(it.display_name ?? it.table_name ?? ""),
       isModeled: Boolean(it.is_modeled),
       score: Number.isFinite(Number(it.score)) ? Number(it.score) : 0,
+      keywordScore: scoreOf(it.keyword_score),
+      fuzzyScore: scoreOf(it.fuzzy_score),
+      vectorScore: scoreOf(it.vector_score),
+      fusedScore: scoreOf(it.fused_score),
+      tableRole: typeof it.table_role === "string" ? it.table_role : undefined,
+      matchReason: typeof it.match_reason === "string" ? it.match_reason : undefined,
       coverageRatio: Number.isFinite(Number(it.coverage_ratio)) ? Number(it.coverage_ratio) : 0,
       coveredTerms: asStringArray(it.covered_terms),
       missingTerms: asStringArray(it.missing_terms),
@@ -682,6 +691,22 @@ function parseTwoStageSummary(raw: unknown): TraceSpanTwoStageSummary | null {
     }));
   return {
     catalogAvailable: Boolean(raw.catalog_available),
+    arbitrationLevel: scoreOf(raw.arbitration_level),
+    arbitrationRule: typeof raw.arbitration_rule === "string" ? raw.arbitration_rule : undefined,
+    arbitrationReason: typeof raw.arbitration_reason === "string" ? raw.arbitration_reason : undefined,
+    modeledFallbackStatus:
+      raw.modeled_fallback_status === "planned" || raw.modeled_fallback_status === "blocked" ||
+      raw.modeled_fallback_status === "submitted" || raw.modeled_fallback_status === "failed" ||
+      raw.modeled_fallback_status === "executed" ? raw.modeled_fallback_status : undefined,
+    modeledFallback: typeof raw.modeled_fallback === "boolean" ? raw.modeled_fallback : undefined,
+    strongBypass: Array.isArray(raw.strong_bypass)
+      ? raw.strong_bypass.filter(isRecord).map(h => ({
+          type: String(h.type ?? ""),
+          datasetId: typeof h.dataset_id === "string" ? h.dataset_id : undefined,
+          matchReason: String(h.match_reason ?? ""),
+          score: scoreOf(h.score),
+        }))
+      : undefined,
     coreTerms: asStringArray(raw.core_terms),
     preferredRoute: String(raw.preferred_route ?? "fallback"),
     scopedDatasetIds: Array.isArray(raw.scoped_dataset_ids)
@@ -920,6 +945,7 @@ function parseSelectionMeta(output: unknown): TraceSpanSelectionMeta | undefined
 
   return {
     branch: output.branch,
+    twoStageSummary: Array.isArray(output.stage1_candidates) || output.modeled_fallback_status ? parseTwoStageSummary(output) : null,
     selectedDataset: rawSel
       ? {
           id: rawSel.id ? String(rawSel.id) : undefined,
@@ -1636,6 +1662,7 @@ export const api = {
     datasetRef?: string | null;
     track?: "auto" | "track1_spec" | "track2_sql";
     clarificationSelected?: boolean;
+    selectedMetricId?: string;
     bindings?: DimensionBinding[];
     mockDimensions?: SemanticDimension[];
     simulateError?: boolean;
@@ -1697,6 +1724,7 @@ export const api = {
             dataset_ref: params.datasetRef ?? undefined,
             track: params.track ?? "auto",
             clarification_selected: Boolean(params.clarificationSelected),
+            selected_metric_id: params.selectedMetricId,
             bindings: params.bindings,
           } satisfies ChatAskRequest),
           signal: params.signal,

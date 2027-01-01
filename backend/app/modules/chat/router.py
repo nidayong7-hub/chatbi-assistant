@@ -306,6 +306,7 @@ async def _stream_ask_response(
             track_hint=track_hint,
             history=history,
             clarification_selected=payload.clarification_selected,
+            selected_metric_id=payload.selected_metric_id,
             bindings=payload.bindings,
             on_complete=_save_assistant,
         ):

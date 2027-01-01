@@ -33,6 +33,8 @@ try {
       files: [
         path.join(rootDir, "src", "components", "access", "console.tsx"),
         path.join(rootDir, "src", "components", "chat", "domain-gate.tsx"),
+        path.join(rootDir, "src", "components", "chat", "chat-workbench.tsx"),
+        path.join(rootDir, "src", "components", "shared", "langfuse-span-inspector.tsx"),
         path.join(rootDir, "src", "components", "semantic", "semantic-layer.tsx"),
         path.join(rootDir, "src", "lib", "api.ts"),
         path.join(rootDir, "src", "lib", "url-ask.ts"),
@@ -49,6 +51,7 @@ try {
   fs.writeFileSync(path.join(outDir, "components/access/access.css"), "");
   // Preserve source aliases and resolve project dependencies from the temporary build.
   fs.mkdirSync(path.join(outDir, "node_modules/@"), { recursive: true });
+  fs.symlinkSync(path.join(outDir, "app"), path.join(outDir, "node_modules/@/app"), "junction");
   fs.symlinkSync(path.join(outDir, "components"), path.join(outDir, "node_modules/@/components"), "junction");
   fs.symlinkSync(path.join(outDir, "lib"), path.join(outDir, "node_modules/@/lib"), "junction");
 

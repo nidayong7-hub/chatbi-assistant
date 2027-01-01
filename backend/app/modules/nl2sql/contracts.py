@@ -209,6 +209,7 @@ class Alternative(BaseModel):
 class ClarificationOption(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    metric_id: str | None = None
     binding: DimensionBinding | None = None
     anchored_table: str | None = None
     datasource_id: str | None = None

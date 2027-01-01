@@ -53,6 +53,94 @@ def _compute_sync_hash(payload: dict[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _read_no_egress_meta(entry: TableCatalogEntry | None) -> dict[str, bool] | None:
+    if entry is None:
+        return None
+    for item in entry.column_comments_json or []:
+        if isinstance(item, dict) and "_manual_no_egress" in item:
+            return {
+                "manual": bool(item.get("_manual_no_egress")),
+                "inherited": bool(item.get("_inherited_no_egress")),
+            }
+    return None
+
+
+def _resolve_no_egress(
+    existing: TableCatalogEntry | None,
+    *,
+    inherited_no_egress: bool,
+) -> tuple[bool, bool]:
+    """Return (effective_no_egress, manual_no_egress), never dropping manual restrictions."""
+    if existing is None:
+        return inherited_no_egress, False
+    meta = _read_no_egress_meta(existing)
+    if meta is None:
+        # Legacy entry without explicit provenance marker: fail closed on existing.no_egress.
+        manual = bool(existing.no_egress)
+    elif meta["manual"]:
+        manual = True
+    elif existing.no_egress and not meta["inherited"]:
+        # Operator directly enabled existing.no_egress after the previous sync.
+        manual = True
+    else:
+        manual = False
+    return bool(inherited_no_egress or manual), manual
+
+
+def _attach_no_egress_meta(
+    col_comments: list[dict[str, Any]],
+    *,
+    manual_no_egress: bool,
+    inherited_no_egress: bool,
+) -> list[dict[str, Any]]:
+    cleaned = [
+        c
+        for c in col_comments
+        if not (isinstance(c, dict) and ("_manual_no_egress" in c or "_inherited_no_egress" in c))
+    ]
+    cleaned.append(
+        {
+            "name": "",
+            "_manual_no_egress": bool(manual_no_egress),
+            "_inherited_no_egress": bool(inherited_no_egress),
+        }
+    )
+    return cleaned
+
+
+def _build_sync_payload(
+    *,
+    domain_id: uuid.UUID | None,
+    dataset_id: uuid.UUID | None,
+    table_type: str,
+    display_name: str,
+    table_comment: str,
+    column_comments: list[dict[str, Any]],
+    business_description: str,
+    aliases: list[str],
+    sample_questions: list[str],
+    is_modeled: bool,
+    no_egress: bool,
+    manual_no_egress: bool,
+    inherited_no_egress: bool,
+) -> dict[str, Any]:
+    return {
+        "domain_id": str(domain_id) if domain_id else None,
+        "dataset_id": str(dataset_id) if dataset_id else None,
+        "table_type": table_type,
+        "display_name": display_name,
+        "table_comment": table_comment,
+        "column_comments": column_comments,
+        "business_description": business_description,
+        "aliases": aliases,
+        "sample_questions": sample_questions,
+        "is_modeled": is_modeled,
+        "no_egress": bool(no_egress),
+        "manual_no_egress": bool(manual_no_egress),
+        "inherited_no_egress": bool(inherited_no_egress),
+    }
+
+
 def _sanitize_column_comments(
     *,
     physical_table: TableMeta | None,
@@ -61,8 +149,13 @@ def _sanitize_column_comments(
     no_egress: bool,
 ) -> list[dict[str, Any]]:
     """Build sanitized column metadata respecting CLS/PII roles and no_egress policy."""
+    inventory = (
+        [{"name": "", "_physical_columns": [c.name.strip() for c in physical_table.columns]}]
+        if dataset and physical_table and physical_table.columns
+        else []
+    )
     if no_egress:
-        return []
+        return inventory
 
     ds_col_map: dict[str, dict[str, Any]] = {}
     if dataset is not None:
@@ -76,12 +169,12 @@ def _sanitize_column_comments(
     result: list[dict[str, Any]] = []
     seen: set[str] = set()
     if physical_table is not None and physical_table.columns:
-        for pcol in physical_table.columns[:120]:
+        for pcol in physical_table.columns:
             cname = pcol.name.strip()
             if not cname:
                 continue
             ckey = cname.casefold()
-            if ckey in restricted_cols:
+            if ckey in restricted_cols or (dataset and ckey not in ds_col_map):
                 continue
             ds_col = ds_col_map.get(ckey, {})
             role = str(ds_col.get("role") or "").strip().lower()
@@ -100,7 +193,7 @@ def _sanitize_column_comments(
             seen.add(ckey)
 
     if dataset is not None:
-        for col in (dataset.columns_json or [])[:120]:
+        for col in dataset.columns_json or []:
             if not isinstance(col, dict):
                 continue
             cname = str(col.get("name") or "").strip()
@@ -117,7 +210,7 @@ def _sanitize_column_comments(
             result.append({"name": cname, "type": ctype, "comment": comment})
             seen.add(ckey)
 
-    return result
+    return result + inventory
 
 
 @dataclass
@@ -324,29 +417,41 @@ async def sync_table_catalog(
                 domain_id_val: uuid.UUID | None = matched_ds.domain_id
                 display_name = matched_ds.name
                 restricted = restricted_by_ds.get(matched_ds.id, set())
-                no_egress = bool(
+                inherited_no_egress = bool(
                     src_no_egress
                     or matched_ds.no_egress
                     or (dom_obj.no_egress if dom_obj is not None else False)
+                )
+                no_egress, manual_no_egress = _resolve_no_egress(
+                    existing, inherited_no_egress=inherited_no_egress
                 )
             else:
                 is_modeled = False
                 dataset_id_val = None
                 domain_id_val = inferred_domain_id
-                display_name = (table.comment or "").strip() or table_raw
                 restricted = set()
-                no_egress = bool(
+                inherited_no_egress = bool(
                     src_no_egress
                     or (inferred_domain.no_egress if inferred_domain is not None else False)
+                )
+                no_egress, manual_no_egress = _resolve_no_egress(
+                    existing, inherited_no_egress=inherited_no_egress
+                )
+                display_name = (
+                    table_raw if no_egress else ((table.comment or "").strip() or table_raw)
                 )
 
             seen_keys.add(entry_key)
             table_comment = "" if no_egress else (table.comment or "").strip()
-            col_comments = _sanitize_column_comments(
-                physical_table=table,
-                dataset=matched_ds if is_modeled else None,
-                restricted_cols=restricted,
-                no_egress=no_egress,
+            col_comments = _attach_no_egress_meta(
+                _sanitize_column_comments(
+                    physical_table=table,
+                    dataset=matched_ds if is_modeled else None,
+                    restricted_cols=restricted,
+                    no_egress=no_egress,
+                ),
+                manual_no_egress=manual_no_egress,
+                inherited_no_egress=inherited_no_egress,
             )
 
             # Preserve manual descriptions/aliases/sample_questions across re-syncs
@@ -356,19 +461,21 @@ async def sync_table_catalog(
                 list(existing.sample_questions_json or []) if existing is not None else []
             )
             sync_hash = _compute_sync_hash(
-                {
-                    "domain_id": str(domain_id_val) if domain_id_val else None,
-                    "dataset_id": str(dataset_id_val) if dataset_id_val else None,
-                    "table_type": table.table_type,
-                    "display_name": display_name,
-                    "table_comment": table_comment,
-                    "column_comments": col_comments,
-                    "business_description": manual_desc,
-                    "aliases": manual_aliases,
-                    "sample_questions": manual_samples,
-                    "is_modeled": is_modeled,
-                    "no_egress": no_egress,
-                }
+                _build_sync_payload(
+                    domain_id=domain_id_val,
+                    dataset_id=dataset_id_val,
+                    table_type=table.table_type,
+                    display_name=display_name,
+                    table_comment=table_comment,
+                    column_comments=col_comments,
+                    business_description=manual_desc,
+                    aliases=manual_aliases,
+                    sample_questions=manual_samples,
+                    is_modeled=is_modeled,
+                    no_egress=no_egress,
+                    manual_no_egress=manual_no_egress,
+                    inherited_no_egress=inherited_no_egress,
+                )
             )
 
             if existing is None:
@@ -425,12 +532,20 @@ async def sync_table_catalog(
                     existing.no_egress = no_egress
                     existing.sync_hash = sync_hash
                     existing.last_synced_at = now
-                    await mark_entity_stale(
-                        session,
-                        entity_type="table_catalog",
-                        entity_id=existing.id,
-                        tenant_id=source.tenant_id,
-                    )
+                    if no_egress:
+                        await invalidate_entity_embeddings(
+                            session,
+                            entity_type="table_catalog",
+                            entity_id=existing.id,
+                            tenant_id=source.tenant_id,
+                        )
+                    else:
+                        await mark_entity_stale(
+                            session,
+                            entity_type="table_catalog",
+                            entity_id=existing.id,
+                            tenant_id=source.tenant_id,
+                        )
 
         # Ensure active modeled datasets backed by base_sql (virtual view) stay cataloged
         for ds in datasets_for_src:
@@ -447,16 +562,23 @@ async def sync_table_catalog(
             entry_key = (schema_raw.casefold(), table_raw.casefold())
             seen_keys.add(entry_key)
             existing = existing_entries.get(entry_key)
-            no_egress = bool(
+            inherited_no_egress = bool(
                 src_no_egress
                 or ds.no_egress
                 or (dom_obj.no_egress if dom_obj is not None else False)
             )
-            col_comments = _sanitize_column_comments(
-                physical_table=None,
-                dataset=ds,
-                restricted_cols=restricted_by_ds.get(ds.id, set()),
-                no_egress=no_egress,
+            no_egress, manual_no_egress = _resolve_no_egress(
+                existing, inherited_no_egress=inherited_no_egress
+            )
+            col_comments = _attach_no_egress_meta(
+                _sanitize_column_comments(
+                    physical_table=None,
+                    dataset=ds,
+                    restricted_cols=restricted_by_ds.get(ds.id, set()),
+                    no_egress=no_egress,
+                ),
+                manual_no_egress=manual_no_egress,
+                inherited_no_egress=inherited_no_egress,
             )
             manual_desc = existing.business_description if existing is not None else ""
             manual_aliases = list(existing.aliases_json or []) if existing is not None else []
@@ -464,19 +586,21 @@ async def sync_table_catalog(
                 list(existing.sample_questions_json or []) if existing is not None else []
             )
             sync_hash = _compute_sync_hash(
-                {
-                    "domain_id": str(ds.domain_id),
-                    "dataset_id": str(ds.id),
-                    "table_type": "view",
-                    "display_name": ds.name,
-                    "table_comment": ds.description if not no_egress else "",
-                    "column_comments": col_comments,
-                    "business_description": manual_desc,
-                    "aliases": manual_aliases,
-                    "sample_questions": manual_samples,
-                    "is_modeled": True,
-                    "no_egress": no_egress,
-                }
+                _build_sync_payload(
+                    domain_id=ds.domain_id,
+                    dataset_id=ds.id,
+                    table_type="view",
+                    display_name=ds.name,
+                    table_comment=ds.description if not no_egress else "",
+                    column_comments=col_comments,
+                    business_description=manual_desc,
+                    aliases=manual_aliases,
+                    sample_questions=manual_samples,
+                    is_modeled=True,
+                    no_egress=no_egress,
+                    manual_no_egress=manual_no_egress,
+                    inherited_no_egress=inherited_no_egress,
+                )
             )
             if existing is None:
                 report.modeled_created += 1
@@ -510,6 +634,7 @@ async def sync_table_catalog(
                 if not dry_run:
                     existing.domain_id = ds.domain_id
                     existing.dataset_id = ds.id
+                    existing.table_type = "view"
                     existing.display_name = ds.name[:200]
                     existing.table_comment = ds.description if not no_egress else ""
                     existing.column_comments_json = col_comments
@@ -518,12 +643,20 @@ async def sync_table_catalog(
                     existing.no_egress = no_egress
                     existing.sync_hash = sync_hash
                     existing.last_synced_at = now
-                    await mark_entity_stale(
-                        session,
-                        entity_type="table_catalog",
-                        entity_id=existing.id,
-                        tenant_id=source.tenant_id,
-                    )
+                    if no_egress:
+                        await invalidate_entity_embeddings(
+                            session,
+                            entity_type="table_catalog",
+                            entity_id=existing.id,
+                            tenant_id=source.tenant_id,
+                        )
+                    else:
+                        await mark_entity_stale(
+                            session,
+                            entity_type="table_catalog",
+                            entity_id=existing.id,
+                            tenant_id=source.tenant_id,
+                        )
 
         # Deactivate entries whose physical tables were deleted or dropped
         if deactivate_missing:
@@ -679,20 +812,25 @@ async def import_table_catalog_descriptions(
             row.business_description = new_desc
             row.aliases_json = new_aliases
             row.sample_questions_json = new_samples
+            row_meta = _read_no_egress_meta(row)
+            row_manual = bool(row_meta["manual"]) if row_meta is not None else bool(row.no_egress)
+            row_inherited = bool(row_meta["inherited"]) if row_meta is not None else False
             row.sync_hash = _compute_sync_hash(
-                {
-                    "domain_id": str(row.domain_id) if row.domain_id else None,
-                    "dataset_id": str(row.dataset_id) if row.dataset_id else None,
-                    "table_type": row.table_type,
-                    "display_name": row.display_name,
-                    "table_comment": row.table_comment,
-                    "column_comments": list(row.column_comments_json or []),
-                    "business_description": row.business_description,
-                    "aliases": row.aliases_json,
-                    "sample_questions": row.sample_questions_json,
-                    "is_modeled": row.is_modeled,
-                    "no_egress": row.no_egress,
-                }
+                _build_sync_payload(
+                    domain_id=row.domain_id,
+                    dataset_id=row.dataset_id,
+                    table_type=row.table_type,
+                    display_name=row.display_name,
+                    table_comment=row.table_comment,
+                    column_comments=list(row.column_comments_json or []),
+                    business_description=row.business_description,
+                    aliases=row.aliases_json,
+                    sample_questions=row.sample_questions_json,
+                    is_modeled=row.is_modeled,
+                    no_egress=row.no_egress,
+                    manual_no_egress=row_manual,
+                    inherited_no_egress=row_inherited,
+                )
             )
             await mark_entity_stale(
                 session,

@@ -764,6 +764,13 @@ class ChatService:
             meta = msg.metadata_json or {}
             if msg.role != "assistant" or meta.get("access_stamp") != user_ctx.stamp:
                 raise ForbiddenError("历史权限已变化，请重新问数", code="STALE_RESULT")
+            try:
+                dataset_id = uuid.UUID(str(meta.get("dataset_id", "")))
+            except (ValueError, TypeError, AttributeError):
+                dataset_id = None
+            dataset_scope = (user_ctx.scopes or {}).get(dataset_id) if dataset_id else None
+            if not user_ctx.is_tenant_admin and not (dataset_scope or {}).get("can_export", False):
+                raise ForbiddenError("未授予此数据集的导出权限", code="OPERATION_FORBIDDEN")
             columns: list[str] = list(meta.get("columns") or [])
             rows: list[list[Any]] = list(meta.get("rows") or [])
             if not columns:

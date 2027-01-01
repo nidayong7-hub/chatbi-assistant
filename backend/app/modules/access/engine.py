@@ -11,7 +11,8 @@ Orthogonal 3-part model:
 
 Merge semantics across multiple data groups:
 - Functional tier: single identity (highest if legacy multiple built-ins exist)
-- Export toggle: OR across groups (``admin`` always permits ``results:export``)
+- Global export operation: OR across groups; dataset export: only groups covering that dataset
+  (``admin`` always permits ``results:export``)
 - Visible datasets: union across groups (``admin`` defaults to all active tenant datasets)
 - Row rules (same dataset): OR across granting groups
 - Column rules (same dataset): strictest wins (``deny`` > ``mask_partial`` > ``allow``);
@@ -563,6 +564,9 @@ def decision(
         row_mode = "empty"
         effective_groups = []
 
+    # Export is dataset-scoped: only a group that grants this dataset can grant its export.
+    dataset_can_export = has_admin_tier or any(grp.can_export for grp in covering_groups)
+
     # Strictest CLS merge across ALL granting entries (deny > mask_partial > allow).
     effective_columns: dict[str, str] = {}
     for col in ds_fields:
@@ -575,6 +579,7 @@ def decision(
         "row_mode": row_mode,
         "groups": effective_groups,
         "grants": grants,
+        "can_export": dataset_can_export,
         "columns": effective_columns,
         # Never force-deny unclassified columns; expose non-blocking drift via unreviewed_columns.
         "unclassified_columns": [],

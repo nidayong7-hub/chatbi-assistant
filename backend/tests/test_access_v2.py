@@ -7,11 +7,13 @@ from __future__ import annotations
 import uuid
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 import sqlalchemy as sa
 from alembic import command as alembic_command
 from alembic.config import Config as AlembicConfig
+from app.core.errors import ForbiddenError
 from app.core.security import hash_password
 from app.db.models import (
     DEFAULT_TENANT_ID,
@@ -43,6 +45,7 @@ from app.modules.access.models import (
     RowRule,
 )
 from app.modules.access.preview import simulate
+from app.modules.chat.service import ChatService
 from app.modules.nl2sql.policy_loader import ResolvedDatasetBundle
 from app.modules.query_guard.contracts import UserSecurityContext
 from app.modules.query_guard.guardrail import SqlGlotQueryGuardrail
@@ -147,7 +150,6 @@ def test_multi_group_merge_export_rows_and_strictest_cls() -> None:
     assert "semantic:manage" in caps
     assert "results:export" in caps
     assert "governance:manage" not in caps
-
     # 2. Sensitive glob matches home_address/phone without false-positive on address_type
     res_east = decision(
         ds,
@@ -204,6 +206,64 @@ def test_multi_group_merge_export_rows_and_strictest_cls() -> None:
     assert res_both["columns"]["secret"] == "deny"
     assert res_both["columns"]["home_address"] == "mask_partial"
     assert res_both["columns"]["amount"] == "allow"
+
+
+@pytest.mark.asyncio
+async def test_chat_export_denied_when_export_group_does_not_cover_message_dataset() -> None:
+    export_ds = _make_dataset(["amount"])
+    restricted_ds = _make_dataset(["amount"])
+    cfg = Config(
+        data_groups={
+            "export_group": DataGroup(
+                id="export_group",
+                name="可导出组",
+                can_export=True,
+                extra_datasets=[export_ds.id],
+            ),
+            "restricted_group": DataGroup(
+                id="restricted_group",
+                name="仅查看组",
+                can_export=False,
+                extra_datasets=[restricted_ds.id],
+            ),
+        }
+    )
+    member = MemberBinding(groups=["export_group", "restricted_group"])
+    export_scope = decision(export_ds, cfg, member, ["analyst"], has_admin_tier=False)
+    restricted_scope = decision(restricted_ds, cfg, member, ["analyst"], has_admin_tier=False)
+    assert export_scope["can_export"] is True
+    assert restricted_scope["can_export"] is False
+
+    ctx = UserSecurityContext(
+        user_id=uuid.uuid4(),
+        username="multi-group-user",
+        email="multi-group@example.test",
+        roles=["analyst"],
+        capabilities=["results:export"],
+        scopes={export_ds.id: export_scope, restricted_ds.id: restricted_scope},
+    )
+    msg = type(
+        "Message",
+        (),
+        {
+            "id": uuid.uuid4(),
+            "role": "assistant",
+            "metadata_json": {
+                "dataset_id": str(restricted_ds.id),
+                "access_stamp": ctx.stamp,
+                "columns": ["amount"],
+                "rows": [[42]],
+            },
+        },
+    )()
+    service = ChatService(repo=None, connector_resolver=lambda _ds: None)  # type: ignore[arg-type]
+    service.get_owned_message = AsyncMock(return_value=msg)  # type: ignore[method-assign]
+    service._audit_export = AsyncMock()  # type: ignore[method-assign]
+
+    with pytest.raises(ForbiddenError) as exc_info:
+        await service.export_message_result(msg.id, ctx)
+    assert exc_info.value.code == "OPERATION_FORBIDDEN"
+    service._audit_export.assert_awaited_once()
 
 
 def test_when_column_absent_allow_all_vs_deny_all_and_override() -> None:

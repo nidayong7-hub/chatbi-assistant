@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import BadRequestError, ForbiddenError, NotFoundError
 from app.db.models.datasources import DataSource
-from app.db.models.semantic import Dataset, Domain
+from app.db.models.semantic import Dataset, Domain, TableCatalogEntry
 from app.modules.datasources.connectors.base import (
     DataSourceConnector,
     TableMeta,
@@ -20,6 +20,7 @@ from app.modules.datasources.connectors.base import (
 from app.modules.datasources.service import can_access_datasource
 from app.modules.nl2sql.contracts import ClarificationEvent, ClarificationOption
 from app.modules.nl2sql.policy_loader import ResolvedDatasetBundle, ensure_datasource_ready
+from app.modules.nl2sql.table_catalog_retrieval import business_label
 from app.modules.query_guard import UserSecurityContext, normalize_dialect
 from app.modules.query_guard.rules import BLOCKED_SYSTEM_SCHEMAS
 from app.modules.semantic.retrieval import trigram_similarity
@@ -126,6 +127,21 @@ async def resolve_cold_start(
         (d.source_table.casefold(), (d.source_schema or "").strip().casefold())
         for d in registrations
     }
+    protected.update(
+        (e.table_name.casefold(), (e.schema_name or "").casefold())
+        for e in await session.scalars(
+            select(TableCatalogEntry).where(
+                TableCatalogEntry.tenant_id == tenant_id,
+                TableCatalogEntry.datasource_id == source.id,
+                TableCatalogEntry.is_active.is_(True),
+                TableCatalogEntry.no_egress.is_(True),
+            )
+        )
+    )
+
+    def opaque_ref(table: TableMeta) -> str:
+        return str(uuid.uuid5(source.id, _ref(table)))
+
     connector = connector_resolver(source)
     catalog = await connector.list_tables(include_columns=False)
     mark_ambiguous_names(catalog, ((t.schema_name, t.table_name) for t in catalog))
@@ -150,7 +166,11 @@ async def resolve_cold_start(
             continue
         if anchored_table:
             anchor = anchored_table.strip().casefold()
-            if anchor != _ref(table).casefold() and (anchor != name or table.ambiguous_bare_name):
+            if (
+                anchor != opaque_ref(table)
+                and anchor != _ref(table).casefold()
+                and (anchor != name or table.ambiguous_bare_name)
+            ):
                 continue
         if preferred_table_refs:
             pref_norm = {p.strip().casefold() for p in preferred_table_refs}
@@ -166,12 +186,13 @@ async def resolve_cold_start(
             question="请选择本次要查询的单张未认证库表。",
             options=[
                 ClarificationOption(
-                    label=f"{_ref(t)} {t.comment or ''}".strip()[:120],
-                    value=_ref(t),
-                    anchored_table=_ref(t),
+                    label=f"{index} · "
+                    + business_label(t.comment or "", t.table_name, fallback="未认证数据表"),
+                    value=opaque_ref(t),
+                    anchored_table=opaque_ref(t),
                     datasource_id=str(source.id),
                 )
-                for _, t in top
+                for index, (_, t) in enumerate(top, 1)
             ],
         )
     selected = top[0][1]

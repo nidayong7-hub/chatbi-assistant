@@ -13,7 +13,17 @@ from sqlglot import exp
 from sqlglot.errors import ParseError, TokenError
 
 from app.db.models.semantic import BusinessRule, Dataset, Dimension, GoldenSQL, Metric
+from app.modules.catalog_policy import (
+    authorized_names,
+    field_names,
+    metric_key,
+    python_dependencies,
+    safe_text,
+    valid_stars,
+)
 from app.modules.nl2sql.contracts import SemanticQuerySpec
+from app.modules.query_guard.columns import check_allowed_columns
+from app.modules.query_guard.errors import QueryGuardError
 from app.modules.query_guard.rules import (
     BLOCKED_SYSTEM_SCHEMAS,
     normalize_dialect,
@@ -64,6 +74,7 @@ class PlannerContext:
     included: list[ContextDecisionItem] = field(default_factory=list)
     excluded: list[ContextDecisionItem] = field(default_factory=list)
     summary_counts: dict[str, dict[str, int]] = field(default_factory=dict)
+    inventory_complete: bool = True
 
     def to_trace_input(
         self, *, question_len: int, no_egress: bool, dlp_level: str
@@ -101,25 +112,6 @@ def _extract_sql_columns(sql_expr: str | None, dialect: str) -> set[str]:
         return {m.casefold() for m in _IDENT_RE.findall(sql_expr)}
 
 
-def _extract_python_deps(metric: Metric) -> set[str]:
-    cfg = getattr(metric, "python_config", None)
-    if not isinstance(cfg, dict):
-        return set()
-    deps: set[str] = set()
-    for d in cfg.get("dependencies") or []:
-        if isinstance(d, str) and d.strip():
-            deps.add(d.strip().casefold())
-    pre_agg = cfg.get("pre_aggregate")
-    if isinstance(pre_agg, dict):
-        for k in pre_agg:
-            if isinstance(k, str) and k.strip():
-                deps.add(k.strip().casefold())
-    pre_filter = cfg.get("pre_filter")
-    if isinstance(pre_filter, str) and pre_filter.strip():
-        deps.update(m.casefold() for m in _IDENT_RE.findall(pre_filter))
-    return deps
-
-
 def _dim_identifiers(dim: Dimension) -> set[str]:
     ids = {dim.code.casefold()}
     col_expr = dim.column_expr or ""
@@ -134,17 +126,6 @@ def _dataset_aliases(dataset: Dataset) -> set[str]:
     schema = (getattr(dataset, "source_schema", None) or "").strip().casefold()
     if code:
         aliases.add(code)
-    if table:
-        aliases.add(table)
-    if schema and table:
-        aliases.add(f"{schema}.{table}")
-    return aliases
-
-
-def _physical_table_aliases(dataset: Dataset) -> set[str]:
-    aliases: set[str] = set()
-    table = (getattr(dataset, "source_table", None) or "").strip().casefold()
-    schema = (getattr(dataset, "source_schema", None) or "").strip().casefold()
     if table:
         aliases.add(table)
     if schema and table:
@@ -169,12 +150,14 @@ def _validate_track1_golden(
     restricted: set[str],
     sensitive_dim_keys: set[str],
     protected_filter_keys: set[str],
+    require_verified: bool = True,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Validate structured GoldenSQL spec_json strictly BEFORE Top-K slicing."""
-    if not getattr(g, "is_verified", False):
-        return None, "unverified"
-    if not _is_golden_status_eligible(g):
-        return None, "ineligible_status"
+    if require_verified:
+        if not getattr(g, "is_verified", False):
+            return None, "unverified"
+        if not _is_golden_status_eligible(g):
+            return None, "ineligible_status"
 
     ds_id = getattr(dataset, "id", None)
     g_ds_id = getattr(g, "dataset_id", None)
@@ -257,12 +240,14 @@ def _validate_track2_golden(
     dialect: str,
     restricted: set[str],
     sensitive_cols: set[str],
+    require_verified: bool = True,
 ) -> tuple[str | None, str | None]:
     """Strictly validate Track 2 golden SQL before slicing so arbitrary SQL is never injected."""
-    if not getattr(g, "is_verified", False):
-        return None, "unverified"
-    if not _is_golden_status_eligible(g):
-        return None, "ineligible_status"
+    if require_verified:
+        if not getattr(g, "is_verified", False):
+            return None, "unverified"
+        if not _is_golden_status_eligible(g):
+            return None, "ineligible_status"
 
     ds_id = getattr(dataset, "id", None)
     g_ds_id = getattr(g, "dataset_id", None)
@@ -273,6 +258,7 @@ def _validate_track2_golden(
     if not sql_text:
         return None, "empty_sql"
 
+    dialect = normalize_dialect(dialect)
     try:
         statements = sqlglot.parse(sql_text, read=dialect)
     except (ParseError, TokenError, ValueError):
@@ -289,34 +275,41 @@ def _validate_track2_golden(
         return None, "non_select_sql"
     if stmt.find(exp.Join) is not None:
         return None, "join_not_allowed"
-    if any(
-        isinstance(e, exp.Star) or (isinstance(e, exp.Column) and e.is_star)
-        for sel in stmt.find_all(exp.Select)
-        for e in sel.expressions
-    ):
+    if not valid_stars(stmt):
         return None, "wildcard_not_allowed"
-
-    # Check tables strictly match selected physical table and no system schemas
-    allowed_tables = _physical_table_aliases(dataset)
     tables = list(stmt.find_all(exp.Table))
-    if not tables:
+    if len(tables) != 1 or stmt.find(exp.Subquery, exp.CTE) or any(n.comments for n in stmt.walk()):
         return None, "table_mismatch"
-    for tbl in tables:
-        schema_name = (tbl.db or "").strip().casefold()
-        tbl_name = (tbl.name or "").strip().casefold()
-        if schema_name in BLOCKED_SYSTEM_SCHEMAS:
-            return None, "system_schema_blocked"
-        qual = f"{schema_name}.{tbl_name}" if schema_name else tbl_name
-        if allowed_tables and qual not in allowed_tables and tbl_name not in allowed_tables:
-            return None, "table_mismatch"
-
-    # Block restricted / sensitive / no_egress column references
-    forbidden_cols = restricted | sensitive_cols
-    if forbidden_cols:
-        for col in stmt.find_all(exp.Column):
-            if col.name and col.name.casefold() in forbidden_cols:
-                return None, "restricted_or_no_egress_field"
-
+    tbl = tables[0]
+    if (
+        not isinstance(tbl.this, exp.Identifier)
+        or tbl.catalog
+        or tbl.db.casefold() in BLOCKED_SYSTEM_SCHEMAS
+        or tbl.name != dataset.source_table
+        or tbl.db != (dataset.source_schema or "")
+        or (tbl.args.get("alias") and tbl.args["alias"].columns)
+    ):
+        return None, "table_mismatch"
+    allowed = authorized_names(dataset, restricted | sensitive_cols)
+    # Use the execution gateway's dialect-aware binding checks too. In PostgreSQL
+    # "CITY" is a different physical identifier from city.
+    try:
+        check_allowed_columns(stmt, sorted(allowed), dialect)
+    except (QueryGuardError, sqlglot.errors.SqlglotError, ValueError):
+        return None, "restricted_or_no_egress_field"
+    for col in stmt.find_all(exp.Column):
+        if (
+            col.catalog
+            or col.db
+            or (col.table and col.table != tbl.alias_or_name)
+            or col.name.casefold() not in allowed
+            or col.name == tbl.alias_or_name
+        ):
+            return None, "restricted_or_no_egress_field"
+    if stmt.find(exp.Placeholder, exp.Parameter) or not safe_text(
+        sql_text, restricted | sensitive_cols
+    ):
+        return None, "restricted_or_no_egress_field"
     return sql_text, None
 
 
@@ -360,6 +353,7 @@ def build_planner_context(
     golden_hits: list[SemanticSearchHit] | None = None,
     resolution_dim_codes: set[str] | None = None,
     dialect: str = "postgres",
+    inventory_complete: bool = True,
 ) -> PlannerContext:
     """Filter, rank, preserve dependencies, and validate context prior to prompt assembly."""
     target_dialect = normalize_dialect(dialect)
@@ -398,7 +392,8 @@ def build_planner_context(
         for col in (getattr(dataset, "columns_json", None) or [])
         if isinstance(col, dict) and col.get("name")
     ]
-    allowed_col_names = {c["name"].casefold() for c in raw_columns}
+    allowed_col_names = authorized_names(dataset, restricted)
+    restricted.update(field_names(dataset) - allowed_col_names)
 
     # Pre-index sensitive / no_egress / protected dimensions for rule & golden checks
     sensitive_dim_keys: set[str] = set()
@@ -418,10 +413,21 @@ def build_planner_context(
         ):
             protected_filter_keys.update(_dim_identifiers(d))
 
+    restricted.update(sensitive_dim_keys & field_names(dataset))
+    allowed_col_names -= sensitive_dim_keys
+    for raw_col in raw_columns:
+        raw_col["comment"] = safe_text(
+            raw_col["comment"], restricted | sensitive_dim_keys, inventory_complete
+        )
+
     # 1. Business rules (scope to dataset, always keep mandatory rules)
     selected_rules: list[BusinessRule] = []
     rule_dep_cols: set[str] = set()
     for r in rules:
+        if not safe_text(
+            f"{r.title} {r.rule_text}", restricted | sensitive_dim_keys, inventory_complete
+        ):
+            continue
         r_code = str(getattr(r, "code", None) or r.title)[:48]
         if not r.is_active:
             excluded_log.append(
@@ -477,7 +483,10 @@ def build_planner_context(
     # 2. Metrics (filter ineligible, rank relevant + certified, track column dependencies)
     metrics_by_code: dict[str, Metric] = {}
     metric_candidates: list[tuple[float, int, Metric, str]] = []
+    metric_denied = restricted | sensitive_dim_keys
     for m in metrics:
+        if not metric_key(m, allowed_col_names, denied=metric_denied, dialect=target_dialect):
+            continue
         metrics_by_code[m.code.casefold()] = m
         if not m.is_active:
             excluded_log.append(ContextDecisionItem("metric", m.code, m.name, False, "inactive"))
@@ -533,7 +542,7 @@ def build_planner_context(
             if score > 0:
                 active_metric_codes.add(m.code.casefold())
             metric_dep_cols.update(_extract_sql_columns(m.expression_sql, target_dialect))
-            metric_dep_cols.update(_extract_python_deps(m))
+            metric_dep_cols.update(python_dependencies(m))
             included_log.append(
                 ContextDecisionItem(
                     "metric", m.code, m.name, True, reason, score=score if score > 0 else None
@@ -550,6 +559,8 @@ def build_planner_context(
     # 3. Validate Golden SQLs FIRST, check relevance, rank, THEN slice [:3]!
     valid_golden_pool: list[tuple[float, int, GoldenSQL, Any]] = []
     for g in golden_sqls:
+        if not safe_text(g.question, restricted | sensitive_dim_keys, inventory_complete):
+            continue
         g_code = str(getattr(g, "code", None) or getattr(g, "id", "golden"))[:32]
         g_label = str(getattr(g, "question", "") or "")[:48]
         if mode == "track1":
@@ -732,7 +743,7 @@ def build_planner_context(
         c_low = col["name"].casefold()
         if c_low in restricted:
             excluded_log.append(
-                ContextDecisionItem("column", col["name"], col["name"], False, "cls_restricted")
+                ContextDecisionItem("column", "[受限列]", "[受限列]", False, "cls_restricted")
             )
             continue
         if c_low == default_time_col:
@@ -788,4 +799,5 @@ def build_planner_context(
         included=included_log,
         excluded=excluded_log,
         summary_counts=summary_counts,
+        inventory_complete=inventory_complete,
     )

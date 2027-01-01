@@ -13,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError
+from app.core.logging import redact_text
 from app.db.models.datasources import DataSource
 from app.db.models.semantic import (
     BusinessRule,
@@ -23,17 +24,31 @@ from app.db.models.semantic import (
     Metric,
     TableCatalogEntry,
 )
-from app.modules.access.engine import restricted_columns_by_dataset
+from app.modules.access.engine import extract_column_names, fields, restricted_columns_by_dataset
+from app.modules.catalog_policy import (
+    ambiguous_datasets,
+    authorized_names,
+    column_grants,
+    column_terms,
+    field_names,
+    metric_key,
+    permitted_columns,
+    physical_inventory,
+    usable_metric,
+)
 from app.modules.datasources.service import can_access_datasource
 from app.modules.nl2sql.contracts import ClarificationEvent, ClarificationOption
 from app.modules.nl2sql.policy_loader import ResolvedDatasetBundle, resolve_dataset_bundle
 from app.modules.nl2sql.table_catalog_retrieval import (
     build_catalog_entry_corpus,
     build_dataset_only_corpus,
+    business_label,
     check_core_term_coverage,
     extract_core_business_terms,
 )
 from app.modules.query_guard import UserSecurityContext
+from app.modules.query_guard.rules import normalize_dialect
+from app.modules.semantic.retrieval import _pure_keyword_score_detail
 from app.modules.semantic.schemas import SemanticSearchHit
 
 SCORE_WEIGHTS: dict[str, float] = {
@@ -279,7 +294,7 @@ class QuerySignals:
         return {
             "has_time_intent": self.has_time_intent,
             "requested_granularity": self.requested_granularity,
-            "dimension_cues": list(self.dimension_cues),
+            "dimension_cue_count": len(self.dimension_cues),
             "has_metric_intent": self.has_metric_intent,
             "has_filter_intent": self.has_filter_intent,
         }
@@ -355,8 +370,188 @@ class CandidateScoreBreakdown:
 
 
 @dataclass
+class Arbitration:
+    level: int
+    rule: str
+    reason: str
+    contenders: list[CandidateScoreBreakdown]
+    modeled_fallback: bool = False
+
+    def trace(self) -> dict[str, Any]:
+        return {
+            "arbitration_level": self.level,
+            "arbitration_rule": self.rule,
+            "arbitration_reason": self.reason,
+            "modeled_fallback": False,
+            **({"modeled_fallback_status": "planned"} if self.modeled_fallback else {}),
+        }
+
+
+def _choice_label(candidate: CandidateScoreBreakdown, hits: list[SemanticSearchHit]) -> str:
+    label = business_label(candidate.name, candidate.code, candidate.source_table)
+    asset = next((h for h in hits if h.match_source == "strong_asset"), None)
+    if not asset:
+        qualifier = "核心实体"
+    elif asset.entity_type == "golden_sql":
+        qualifier = "已验证标准问答"
+    elif asset.no_egress:
+        qualifier = "已认证指标"
+    else:
+        qualifier = business_label(
+            asset.name,
+            asset.code or "",
+            candidate.code,
+            candidate.source_table,
+            fallback="已认证指标",
+        )
+    return _truncate(redact_text(f"{label}（{qualifier}）"), 100)
+
+
+def _usable_evidence(
+    question: str,
+    hits: list[SemanticSearchHit],
+    metrics: list[Metric],
+    allowed: set[str] | None,
+    *,
+    denied: set[str] | None = None,
+    dialect: str | None = None,
+) -> set[str]:
+    """Require label evidence even for a high overall score (e.g. from SQL or descriptions)."""
+    by_id = {m.id: m for m in metrics}
+    measures = set()
+    for h in hits:
+        if h.metadata.get("weak_vector_only") or h.metadata.get("entity_conflict"):
+            continue
+        if h.entity_type == "golden_sql" and h.match_source == "strong_asset":
+            measures.add("verified_question")
+        elif h.entity_type == "metric" and h.id in by_id:
+            metric = by_id[h.id]
+            if not usable_metric(metric, allowed, denied=denied, dialect=dialect):
+                continue
+            if h.match_source != "strong_asset":
+                lexical, _, _ = _pure_keyword_score_detail(
+                    question, metric.name, metric.synonyms_json or []
+                )
+                if lexical < 0.6 or h.score < 0.45:
+                    continue
+            # A duplicate alias of the same calculation cannot inflate coverage.
+            if key := metric_key(metric, allowed, denied=denied, dialect=dialect):
+                measures.add(key)
+    return measures
+
+
+def _arbitrate(
+    scored: list[CandidateScoreBreakdown],
+    catalog_rows: dict[uuid.UUID, dict[str, Any]] | None,
+    grouped: dict[uuid.UUID, list[SemanticSearchHit]],
+    margin: float,
+    evidence: dict[uuid.UUID, set[str]],
+) -> Arbitration | None:
+    """Compare like evidence first. Generic dimensions never break an entity/bridge tie."""
+    rows = catalog_rows or {}
+    strong = {
+        c.dataset_id: max(
+            (
+                h.score
+                for h in grouped[c.dataset_id]
+                if h.match_source == "strong_asset" and not h.metadata.get("entity_conflict")
+            ),
+            default=0.0,
+        )
+        for c in scored
+    }
+    assets = [c for c in scored if strong[c.dataset_id]]
+    assets.sort(key=lambda c: -strong[c.dataset_id])
+    core = [c for c in scored if c.dataset_id in rows and rows[c.dataset_id]["covered_terms"]]
+    conflicts = [
+        c for c in scored if any(h.metadata.get("entity_conflict") for h in grouped[c.dataset_id])
+    ]
+    if not core and not assets and not conflicts:
+        return None
+
+    def rank(c: CandidateScoreBreakdown) -> tuple[float, int, bool, float, float]:
+        row = rows[c.dataset_id]
+        semantic = evidence[c.dataset_id]
+        return (
+            row["coverage_ratio"],
+            len(semantic),
+            row["table_role"] != "bridge",
+            row["name_quality"],
+            row["score"],
+        )
+
+    core.sort(key=rank, reverse=True)
+    best = core[0] if core else None
+    if conflicts and not assets:
+        contenders = ([best] if best else []) + [c for c in conflicts if c != best]
+        return Arbitration(
+            4,
+            "entity_asset_conflict",
+            "认证口径未覆盖问题中的全部核心实体，请确认查询范围。",
+            contenders[:4],
+        )
+    if assets:
+        top = assets[0]
+        exact = any(h.metadata.get("whole_question") for h in grouped[top.dataset_id])
+        if not exact and best and top.dataset_id != best.dataset_id:
+            a = rows[best.dataset_id]
+            b = rows.get(top.dataset_id, {})
+            missing = set(a["covered_terms"]) - set(b.get("covered_terms", []))
+            if missing and a["name_quality"] > 0:
+                if round(abs(a["score"] - strong[top.dataset_id]), 8) < margin:
+                    return Arbitration(
+                        4,
+                        "entity_asset_conflict",
+                        "核心实体与认证口径指向不同数据集，置信度接近，请确认。",
+                        [best, top],
+                    )
+                # A binding cannot override another explicitly named business entity.
+                assets = [
+                    c
+                    for c in assets
+                    if c.dataset_id in rows
+                    and set(a["covered_terms"]) <= set(rows[c.dataset_id]["covered_terms"])
+                ]
+        if assets:
+            top = assets[0]
+            tied = [c for c in assets if strong[c.dataset_id] == strong[top.dataset_id]]
+            if len(tied) > 1:
+                if catalog_rows is None:
+                    return None  # Preserve the legacy selector when no catalog was synced.
+                return Arbitration(
+                    4, "asset_tie", "多个授权数据集命中同等强度的业务口径。", tied[:4]
+                )
+            return Arbitration(
+                1, "strong_asset", "命中已认证指标名称、同义词或高置信已验证标准问答。", [top]
+            )
+    if not best:
+        return None
+    if rank(best)[0] < 1.0:
+        return Arbitration(4, "partial_entity", "没有单表完整覆盖问题中的核心实体。", core[:4])
+    peers = [c for c in core if rank(c)[0] == rank(best)[0]]
+    tied = [c for c in peers if rank(c) == rank(best)]
+    if len(tied) > 1:
+        return Arbitration(
+            4, "entity_tie", "多个授权数据集对核心实体的覆盖和语义证据相同。", tied[:4]
+        )
+    fallback = rank(best)[1] == 0
+    if len(peers) > 1:
+        return Arbitration(
+            3,
+            "entity_priority",
+            "核心词覆盖相同，依次比较有效语义覆盖、主表角色和名称匹配度。",
+            [best],
+            fallback,
+        )
+    return Arbitration(
+        2, "core_entity", "优先覆盖核心实体的表，通用维度和业务规则仅作参考。", [best], fallback
+    )
+
+
+@dataclass
 class TableSelectionDecision:
     branch: str
+    arbitration: Arbitration | None = None
     selected_bundle: ResolvedDatasetBundle | None = None
     candidates: list[CandidateScoreBreakdown] = field(default_factory=list)
     filtered_out_summary: dict[str, int] = field(default_factory=dict)
@@ -374,6 +569,7 @@ class TableSelectionDecision:
         ds = self.selected_bundle.dataset if self.selected_bundle is not None else None
         return {
             "branch": self.branch,
+            **(self.arbitration.trace() if self.arbitration else {}),
             "selected_dataset": (
                 {
                     "id": str(ds.id),
@@ -398,34 +594,15 @@ class TableSelectionDecision:
         }
 
 
-def _col_names_and_comments(ds: Dataset) -> list[str]:
-    vals: list[str] = []
-    for col in ds.columns_json or []:
-        if not isinstance(col, dict):
-            continue
-        name = str(col.get("name") or "").strip().lower()
-        comment = str(col.get("comment") or col.get("description") or "").strip().lower()
-        if name:
-            vals.append(name)
-        if comment:
-            vals.append(comment)
-    return vals
-
-
-def _cue_matches_dataset(
-    cue: str, dims: list[Dimension], col_texts: list[str]
-) -> tuple[bool, str | None]:
+def _cue_matches_dataset(cue: str, dims: list[Dimension], col_texts: list[str]) -> bool:
     c_low = cue.lower()
     for d in dims:
         if not d.is_active:
             continue
         tokens = [d.name.lower(), d.code.lower(), *(s.lower() for s in (d.synonyms_json or []))]
         if any(c_low in tok or (len(tok) >= 2 and tok in c_low) for tok in tokens if tok):
-            return True, d.code
-    for col_t in col_texts:
-        if c_low in col_t:
-            return True, col_t[:32]
-    return False, None
+            return True
+    return any(c_low in col_t for col_t in col_texts)
 
 
 def _evaluate_granularity(
@@ -492,11 +669,211 @@ def _evaluate_granularity(
     return 0.0, None, [], []
 
 
+def metric_clarification(
+    bundle: ResolvedDatasetBundle, metrics: tuple[Metric, Metric]
+) -> ClarificationEvent:
+    import sqlglot
+    from sqlglot import exp
+
+    from app.modules.access.engine import extract_column_names
+    from app.modules.catalog_policy import authorized_names, safe_text
+    from app.modules.query_guard.rules import normalize_dialect
+
+    ds = bundle.dataset
+    physical, complete = physical_inventory(bundle.catalog_entry)
+    cls_denied = {r.column_name.casefold() for r in bundle.cls_rules if r.action != "allow"}
+    sensitive_cols: set[str] = set()
+    for dim in bundle.dimensions:
+        if dim.is_active and (dim.is_sensitive or dim.no_egress):
+            sensitive_cols.update(extract_column_names(dim.column_expr) or field_names(ds))
+    ds_fields = field_names(ds)
+    allowed = authorized_names(ds, cls_denied | sensitive_cols)
+    denied = (physical | ds_fields | cls_denied | sensitive_cols) - allowed
+    norm_dialect = normalize_dialect(bundle.dialect)
+    identities = [
+        *(m.code for m in metrics),
+        ds.code,
+        ds.source_table,
+        ds.source_schema or "",
+        *ds_fields,
+        *physical,
+        *denied,
+    ]
+
+    # Safe Chinese business labels for authorized columns (never raw column identifiers).
+    col_labels: dict[str, str] = {}
+    if complete and not bundle.no_egress:
+        for dim in bundle.dimensions:
+            if not dim.is_active or dim.is_sensitive or dim.no_egress:
+                continue
+            d_cols = extract_column_names(dim.column_expr)
+            if d_cols and len(d_cols) == 1:
+                col_cf = next(iter(d_cols))
+                if col_cf in allowed:
+                    lbl = business_label(
+                        safe_text(dim.name, denied, complete), *identities, fallback=""
+                    )
+                    if lbl:
+                        col_labels[col_cf] = lbl
+        for col in ds.columns_json or []:
+            if not isinstance(col, dict):
+                continue
+            cname = str(col.get("name") or "").strip().casefold()
+            if cname not in allowed or cname in col_labels:
+                continue
+            if str(col.get("role") or "").strip().casefold() in {
+                "pii",
+                "secret",
+                "credential",
+                "sensitive",
+            }:
+                continue
+            raw_comment = str(col.get("comment") or col.get("description") or "").strip()
+            lbl = business_label(safe_text(raw_comment, denied, complete), *identities, fallback="")
+            if lbl:
+                col_labels[cname] = lbl
+
+    parsed_info: list[dict[str, Any]] = []
+    for metric in metrics:
+        label = business_label(
+            safe_text(metric.name, denied, complete), *identities, fallback="业务指标"
+        )
+        key = metric_key(metric, allowed, denied=denied, dialect=norm_dialect) or ""
+        aggregate = next(
+            (
+                desc
+                for prefix, desc in [
+                    ("COUNT(*)", "记录总数"),
+                    ("COUNT(DISTINCT", "去重计数"),
+                    ("COUNT(", "非空值计数"),
+                    ("SUM(", "合计"),
+                    ("AVG(", "平均值"),
+                    ("MIN(", "最小值"),
+                    ("MAX(", "最大值"),
+                ]
+                if key.startswith(prefix)
+            ),
+            "认证口径",
+        )
+        can_show_text = complete and not (bundle.no_egress or metric.no_egress)
+        desc_phrase = (
+            business_label(
+                safe_text(metric.description or "", denied, complete), *identities, fallback=""
+            )
+            if can_show_text
+            else ""
+        )
+        if desc_phrase == label:
+            desc_phrase = ""
+        m_meta = metric.metadata_json or {}
+        biz_def = (
+            business_label(
+                safe_text(str(m_meta.get("biz_def") or ""), denied, complete),
+                *identities,
+                fallback="",
+            )
+            if can_show_text
+            else ""
+        )
+        if biz_def == label:
+            biz_def = ""
+        syn_phrases: list[str] = []
+        if can_show_text:
+            for raw in [*(metric.synonyms_json or []), *(m_meta.get("aliases") or [])]:
+                p = business_label(safe_text(str(raw), denied, complete), *identities, fallback="")
+                if p and p != label and p not in syn_phrases:
+                    syn_phrases.append(p)
+        cols: set[str] = set()
+        has_cond = False
+        has_ratio = False
+        if key and metric.compute_mode != "python":
+            try:
+                node = sqlglot.parse_one(key, read=norm_dialect)
+                cols = {
+                    c.name.casefold()
+                    for c in node.find_all(exp.Column)
+                    if c.name.casefold() in allowed
+                }
+                has_cond = bool(node.find(exp.Filter, exp.Case, exp.If))
+                has_ratio = bool(node.find(exp.Div))
+            except (sqlglot.errors.SqlglotError, ValueError, TypeError):
+                pass
+        raw_unit = (metric.unit or "").strip()
+        unit_label = (
+            raw_unit
+            if raw_unit
+            and re.fullmatch(r"[\u4e00-\u9fff%‰]{1,8}", raw_unit)
+            and not any(i and i in raw_unit for i in identities)
+            else ""
+        )
+        raw_ver = (metric.version or "").strip()
+        ver_label = raw_ver if re.fullmatch(r"v?\d+(?:\.\d+)*", raw_ver, re.I) else ""
+        parsed_info.append(
+            {
+                "metric": metric,
+                "label": label,
+                "aggregate": aggregate,
+                "desc": desc_phrase,
+                "biz_def": biz_def,
+                "syns": syn_phrases,
+                "cols": cols,
+                "has_cond": has_cond,
+                "has_ratio": has_ratio,
+                "unit": unit_label,
+                "version": ver_label,
+            }
+        )
+
+    same_agg_no_desc = parsed_info[0]["aggregate"] == parsed_info[1]["aggregate"] and (
+        not parsed_info[0]["desc"]
+        or not parsed_info[1]["desc"]
+        or parsed_info[0]["desc"] == parsed_info[1]["desc"]
+    )
+    options = []
+    for idx, info in enumerate(parsed_info):
+        other = parsed_info[1 - idx]
+        parts: list[str] = []
+        if info["desc"] and info["desc"] != other["desc"]:
+            parts.append(info["desc"])
+        elif same_agg_no_desc:
+            if info["biz_def"] and info["biz_def"] != other["biz_def"]:
+                parts.append(info["biz_def"])
+            unique_syns = [s for s in info["syns"] if s not in other["syns"]]
+            if not parts and unique_syns:
+                parts.append(unique_syns[0])
+            if not (bundle.no_egress or info["metric"].no_egress):
+                unique_cols = sorted(
+                    col_labels[c] for c in (info["cols"] - other["cols"]) if c in col_labels
+                )
+                if unique_cols:
+                    parts.append(f"按{unique_cols[0]}")
+            if info["has_cond"] != other["has_cond"]:
+                parts.append("含条件筛选" if info["has_cond"] else "无条件筛选")
+            if info["has_ratio"] != other["has_ratio"]:
+                parts.append("含比率计算" if info["has_ratio"] else "基础聚合")
+            if info["unit"] and info["unit"] != other["unit"]:
+                parts.append(f"单位{info['unit']}")
+            if not parts and info["version"] and info["version"] != other["version"]:
+                parts.append(f"版本{info['version']}")
+        parts.append(info["aggregate"])
+        parts.append(f"口径{idx + 1}")
+        metric = info["metric"]
+        options.append(
+            ClarificationOption(
+                label=f"{info['label']}（{'，'.join(parts)}）",
+                value=str(metric.id),
+                metric_id=str(metric.id),
+            )
+        )
+    return ClarificationEvent(question="命中多个不同口径指标，请选择。", options=options)
+
+
 def _detect_metric_conflict(
     *,
     question: str,
     metric_hits: list[SemanticSearchHit],
     metrics: list[Metric],
+    dialect: str | None = None,
 ) -> tuple[Metric, Metric] | None:
     """Detect two competing active metrics in the selected dataset with differing expressions."""
     if len(metric_hits) < 2:
@@ -504,14 +881,15 @@ def _detect_metric_conflict(
     q_low = question.lower()
     metric_by_id = {m.id: m for m in metrics if m.is_active}
     ranked_ms: list[tuple[SemanticSearchHit, Metric]] = []
-    seen_ids: set[uuid.UUID] = set()
+    seen_keys: set[str] = set()
     for h in sorted(metric_hits, key=lambda x: x.score, reverse=True):
         m = metric_by_id.get(h.id)
-        if m is None or m.id in seen_ids or m.status == "deprecated":
+        if m is None or m.status != "certified":
             continue
-        if m.compute_mode == "python" and m.status != "certified":
+        key = metric_key(m, None, dialect=dialect)
+        if not key or key in seen_keys:
             continue
-        seen_ids.add(m.id)
+        seen_keys.add(key)
         ranked_ms.append((h, m))
 
     if len(ranked_ms) < 2:
@@ -527,20 +905,7 @@ def _detect_metric_conflict(
     if m1_exact != m2_exact:
         return None
 
-    # Ignore if expressions are identical
-    same_mode = m1.compute_mode == m2.compute_mode
-    same_expr = (m1.expression_sql or "").strip().lower() == (
-        m2.expression_sql or ""
-    ).strip().lower()
-    if same_mode and m1.compute_mode == "sql" and same_expr:
-        return None
-
-    # Prefer flagging certified conflicts or exact-tie semantic hits
-    if m1.status == "certified" and m2.status == "certified":
-        return m1, m2
-    if abs(h1.score - h2.score) <= 0.02 and (m1_exact and m2_exact):
-        return m1, m2
-    return None
+    return m1, m2
 
 
 async def load_authorized_datasources(
@@ -550,7 +915,7 @@ async def load_authorized_datasources(
     datasource_id: uuid.UUID | None = None,
 ) -> tuple[set[uuid.UUID], dict[str, int]]:
     """Return IDs of active datasources accessible to caller, plus exclusion stats."""
-    stmt = select(DataSource)
+    stmt = select(DataSource).where(DataSource.tenant_id == user_ctx.effective_tenant_id)
     if datasource_id is not None:
         stmt = stmt.where(DataSource.id == datasource_id)
     rows = list((await session.execute(stmt)).scalars().all())
@@ -593,14 +958,21 @@ async def select_candidate_table(
     reliable_vector_threshold: float = 0.62,
     core_terms: list[str] | None = None,
     catalog_entries_by_ds_id: dict[uuid.UUID, TableCatalogEntry] | None = None,
+    catalog_corpora_by_ds_id: dict[uuid.UUID, str] | None = None,
+    catalog_allowed_columns_by_ds_id: dict[uuid.UUID, set[str]] | None = None,
+    catalog_denied_columns_by_ds_id: dict[uuid.UUID, set[str]] | None = None,
+    catalog_inventory_complete_by_ds_id: dict[uuid.UUID, bool] | None = None,
     catalog_unmodeled_matches: list[dict[str, Any]] | None = None,
     allow_unmodeled_fallback: bool = True,
+    catalog_rows: dict[uuid.UUID, dict[str, Any]] | None = None,
+    conflict_margin: float = 0.10,
 ) -> TableSelectionDecision:
     """Filter, aggregate, score, and select at most one authorized dataset."""
     signals = extract_query_signals(question)
     eff_core_terms = core_terms if core_terms is not None else extract_core_business_terms(question)
     filter_summary: dict[str, int] = dict(ds_filter_stats or {})
 
+    grants = column_grants(user_ctx)
     # 1. Explicit anchor / ref / dataset_id / session constraint (respects hard permissions)
     if anchored_table or dataset_ref:
         branch = "explicit_anchored_table" if anchored_table else "explicit_dataset_ref"
@@ -613,8 +985,23 @@ async def select_candidate_table(
                 domain_id=domain_obj.id if domain_obj else None,
                 require_datasource_ready=False,
             )
+            # A level-4 choice is a fresh authorization decision, never a trusted table name.
+            visible = permitted_columns(bundle.dataset, grants.get(bundle.dataset.id, set()))
+            chosen_schema = (
+                clarification_selected
+                and (anchored_table or dataset_ref) == str(bundle.dataset.id)
+                and not _usable_evidence(
+                    question,
+                    [h for h in hits if h.dataset_id == bundle.dataset.id],
+                    bundle.metrics,
+                    {n.casefold() for n in visible} if user_ctx.scopes is not None else None,
+                )
+            )
             return TableSelectionDecision(
                 branch=branch,
+                arbitration=Arbitration(2, "confirmed_entity", "用户已确认目标实体。", [], True)
+                if chosen_schema
+                else None,
                 selected_bundle=bundle,
                 filtered_out_summary=filter_summary,
                 signals=signals,
@@ -652,10 +1039,16 @@ async def select_candidate_table(
         )
 
     # 2. Load all datasets & domains once to compute exact dataset-level pre-filter counts
-    all_domains = {d.id: d for d in (await session.execute(select(Domain))).scalars().all()}
-    all_datasets = list((await session.execute(select(Dataset))).scalars().all())
+    tenant = user_ctx.effective_tenant_id
+    all_domains = {
+        d.id: d for d in await session.scalars(select(Domain).where(Domain.tenant_id == tenant))
+    }
+    all_datasets = list(await session.scalars(select(Dataset).where(Dataset.tenant_id == tenant)))
     eligible_datasets: dict[uuid.UUID, Dataset] = {}
+    ambiguous = await ambiguous_datasets(session, tenant)
     for ds in all_datasets:
+        if ds.id in ambiguous:
+            continue
         if not ds.is_active:
             filter_summary["inactive_dataset"] = filter_summary.get("inactive_dataset", 0) + 1
             continue
@@ -692,18 +1085,40 @@ async def select_candidate_table(
         if ds_id in eligible_datasets:
             grouped_hits.setdefault(ds_id, [])
 
+    rows = catalog_rows or {}
+    for did, row in rows.items():
+        if did in eligible_datasets and row["covered_terms"]:
+            grouped_hits.setdefault(did, [])
     candidate_ids = list(grouped_hits.keys())
 
-    # 4. Preload metadata (dimensions/metrics/rules/goldens) for candidate tables
+    # 4. Preload metadata (dimensions/metrics/rules/goldens/source dialects) for candidate tables
     dims_by_ds: dict[uuid.UUID, list[Dimension]] = {}
     metrics_by_ds: dict[uuid.UUID, list[Metric]] = {}
     rules_by_ds: dict[uuid.UUID, list[BusinessRule]] = {}
     goldens_by_ds: dict[uuid.UUID, list[GoldenSQL]] = {}
+    dialect_by_ds: dict[uuid.UUID, str] = {}
     if candidate_ids:
+        cand_src_ids = {eligible_datasets[did].datasource_id for did in candidate_ids}
+        cand_sources = {
+            s.id: s
+            for s in (
+                await session.execute(
+                    select(DataSource).where(
+                        DataSource.tenant_id == tenant,
+                        DataSource.id.in_(cand_src_ids),
+                    )
+                )
+            ).scalars()
+        }
+        for did in candidate_ids:
+            src_obj = cand_sources.get(eligible_datasets[did].datasource_id)
+            dialect_by_ds[did] = normalize_dialect(src_obj.engine_type if src_obj else "postgres")
         for d in (
             await session.execute(
                 select(Dimension).where(
-                    Dimension.dataset_id.in_(candidate_ids), Dimension.is_active.is_(True)
+                    Dimension.tenant_id == tenant,
+                    Dimension.dataset_id.in_(candidate_ids),
+                    Dimension.is_active.is_(True),
                 )
             )
         ).scalars():
@@ -711,15 +1126,20 @@ async def select_candidate_table(
         for m in (
             await session.execute(
                 select(Metric).where(
-                    Metric.dataset_id.in_(candidate_ids), Metric.is_active.is_(True)
+                    Metric.tenant_id == tenant,
+                    Metric.dataset_id.in_(candidate_ids),
+                    Metric.is_active.is_(True),
                 )
             )
         ).scalars():
             metrics_by_ds.setdefault(m.dataset_id, []).append(m)
+    if candidate_ids and catalog_rows is None:
         for r in (
             await session.execute(
                 select(BusinessRule).where(
-                    BusinessRule.dataset_id.in_(candidate_ids), BusinessRule.is_active.is_(True)
+                    BusinessRule.tenant_id == tenant,
+                    BusinessRule.dataset_id.in_(candidate_ids),
+                    BusinessRule.is_active.is_(True),
                 )
             )
         ).scalars():
@@ -728,7 +1148,9 @@ async def select_candidate_table(
         for g in (
             await session.execute(
                 select(GoldenSQL).where(
-                    GoldenSQL.dataset_id.in_(candidate_ids), GoldenSQL.is_verified.is_(True)
+                    GoldenSQL.tenant_id == tenant,
+                    GoldenSQL.dataset_id.in_(candidate_ids),
+                    GoldenSQL.is_verified.is_(True),
                 )
             )
         ).scalars():
@@ -738,13 +1160,122 @@ async def select_candidate_table(
     # Missing evidence ALWAYS scores 0.0 (never inflated!).
     scored: list[CandidateScoreBreakdown] = []
     gated_out_candidates: list[dict[str, Any]] = []
+    evidence: dict[uuid.UUID, set[str]] = {}
     for ds_id in candidate_ids:
         ds = eligible_datasets[ds_id]
-        ds_hits = grouped_hits[ds_id]
-        ds_dims = dims_by_ds.get(ds_id, [])
-        col_texts = _col_names_and_comments(ds)
+        ds_hits = [
+            h
+            for h in grouped_hits[ds_id]
+            if not _is_weak_vector_only_hit(h, reliable_vector_threshold)
+        ]
+        sensitive_cols: set[str] = set()
+        for d in dims_by_ds.get(ds_id, []):
+            if d.is_sensitive or d.no_egress:
+                extracted = extract_column_names(d.column_expr)
+                if extracted is None:
+                    sensitive_cols.update(field_names(ds))
+                else:
+                    sensitive_cols.update(extracted)
+        stage1_denied = (
+            {c.casefold() for c in catalog_denied_columns_by_ds_id.get(ds_id, set())}
+            if catalog_denied_columns_by_ds_id is not None
+            else set()
+        )
+        raw_allowed = permitted_columns(ds, grants.get(ds_id, set()))
+        if (
+            catalog_allowed_columns_by_ds_id is not None
+            and ds_id in catalog_allowed_columns_by_ds_id
+        ):
+            stage1_allowed_cf = {c.casefold() for c in catalog_allowed_columns_by_ds_id[ds_id]}
+            source_pool = (
+                permitted_columns(ds, set(fields(ds))) if user_ctx.scopes is None else raw_allowed
+            )
+            allowed = {
+                c
+                for c in source_pool
+                if c.casefold() in stage1_allowed_cf
+                and c.casefold() not in sensitive_cols
+                and c.casefold() not in stage1_denied
+            }
+        else:
+            allowed = {
+                c
+                for c in raw_allowed
+                if c.casefold() not in sensitive_cols and c.casefold() not in stage1_denied
+            }
+        allowed_lower = {n.casefold() for n in allowed}
+        ds_dims = [
+            d
+            for d in dims_by_ds.get(ds_id, [])
+            if not (d.is_sensitive or d.no_egress)
+            and (
+                user_ctx.scopes is None
+                or ((deps := extract_column_names(d.column_expr)) and deps <= allowed_lower)
+            )
+        ]
+        col_texts = [t.casefold() for t in column_terms(ds.columns_json or [], allowed)]
+        entry = (catalog_entries_by_ds_id or {}).get(ds_id)
+        phys_names, phys_complete = physical_inventory(entry)
+        inv_complete = (
+            catalog_inventory_complete_by_ds_id[ds_id]
+            if catalog_inventory_complete_by_ds_id is not None
+            and ds_id in catalog_inventory_complete_by_ds_id
+            else phys_complete
+        )
+        metric_allowed = (
+            (authorized_names(ds, set()) - sensitive_cols - stage1_denied)
+            if user_ctx.scopes is None
+            else allowed_lower
+        )
+        denied_cols = (phys_names | field_names(ds) | sensitive_cols | stage1_denied) - (
+            metric_allowed
+        )
+        denied_cols |= sensitive_cols | stage1_denied
+        if catalog_corpora_by_ds_id is not None and ds_id in catalog_corpora_by_ds_id:
+            entity_corpus = catalog_corpora_by_ds_id[ds_id]
+        elif entry is not None:
+            entity_corpus = build_catalog_entry_corpus(
+                entry,
+                dataset=ds,
+                allowed_columns=allowed,
+                denied_columns=denied_cols,
+                inventory_complete=inv_complete,
+            )
+        else:
+            entity_corpus = build_dataset_only_corpus(ds, allowed_columns=allowed)
+        ds_dialect = dialect_by_ds.get(ds_id, "postgres")
+        usable = {
+            m.id: m
+            for m in metrics_by_ds.get(ds_id, [])
+            if usable_metric(m, metric_allowed, denied=denied_cols, dialect=ds_dialect)
+        }
+        for hit in ds_hits:
+            if hit.match_source == "strong_asset":
+                residual = hit.metadata.get("residual_terms") or []
+                # Known local filter values are not competing business entities.
+                if ds_id in open_entity_dataset_ids:
+                    residual = [term for term in residual if not term.isascii()]
+                if any(d.code == "region" or d.name == "大区" for d in ds_dims):
+                    residual = [
+                        term
+                        for term in residual
+                        if not re.fullmatch(
+                            r"(?:华东|华南|华北|华中|东北|西北|西南)(?:区|地区)?", term
+                        )
+                    ]
+                if residual and check_core_term_coverage(residual, entity_corpus)[1]:
+                    hit.metadata["entity_conflict"] = True
+        evidence[ds_id] = _usable_evidence(
+            question,
+            ds_hits,
+            list(usable.values()),
+            metric_allowed if user_ctx.scopes is not None else None,
+            denied=denied_cols,
+            dialect=ds_dialect,
+        )
 
-        m_hits = [h for h in ds_hits if h.entity_type == "metric"]
+        m_hits = [h for h in ds_hits if h.entity_type == "metric" and h.id in usable]
+        grouped_hits[ds_id] = [h for h in ds_hits if h.entity_type != "metric" or h.id in usable]
         d_hits = [h for h in ds_hits if h.entity_type == "dimension"]
         r_hits = [h for h in ds_hits if h.entity_type == "business_rule"]
         g_hits = [h for h in ds_hits if h.entity_type == "golden_sql"]
@@ -757,52 +1288,50 @@ async def select_candidate_table(
 
         # Core business term coverage gate: block force-selecting an irrelevant modeled table
         # (e.g. selecting entity_case for "今年各地市的情报数" via weak vector noise alone).
-        cat_entry = (catalog_entries_by_ds_id or {}).get(ds_id)
-        if cat_entry is not None:
-            corpus = build_catalog_entry_corpus(
-                cat_entry,
-                dataset=ds,
-                metrics=metrics_by_ds.get(ds_id),
-                dimensions=ds_dims,
-                rules=rules_by_ds.get(ds_id),
-                goldens=goldens_by_ds.get(ds_id),
-            )
+        if catalog_rows is not None:
+            catalog_row = rows.get(ds_id, {})
+            covered_terms = catalog_row.get("covered_terms", [])
+            missing_terms = catalog_row.get("missing_terms", eff_core_terms)
+            cov_ratio = catalog_row.get("coverage_ratio", 0.0)
         else:
-            corpus = build_dataset_only_corpus(
-                ds,
-                metrics=metrics_by_ds.get(ds_id),
-                dimensions=ds_dims,
-                rules=rules_by_ds.get(ds_id),
-                goldens=goldens_by_ds.get(ds_id),
+            cat_entry = (catalog_entries_by_ds_id or {}).get(ds_id)
+            if catalog_corpora_by_ds_id is not None and ds_id in catalog_corpora_by_ds_id:
+                corpus = catalog_corpora_by_ds_id[ds_id]
+            elif cat_entry is not None:
+                corpus = build_catalog_entry_corpus(
+                    cat_entry,
+                    dataset=ds,
+                    allowed_columns=allowed,
+                    denied_columns=denied_cols,
+                    inventory_complete=inv_complete,
+                )
+            else:
+                corpus = build_dataset_only_corpus(
+                    ds,
+                    allowed_columns=allowed,
+                    metrics=list(usable.values()),
+                    dimensions=ds_dims,
+                    rules=rules_by_ds.get(ds_id),
+                    goldens=goldens_by_ds.get(ds_id),
+                )
+            covered_terms, missing_terms, cov_ratio = check_core_term_coverage(
+                eff_core_terms, corpus
             )
-        covered_terms, missing_terms, cov_ratio = check_core_term_coverage(eff_core_terms, corpus)
-        max_non_dim_kw = max(
-            (
-                float((h.metadata.get("channel_scores") or {}).get("keyword") or 0.0)
-                for h in (*m_hits, *t_hits, *g_hits)
-            ),
-            default=0.0,
+        channels = [h.metadata.get("channel_scores") or {} for h in (*m_hits, *t_hits, *g_hits)]
+        max_non_dim_vec = max((float(ch.get("vector") or 0.0) for ch in channels), default=0.0)
+        has_high_conf_core_signal = any(
+            h.match_source == "strong_asset" for h in grouped_hits[ds_id]
         )
-        max_non_dim_fz = max(
-            (
-                float((h.metadata.get("channel_scores") or {}).get("fuzzy") or 0.0)
-                for h in (*m_hits, *t_hits, *g_hits)
-            ),
-            default=0.0,
-        )
-        max_non_dim_vec = max(
-            (
-                float((h.metadata.get("channel_scores") or {}).get("vector") or 0.0)
-                for h in (*m_hits, *t_hits, *g_hits)
-            ),
-            default=0.0,
-        )
-        has_high_conf_core_signal = (
-            max_non_dim_kw >= 0.40
-            or max_non_dim_fz >= 0.45
-            or max_non_dim_vec >= reliable_vector_threshold
-            or (ds_id in open_entity_dataset_ids)
-        )
+        if catalog_rows is None:
+            # Legacy deployments without catalog synchronization still use local entity evidence.
+            has_high_conf_core_signal |= (
+                ds_id in open_entity_dataset_ids
+                or any(
+                    float(ch.get("keyword") or 0.0) >= 0.40 or float(ch.get("fuzzy") or 0.0) >= 0.45
+                    for ch in channels
+                )
+                or max_non_dim_vec >= reliable_vector_threshold
+            )
         if eff_core_terms and cov_ratio == 0.0 and not has_high_conf_core_signal:
             reason_msg = (
                 f"核心业务词零覆盖（未覆盖: {', '.join(missing_terms)}）且缺乏高置信语义证据"
@@ -836,7 +1365,7 @@ async def select_candidate_table(
             m_sorted = sorted(reliable_m_hits, key=lambda x: x.score, reverse=True)
             top_m = m_sorted[0].score
             # Small breadth credit for covering multiple distinct metrics (capped at +0.15)
-            breadth = min(0.15, 0.075 * (len({h.id for h in m_sorted}) - 1))
+            breadth = min(0.15, 0.075 * max(0, len(evidence[ds_id]) - 1))
             metric_score = min(1.0, top_m + breadth)
             evidence_types.append("metric")
             has_certified_metric_hit = any(
@@ -844,7 +1373,7 @@ async def select_candidate_table(
             )
             best_m = m_sorted[0]
             reasons.append(
-                f"命中指标 {best_m.code or best_m.name}"
+                "命中指标"
                 + ("（已认证）" if best_m.metadata.get("status") == "certified" else "")
                 + f" ({best_m.score:.2f})"
             )
@@ -869,9 +1398,7 @@ async def select_candidate_table(
             d_sorted = sorted(d_hits, key=lambda x: x.score, reverse=True)
             dim_score = max(dim_score, min(1.0, d_sorted[0].score))
             evidence_types.append("dimension")
-            reasons.append(
-                f"命中维度 {d_sorted[0].code or d_sorted[0].name} ({d_sorted[0].score:.2f})"
-            )
+            reasons.append(f"命中已授权维度 ({d_sorted[0].score:.2f})")
             for h in d_sorted[:3]:
                 matched_items.append(
                     {
@@ -891,29 +1418,24 @@ async def select_candidate_table(
                 {"type": "open_entity", "code": "", "name": "本地实体匹配", "score": 0.92}
             )
         if signals.dimension_cues:
-            matched_cues = 0
-            cue_labels: list[str] = []
-            for cue in signals.dimension_cues:
-                ok, label = _cue_matches_dataset(cue, ds_dims, col_texts)
-                if ok:
-                    matched_cues += 1
-                    if label:
-                        cue_labels.append(f"{cue}→{label}")
+            matched_cues = sum(
+                _cue_matches_dataset(cue, ds_dims, col_texts) for cue in signals.dimension_cues
+            )
             if matched_cues > 0:
                 cue_cov = matched_cues / len(signals.dimension_cues)
                 dim_score = max(dim_score, min(1.0, 0.72 * cue_cov + 0.28 * dim_score))
                 if "dimension_cue" not in evidence_types:
                     evidence_types.append("dimension_cue")
-                joined_cues = ", ".join(cue_labels[:3])
-                reasons.append(
-                    f"维度/筛选覆盖 {matched_cues}/{len(signals.dimension_cues)}：{joined_cues}"
-                )
+                reasons.append(f"维度/筛选覆盖 {matched_cues}/{len(signals.dimension_cues)}")
             elif not d_hits and not has_open_entity:
-                penalties.append(f"未覆盖分组/筛选线索: {', '.join(signals.dimension_cues[:3])}")
+                penalties.append("未覆盖分组/筛选线索")
 
         # (c) Time coverage score: 0.0 when no time intent OR no time field
         time_dims = [d for d in ds_dims if d.is_time_dimension or d.value_mode == "time"]
-        has_time_field = bool(ds.default_time_column) or bool(time_dims)
+        has_time_field = bool(
+            ds.default_time_column
+            and (user_ctx.scopes is None or ds.default_time_column in allowed)
+        ) or bool(time_dims)
         time_score = 0.0
         gran_score, gran_compat, gran_reasons, gran_penalties = _evaluate_granularity(
             requested_grain=signals.requested_granularity,
@@ -940,8 +1462,7 @@ async def select_candidate_table(
                     + (0.15 if gran_compat is True else 0.0)
                 )
                 evidence_types.append("time")
-                t_label = ds.default_time_column or (time_dims[0].code if time_dims else "")
-                reasons.append(f"具备时间字段 {t_label}")
+                reasons.append("具备已授权时间字段")
 
         # (d) Business semantic score (dataset + table-specific golden SQL + rule)
         semantic_score = 0.0
@@ -950,7 +1471,7 @@ async def select_candidate_table(
             best_t = max(t_hits, key=lambda x: x.score)
             semantic_score = max(semantic_score, best_t.score)
             evidence_types.append("dataset")
-            reasons.append(f"表语义匹配 {best_t.code} ({best_t.score:.2f})")
+            reasons.append(f"表语义匹配 ({best_t.score:.2f})")
             matched_items.append(
                 {
                     "type": "dataset",
@@ -985,7 +1506,7 @@ async def select_candidate_table(
             best_r = max(r_hits, key=lambda x: x.score)
             semantic_score = max(semantic_score, best_r.score * 0.75)
             evidence_types.append("table_rule")
-            reasons.append(f"命中表级规则 {best_r.code or best_r.name} ({best_r.score:.2f})")
+            reasons.append(f"命中表级规则 ({best_r.score:.2f})")
 
         # (e) Authority score: STRICTLY 0.0 unless backed by matched authority evidence!
         # Never award points merely for having unrelated rule rows on the table.
@@ -1040,7 +1561,40 @@ async def select_candidate_table(
 
     # 6. Decision logic: competing tie / reliable winner / unique fallback / cold-start
     unmodeled_list = list(catalog_unmodeled_matches or [])
-    if not scored or scored[0].total_score < _MIN_SELECT_SCORE:
+    arbitration = _arbitrate(scored, catalog_rows, grouped_hits, conflict_margin, evidence)
+    if arbitration:
+        for candidate in scored:
+            if candidate not in arbitration.contenders:
+                candidate.elimination_reasons.insert(0, arbitration.reason)
+        if arbitration.level == 4:
+            for candidate in arbitration.contenders:
+                candidate.status = "tied_candidate"
+            return TableSelectionDecision(
+                branch="clarification_competing",
+                arbitration=arbitration,
+                candidates=scored,
+                signals=signals,
+                filtered_out_summary=filter_summary,
+                core_terms=eff_core_terms,
+                clarification_reason=arbitration.reason,
+                clarification=ClarificationEvent(
+                    question=arbitration.reason + "请选择查询范围或口径：",
+                    options=[
+                        ClarificationOption(
+                            label=f"{index} · {_choice_label(c, grouped_hits[c.dataset_id])}",
+                            value=str(c.dataset_id),
+                            anchored_table=str(c.dataset_id),
+                            datasource_id=str(c.datasource_id),
+                        )
+                        for index, c in enumerate(arbitration.contenders, 1)
+                    ],
+                ),
+            )
+        picked_candidate = arbitration.contenders[0]
+        picked_candidate.reasons.insert(0, arbitration.reason)
+        scored.remove(picked_candidate)
+        scored.insert(0, picked_candidate)
+    elif not scored or scored[0].total_score < _MIN_SELECT_SCORE:
         if scored:
             for c in scored:
                 c.status = "eliminated"
@@ -1063,25 +1617,18 @@ async def select_candidate_table(
                     unmodeled_matches=unmodeled_list,
                 )
             if not allow_unmodeled_fallback:
-                avail_desc = "、".join(
-                    f"{d.name}({d.code})" for d in list(eligible_datasets.values())[:5]
-                )
-                missing_joined = "、".join(eff_core_terms)
                 clar_opts = [
                     ClarificationOption(
-                        label=_truncate(f"{d.name}（{d.code}）", 60),
-                        value=f"使用数据集 {d.code}：{_truncate(question, 40)}",
-                        anchored_table=d.code,
+                        label=f"{index} · {business_label(d.name, d.code, d.source_table)}",
+                        value=str(d.id),
+                        anchored_table=str(d.id),
                         datasource_id=str(d.datasource_id),
                     )
-                    for d in list(eligible_datasets.values())[:4]
+                    for index, d in enumerate(list(eligible_datasets.values())[:4], 1)
                 ]
                 clar = (
                     ClarificationEvent(
-                        question=(
-                            f"当前已建模数据集（{avail_desc}）未覆盖“{missing_joined}”，"
-                            "且当前账号或数据源未开放未建模物理表查询。请确认要查询的已建模范围："
-                        ),
+                        question="当前已建模范围未覆盖核心实体，请确认要查询的数据集。",
                         options=clar_opts,
                     )
                     if clar_opts
@@ -1094,9 +1641,7 @@ async def select_candidate_table(
                     filtered_out_summary=filter_summary,
                     signals=signals,
                     clarification=clar,
-                    clarification_reason=(
-                        f"已建模表未覆盖核心业务词({missing_joined})且未开放未建模查询"
-                    ),
+                    clarification_reason=("已建模表未覆盖核心业务词且未开放未建模查询"),
                     notes=["已阻止误选无关已建模表，返回可问范围澄清"],
                     core_terms=eff_core_terms,
                     gated_out_candidates=gated_out_candidates,
@@ -1148,7 +1693,8 @@ async def select_candidate_table(
     llm_assist = LLMAssistTrace()
     effective_llm_margin = max(_TIE_MARGIN, llm_assist_margin)
     if (
-        len(scored) >= 2
+        arbitration is None
+        and len(scored) >= 2
         and scored[1].total_score >= _MIN_SELECT_SCORE
         and not clarification_selected
     ):
@@ -1225,6 +1771,10 @@ async def select_candidate_table(
                             for col in (ds_obj.columns_json or [])[:30]
                             if isinstance(col, dict)
                             and col.get("name")
+                            and (
+                                user_ctx.scopes is None
+                                or col["name"] in grants.get(c.dataset_id, set())
+                            )
                             and str(col["name"]).casefold() not in restricted_c
                             and str(col.get("role") or "").strip().lower() not in _PII_COL_ROLES
                         ]
@@ -1338,26 +1888,11 @@ async def select_candidate_table(
                                 question=question,
                                 metric_hits=winner_m_hits,
                                 metrics=bundle.metrics,
+                                dialect=bundle.dialect,
                             )
                             if conflict is not None:
                                 m1, m2 = conflict
-                                short_q = _truncate(question, 30)
-                                clar = ClarificationEvent(
-                                    question=(
-                                        f"“{short_q}”在数据集 {bundle.dataset.name} 中"
-                                        "命中多个不同口径指标，请选择："
-                                    ),
-                                    options=[
-                                        ClarificationOption(
-                                            label=_truncate(f"{m1.name}（{m1.code}）", 60),
-                                            value=f"{question}（按 {m1.name} {m1.code} 口径）",
-                                        ),
-                                        ClarificationOption(
-                                            label=_truncate(f"{m2.name}（{m2.code}）", 60),
-                                            value=f"{question}（按 {m2.name} {m2.code} 口径）",
-                                        ),
-                                    ],
-                                )
+                                clar = metric_clarification(bundle, conflict)
                                 return TableSelectionDecision(
                                     branch="clarification_metric_conflict",
                                     selected_bundle=bundle,
@@ -1390,7 +1925,8 @@ async def select_candidate_table(
         "candidate_out_of_scope",
     }
     if (
-        len(scored) >= 2
+        arbitration is None
+        and len(scored) >= 2
         and scored[1].total_score >= _MIN_SELECT_SCORE
         and (
             (scored[0].total_score - scored[1].total_score) <= _TIE_MARGIN
@@ -1414,17 +1950,16 @@ async def select_candidate_table(
                 c.elimination_reasons.append(
                     f"综合分落后 ({c.total_score:.3f} < {scored[0].total_score:.3f})"
                 )
-        short_q = _truncate(question, 40)
         clar = ClarificationEvent(
             question="检测到多个综合相关性相近的数据集，请选择要分析的目标数据集：",
             options=[
                 ClarificationOption(
-                    label=_truncate(f"{c.name}（{c.code}）", 60),
-                    value=f"使用数据集 {c.code}：{short_q}",
-                    anchored_table=c.code,
+                    label=f"{index} · {business_label(c.name, c.code, c.source_table)}",
+                    value=str(c.dataset_id),
+                    anchored_table=str(c.dataset_id),
                     datasource_id=str(c.datasource_id),
                 )
-                for c in top_tied
+                for index, c in enumerate(top_tied, 1)
             ],
         )
         return TableSelectionDecision(
@@ -1447,11 +1982,13 @@ async def select_candidate_table(
     # Winner selected! Record elimination reasons for all remaining candidates.
     winner = scored[0]
     winner.status = "selected"
-    for c in scored[1:]:
-        c.status = "eliminated"
-        c.elimination_reasons.insert(
-            0, f"综合分低于入选表 {winner.code} ({c.total_score:.3f} < {winner.total_score:.3f})"
-        )
+    if not arbitration:
+        for c in scored[1:]:
+            c.status = "eliminated"
+            c.elimination_reasons.insert(
+                0,
+                f"综合分低于入选表 {winner.code} ({c.total_score:.3f} < {winner.total_score:.3f})",
+            )
     bundle = await resolve_dataset_bundle(
         session,
         user_ctx=user_ctx,
@@ -1461,7 +1998,8 @@ async def select_candidate_table(
     )
 
     # Check intra-table metric caliber conflict (generic, non-hardcoded)
-    if not clarification_selected:
+    # A generic confirmation flag cannot resolve two distinct metric formulas.
+    if not (arbitration and arbitration.modeled_fallback):
         winner_m_hits = [
             h for h in grouped_hits.get(winner.dataset_id, []) if h.entity_type == "metric"
         ]
@@ -1469,27 +2007,14 @@ async def select_candidate_table(
             question=question,
             metric_hits=winner_m_hits,
             metrics=bundle.metrics,
+            dialect=bundle.dialect,
         )
         if conflict is not None:
             m1, m2 = conflict
-            short_q = _truncate(question, 30)
-            clar = ClarificationEvent(
-                question=(
-                    f"“{short_q}”在数据集 {bundle.dataset.name} 中命中多个不同口径指标，请选择："
-                ),
-                options=[
-                    ClarificationOption(
-                        label=_truncate(f"{m1.name}（{m1.code}）", 60),
-                        value=f"{question}（按 {m1.name} {m1.code} 口径）",
-                    ),
-                    ClarificationOption(
-                        label=_truncate(f"{m2.name}（{m2.code}）", 60),
-                        value=f"{question}（按 {m2.name} {m2.code} 口径）",
-                    ),
-                ],
-            )
+            clar = metric_clarification(bundle, conflict)
             return TableSelectionDecision(
                 branch="clarification_metric_conflict",
+                arbitration=arbitration,
                 selected_bundle=bundle,
                 candidates=scored,
                 filtered_out_summary=filter_summary,
@@ -1501,12 +2026,19 @@ async def select_candidate_table(
             )
 
     return TableSelectionDecision(
-        branch="scored_selection",
+        branch="modeled_fallback"
+        if arbitration and arbitration.modeled_fallback
+        else "scored_selection",
+        arbitration=arbitration,
         selected_bundle=bundle,
         candidates=scored,
         filtered_out_summary=filter_summary,
         signals=signals,
-        notes=[f"多维综合评分选定 {winner.code} (total={winner.total_score:.3f})"],
+        notes=[
+            arbitration.reason
+            if arbitration
+            else f"多维综合评分选定 {winner.code} (total={winner.total_score:.3f})"
+        ],
         llm_assist=llm_assist,
         core_terms=eff_core_terms,
         gated_out_candidates=gated_out_candidates,

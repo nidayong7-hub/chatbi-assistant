@@ -83,6 +83,7 @@ class ChatAskRequest(BaseModel):
     dataset_id: uuid.UUID | None = None
     track: Literal["auto", "track1_spec", "track2_sql"] = "auto"
     clarification_selected: bool = False
+    selected_metric_id: uuid.UUID | None = None
     bindings: list[DimensionBinding] = Field(default_factory=list, max_length=30)
 
 

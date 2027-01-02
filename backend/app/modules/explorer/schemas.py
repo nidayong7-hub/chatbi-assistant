@@ -40,6 +40,7 @@ class ExplorerTableSchema(BaseModel):
     rowsEst: str  # noqa: N815
     domain: str
     domainKey: Literal["sales", "finance", "excel"] = "sales"  # noqa: N815
+    domainCode: str | None = None  # noqa: N815
     certified: bool = False
     guardrail: str
     columns: list[ExplorerColumnSchema] = Field(default_factory=list)

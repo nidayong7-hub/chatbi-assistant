@@ -301,7 +301,7 @@ export function DataExplorer() {
       ? `${activeTable.schema}.${activeTable.id}`
       : activeTable.id;
     router.push(
-      `/?domain=${activeTable.domainKey}&datasource_id=${encodeURIComponent(activeTable.dsId || selectedDsId || "")}&table=${encodeURIComponent(fullName)}`
+      `/?domain=${encodeURIComponent(activeTable.domainCode || activeTable.domainKey)}&datasource_id=${encodeURIComponent(activeTable.dsId || selectedDsId || "")}&table=${encodeURIComponent(fullName)}`
     );
     toast(`已挂载表 ${fullName} 至问数工作台`);
   };
@@ -850,7 +850,7 @@ export function DataExplorer() {
                               size="xs"
                               onClick={() =>
                                 router.push(
-                                  `/?domain=${activeTable.domainKey}&datasource_id=${encodeURIComponent(activeTable.dsId || selectedDsId || "")}&table=${encodeURIComponent(`${activeTable.schema}.${activeTable.id}`)}&q=${encodeURIComponent(g.q)}`
+                                  `/?domain=${encodeURIComponent(activeTable.domainCode || activeTable.domainKey)}&datasource_id=${encodeURIComponent(activeTable.dsId || selectedDsId || "")}&table=${encodeURIComponent(`${activeTable.schema}.${activeTable.id}`)}&q=${encodeURIComponent(g.q)}`
                                 )
                               }
                             >

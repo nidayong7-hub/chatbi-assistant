@@ -903,3 +903,304 @@ async def get_embedding_index_status(
             for p in profiles
         ],
     }
+
+
+async def list_embedding_entries(
+    session: AsyncSession,
+    settings: Settings,
+    *,
+    tenant_id: uuid.UUID | None = None,
+    domain_id: uuid.UUID | None = None,
+    entity_type: str | None = None,
+    status: str | None = None,
+    profile_scope: Literal["active", "all"] = "active",
+    include_unindexed: bool = True,
+    search: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Return non-secret vector index entries plus unindexed semantic assets for UI visibility."""
+    from app.db.models.tenant import DEFAULT_TENANT_ID
+
+    eff_tenant_id = tenant_id or DEFAULT_TENANT_ID
+    profile, _provider, _err_code, _err_reason = resolve_embedding_provider(settings)
+
+    domains = {
+        d.id: d
+        for d in (await session.execute(select(Domain).where(Domain.tenant_id == eff_tenant_id)))
+        .scalars()
+        .all()
+    }
+    datasets = {
+        d.id: d
+        for d in (await session.execute(select(Dataset).where(Dataset.tenant_id == eff_tenant_id)))
+        .scalars()
+        .all()
+    }
+    metrics = {
+        m.id: m
+        for m in (await session.execute(select(Metric).where(Metric.tenant_id == eff_tenant_id)))
+        .scalars()
+        .all()
+    }
+    dimensions = {
+        d.id: d
+        for d in (
+            await session.execute(select(Dimension).where(Dimension.tenant_id == eff_tenant_id))
+        )
+        .scalars()
+        .all()
+    }
+    rules = {
+        r.id: r
+        for r in (
+            await session.execute(
+                select(BusinessRule).where(BusinessRule.tenant_id == eff_tenant_id)
+            )
+        )
+        .scalars()
+        .all()
+    }
+    goldens = {
+        g.id: g
+        for g in (
+            await session.execute(select(GoldenSQL).where(GoldenSQL.tenant_id == eff_tenant_id))
+        )
+        .scalars()
+        .all()
+    }
+    catalogs = {
+        c.id: c
+        for c in (
+            await session.execute(
+                select(TableCatalogEntry).where(TableCatalogEntry.tenant_id == eff_tenant_id)
+            )
+        )
+        .scalars()
+        .all()
+    }
+
+    def _resolve_asset(
+        et: str, eid: uuid.UUID
+    ) -> tuple[str, str, uuid.UUID | None, uuid.UUID | None, bool]:
+        if et == "dataset":
+            ds = datasets.get(eid)
+            if ds:
+                return ds.name, ds.code, ds.domain_id, ds.id, not ds.is_active
+        elif et == "metric":
+            m = metrics.get(eid)
+            if m:
+                ds = datasets.get(m.dataset_id)
+                return (
+                    m.name,
+                    m.code,
+                    ds.domain_id if ds else None,
+                    m.dataset_id,
+                    m.status != "certified",
+                )
+        elif et == "dimension":
+            d = dimensions.get(eid)
+            if d:
+                ds = datasets.get(d.dataset_id)
+                return d.name, d.code, ds.domain_id if ds else None, d.dataset_id, False
+        elif et == "business_rule":
+            r = rules.get(eid)
+            if r:
+                ds = datasets.get(r.dataset_id) if r.dataset_id else None
+                return r.title, r.rule_type, r.domain_id, r.dataset_id, not r.is_active
+        elif et == "golden_sql":
+            g = goldens.get(eid)
+            if g:
+                ds = datasets.get(g.dataset_id)
+                return (
+                    g.question[:80],
+                    g.code or "golden_sql",
+                    ds.domain_id if ds else None,
+                    g.dataset_id,
+                    False,
+                )
+        elif et == "table_catalog":
+            c = catalogs.get(eid)
+            if c:
+                code_text = f"{c.schema_name}.{c.table_name}" if c.schema_name else c.table_name
+                return (
+                    c.display_name or code_text,
+                    code_text,
+                    c.domain_id,
+                    c.dataset_id,
+                    not c.is_active,
+                )
+        return str(eid)[:8], et, None, None, True
+
+    emb_stmt = (
+        select(SemanticEmbedding)
+        .where(SemanticEmbedding.tenant_id == eff_tenant_id)
+        .order_by(SemanticEmbedding.updated_at.desc(), SemanticEmbedding.created_at.desc())
+    )
+    if profile_scope == "active" and profile is not None:
+        emb_stmt = emb_stmt.where(
+            SemanticEmbedding.model_name == profile.model_name,
+            SemanticEmbedding.model_version == profile.model_version,
+            SemanticEmbedding.dimension == profile.dimension,
+        )
+    emb_rows = list((await session.execute(emb_stmt)).scalars().all())
+
+    entries: list[dict[str, Any]] = []
+    seen_active_keys: set[tuple[str, uuid.UUID]] = set()
+    status_summary: dict[str, int] = {}
+
+    for row in emb_rows:
+        name, code, dom_id, ds_id, is_orphan = _resolve_asset(row.entity_type, row.entity_id)
+        eff_dom_id = row.domain_id or dom_id
+        if domain_id is not None and eff_dom_id != domain_id:
+            continue
+        if entity_type and row.entity_type != entity_type:
+            continue
+        has_vector = row.embedding is not None and len(row.embedding) > 0
+        eff_status = "deleted_orphan" if is_orphan and row.status != "invalidated" else row.status
+        if profile is not None and (
+            row.model_name != profile.model_name
+            or row.model_version != profile.model_version
+            or row.dimension != profile.dimension
+        ):
+            seen_active_key = False
+        else:
+            seen_active_keys.add((row.entity_type, row.entity_id))
+            seen_active_key = True
+
+        status_summary[eff_status] = status_summary.get(eff_status, 0) + 1
+        entries.append(
+            {
+                "id": str(row.id),
+                "entity_type": row.entity_type,
+                "entity_id": str(row.entity_id),
+                "entity_name": name,
+                "entity_code": code,
+                "domain_id": str(eff_dom_id) if eff_dom_id else None,
+                "domain_name": (
+                    domains[eff_dom_id].name if eff_dom_id and eff_dom_id in domains else None
+                ),
+                "dataset_id": str(row.dataset_id or ds_id) if (row.dataset_id or ds_id) else None,
+                "provider": row.provider,
+                "model_name": row.model_name,
+                "model_version": row.model_version,
+                "dimension": row.dimension,
+                "is_current_profile": seen_active_key,
+                "content_hash": row.content_hash[:12] if row.content_hash else "",
+                "status": eff_status,
+                "has_vector": has_vector,
+                "vector_dim": len(row.embedding) if has_vector and row.embedding else 0,
+                "no_egress": row.no_egress,
+                "is_sensitive": row.is_sensitive,
+                "error_code": row.error_code,
+                "error_message": row.error_message,
+                "indexed_at": row.indexed_at.isoformat() if row.indexed_at else None,
+                "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+            }
+        )
+
+    # Include unindexed semantic assets in active scope so users can spot pending additions.
+    if profile_scope == "active" and include_unindexed and (not status or status == "unindexed"):
+        candidates: list[tuple[str, uuid.UUID, str, str, uuid.UUID | None, uuid.UUID | None]] = []
+        for ds in datasets.values():
+            if ds.is_active:
+                candidates.append(("dataset", ds.id, ds.name, ds.code, ds.domain_id, ds.id))
+        for m in metrics.values():
+            m_ds = datasets.get(m.dataset_id)
+            candidates.append(
+                ("metric", m.id, m.name, m.code, m_ds.domain_id if m_ds else None, m.dataset_id)
+            )
+        for d in dimensions.values():
+            d_ds = datasets.get(d.dataset_id)
+            candidates.append(
+                ("dimension", d.id, d.name, d.code, d_ds.domain_id if d_ds else None, d.dataset_id)
+            )
+        for r in rules.values():
+            if r.is_active:
+                candidates.append(
+                    ("business_rule", r.id, r.title, r.rule_type, r.domain_id, r.dataset_id)
+                )
+        for g in goldens.values():
+            g_ds = datasets.get(g.dataset_id)
+            candidates.append(
+                (
+                    "golden_sql",
+                    g.id,
+                    g.question[:80],
+                    g.code or "golden_sql",
+                    g_ds.domain_id if g_ds else None,
+                    g.dataset_id,
+                )
+            )
+        for c in catalogs.values():
+            if c.is_active:
+                code_text = f"{c.schema_name}.{c.table_name}" if c.schema_name else c.table_name
+                candidates.append(
+                    (
+                        "table_catalog",
+                        c.id,
+                        c.display_name or code_text,
+                        code_text,
+                        c.domain_id,
+                        c.dataset_id,
+                    )
+                )
+
+        for et, eid, name, code, dom_id, ds_id in candidates:
+            if (et, eid) in seen_active_keys:
+                continue
+            if domain_id is not None and dom_id != domain_id:
+                continue
+            if entity_type and et != entity_type:
+                continue
+            status_summary["unindexed"] = status_summary.get("unindexed", 0) + 1
+            entries.append(
+                {
+                    "id": f"unindexed:{et}:{eid}",
+                    "entity_type": et,
+                    "entity_id": str(eid),
+                    "entity_name": name,
+                    "entity_code": code,
+                    "domain_id": str(dom_id) if dom_id else None,
+                    "domain_name": (domains[dom_id].name if dom_id and dom_id in domains else None),
+                    "dataset_id": str(ds_id) if ds_id else None,
+                    "provider": profile.provider if profile else "",
+                    "model_name": profile.model_name if profile else "",
+                    "model_version": profile.model_version if profile else "",
+                    "dimension": profile.dimension if profile else 0,
+                    "is_current_profile": True,
+                    "content_hash": "",
+                    "status": "unindexed",
+                    "has_vector": False,
+                    "vector_dim": 0,
+                    "no_egress": False,
+                    "is_sensitive": False,
+                    "error_code": None,
+                    "error_message": None,
+                    "indexed_at": None,
+                    "updated_at": None,
+                }
+            )
+
+    if status:
+        entries = [e for e in entries if e["status"] == status]
+
+    kw = (search or "").strip().lower()
+    if kw:
+        entries = [
+            e
+            for e in entries
+            if kw in e["entity_name"].lower()
+            or kw in e["entity_code"].lower()
+            or kw in e["entity_type"].lower()
+            or kw in (e["error_code"] or "").lower()
+            or kw in (e["content_hash"] or "").lower()
+        ]
+
+    total = len(entries)
+    sliced = entries[offset : offset + limit]
+    return {
+        "total": total,
+        "status_summary": status_summary,
+        "items": sliced,
+    }

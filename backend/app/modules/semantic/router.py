@@ -26,6 +26,7 @@ from app.modules.semantic.embeddings import (
     SyncMode,
     get_embedding_index_status,
     invalidate_entity_embeddings,
+    list_embedding_entries,
     resolve_embedding_provider,
 )
 from app.modules.semantic.repository import SemanticRepository
@@ -589,6 +590,35 @@ async def get_embeddings_status(
 ) -> dict[str, Any]:
     return await get_embedding_index_status(
         session, settings, tenant_id=ctx.effective_tenant_id, domain_id=domain_id
+    )
+
+
+@router.get("/embeddings/entries")
+async def list_embeddings_entries(
+    domain_id: uuid.UUID | None = Query(default=None),
+    entity_type: str | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    profile_scope: Literal["active", "all"] = Query(default="active"),
+    include_unindexed: bool = Query(default=True),
+    search: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    ctx: UserSecurityContext = Depends(require_operation("governance:manage")),
+    session: AsyncSession = Depends(get_db_session),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    return await list_embedding_entries(
+        session,
+        settings,
+        tenant_id=ctx.effective_tenant_id,
+        domain_id=domain_id,
+        entity_type=entity_type,
+        status=status_filter,
+        profile_scope=profile_scope,
+        include_unindexed=include_unindexed,
+        search=search,
+        limit=limit,
+        offset=offset,
     )
 
 

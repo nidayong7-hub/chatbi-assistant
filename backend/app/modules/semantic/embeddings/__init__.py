@@ -16,6 +16,7 @@ from app.modules.semantic.embeddings.indexer import (
     invalidate_dataset_embeddings,
     invalidate_domain_embeddings,
     invalidate_entity_embeddings,
+    list_embedding_entries,
     load_embedding_documents,
     mark_entity_stale,
 )
@@ -44,6 +45,7 @@ __all__ = [
     "invalidate_domain_embeddings",
     "invalidate_entity_embeddings",
     "load_embedding_documents",
+    "list_embedding_entries",
     "mark_entity_stale",
     "normalize_embedding_endpoint",
     "resolve_embedding_api_key",

@@ -4,10 +4,10 @@ import { DomainOptions } from "./domain-options";
 import * as React from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
-
   ArrowUpDown,
   BookOpen,
   Compass,
+  Database,
   Plus,
   RefreshCw,
   Scale,
@@ -35,15 +35,25 @@ import type { ValueConflict } from "@/types/contracts";
 import { MetricDialog } from "@/components/semantic/metric-dialog";
 import { YamlModal } from "@/components/semantic/yaml-modal";
 import {
-
   SemanticCreateModal,
 } from "@/components/semantic/create-modals";
+import { EmbeddingsIndexPanel } from "@/components/semantic/embeddings-panel";
 import { api, getSessionEpoch, isAbortError, USE_MOCK } from "@/lib/api";
 import { formatSafeErrorForUser } from "@/lib/authz";
 import { cn } from "@/lib/utils";
-import type { SemanticMetric, SemanticDimension, SemanticDomainItem } from "@/types/contracts";
+import type {
+  EmbeddingEntryItem,
+  SemanticDimension,
+  SemanticDomainItem,
+  SemanticMetric,
+} from "@/types/contracts";
 
-type SemanticTab = "metrics" | "dimensions" | "business_rules" | "golden_sqls";
+type SemanticTab =
+  | "metrics"
+  | "dimensions"
+  | "business_rules"
+  | "golden_sqls"
+  | "embeddings";
 
 export function SemanticLayer() {
   const router = useRouter();
@@ -70,6 +80,9 @@ export function SemanticLayer() {
     null
   );
   const [domains, setDomains] = React.useState<SemanticDomainItem[]>([]);
+  const [embeddingMap, setEmbeddingMap] = React.useState<Record<string, EmbeddingEntryItem>>({});
+  const [staleEntityKeys, setStaleEntityKeys] = React.useState<Set<string>>(() => new Set());
+  const [syncingEntityKey, setSyncingEntityKey] = React.useState<string | null>(null);
   const [activeDomainCode, setActiveDomainCode] = React.useState<string>("");
   const activeDomainCodeRef = React.useRef<string>("");
   const [loadingWorkspace, setLoadingWorkspace] = React.useState<boolean>(!USE_MOCK);
@@ -184,8 +197,38 @@ export function SemanticLayer() {
     ]
   );
 
+  const loadEmbeddingMap = React.useCallback(async () => {
+    if (USE_MOCK) {
+      setEmbeddingMap({});
+      return;
+    }
+    try {
+      const resp = await api.getEmbeddingEntries({
+        profile_scope: "active",
+        include_unindexed: false,
+        limit: 500,
+      });
+      const map: Record<string, EmbeddingEntryItem> = {};
+      for (const item of resp.items ?? []) {
+        map[`${item.entity_type}:${item.entity_id}`] = item;
+      }
+      setEmbeddingMap(map);
+      setStaleEntityKeys((prev) => {
+        const next = new Set<string>();
+        for (const k of prev) {
+          const cur = map[k];
+          if (cur && cur.status === "stale") next.add(k);
+        }
+        return next;
+      });
+    } catch {
+      // Non-admin roles (without governance:manage) skip vector index badges silently.
+    }
+  }, []);
+
   React.useEffect(() => {
     void loadSemanticWorkspace();
+    void loadEmbeddingMap();
     return () => {
       loadSeqRef.current += 1;
       workspaceAbortRef.current?.abort();
@@ -196,7 +239,74 @@ export function SemanticLayer() {
   const refreshCurrentDomain = () => {
     if (!USE_MOCK && activeDomainCodeRef.current === activeDomainCode) {
       void loadSemanticWorkspace(activeDomainCode);
+      void loadEmbeddingMap();
     }
+  };
+
+  const renderVectorBadge = (
+    entityType: "metric" | "dimension" | "business_rule" | "golden_sql",
+    entityId?: string
+  ) => {
+    if (USE_MOCK || !entityId) return null;
+    const key = `${entityType}:${entityId}`;
+    const isStaleLocal = staleEntityKeys.has(key);
+    const entry = embeddingMap[key];
+    const status = isStaleLocal ? "stale" : entry?.status ?? "unindexed";
+    const meta =
+      status === "ready"
+        ? { label: "已索引", variant: "emerald" as const }
+        : status === "stale"
+        ? { label: "未同步·已变更", variant: "amber" as const }
+        : status === "blocked_no_egress"
+        ? { label: "禁出网", variant: "indigo" as const }
+        : status === "failed" || status === "deleted_orphan"
+        ? { label: "索引异常", variant: "rose" as const }
+        : status === "invalidated"
+        ? { label: "已失效", variant: "slate" as const }
+        : { label: "未索引", variant: "amber" as const };
+    const busy = syncingEntityKey === key;
+    return (
+      <span className="inline-flex items-center gap-1">
+        <TrustBadge
+          variant={meta.variant}
+          title={
+            entry?.content_hash
+              ? `向量状态: ${status} · #${entry.content_hash}`
+              : `向量状态: ${status}`
+          }
+        >
+          {meta.label}
+        </TrustBadge>
+        {(status === "stale" ||
+          status === "unindexed" ||
+          status === "failed" ||
+          status === "invalidated") && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={async (e) => {
+              e.stopPropagation();
+              setSyncingEntityKey(key);
+              try {
+                await api.syncEmbeddings({
+                  mode: "incremental",
+                  domain_id: entry?.domain_id ?? null,
+                });
+                await loadEmbeddingMap();
+                toast("已触发增量向量同步");
+              } catch (err) {
+                toast(formatSafeErrorForUser(err, canViewDevTrace, "向量同步失败"));
+              } finally {
+                setSyncingEntityKey(null);
+              }
+            }}
+            className="rounded border border-cb-border bg-cb-surface px-1.5 py-[1px] text-[10.5px] font-medium text-cb-primary hover:bg-cb-primary-soft disabled:opacity-50"
+          >
+            {busy ? "同步中" : "同步"}
+          </button>
+        )}
+      </span>
+    );
   };
 
   // LIVE workspaces contain one domain. Load its data before filtering by name.
@@ -246,7 +356,8 @@ export function SemanticLayer() {
       t === "metrics" ||
       t === "dimensions" ||
       t === "business_rules" ||
-      t === "golden_sqls"
+      t === "golden_sqls" ||
+      t === "embeddings"
     ) {
       setTab(t);
       if (q && t === "dimensions") setDKw(q);
@@ -321,18 +432,20 @@ export function SemanticLayer() {
     dimensions: "新建维度",
     business_rules: "新建规则",
     golden_sqls: "新建标准问答",
+    embeddings: "新建指标",
   };
 
   const tabItems: {
     key: SemanticTab;
     label: string;
-    count: number;
+    count: number | string;
     icon: React.ComponentType<{ className?: string }>;
   }[] = [
     { key: "metrics", label: "指标管理", count: metrics.length, icon: BookOpen },
     { key: "dimensions", label: "维度管理", count: dimensions.length, icon: Compass },
     { key: "business_rules", label: "业务规则", count: rules.length, icon: Scale },
     { key: "golden_sqls", label: "标准问答", count: goldenSqls.length, icon: Star },
+    { key: "embeddings", label: "向量索引", count: "pgvector", icon: Database },
   ];
 
   const ruleTypeLabel = (t: string) =>
@@ -599,6 +712,7 @@ export function SemanticLayer() {
                         <td className="px-3 py-2.5">
                           <div className="flex flex-wrap gap-1">
                             <MetricStatusBadge status={m.status} />
+                            {renderVectorBadge("metric", m.recordId)}
                             {m.compute_mode === "python" && <TrustBadge variant="indigo">Python</TrustBadge>}
                             {m.noEgress && (
                               <TrustBadge variant="rose">no_egress</TrustBadge>
@@ -748,6 +862,9 @@ export function SemanticLayer() {
                         </td>
                         <td className="px-3">
                           <ModeBadge d={d} />
+                          <div className="mt-1">
+                            {renderVectorBadge("dimension", d.recordId ?? undefined)}
+                          </div>
                           <p className="mt-1 text-xs text-cb-text-3">{d.domain}</p>
                         </td>
                         <td className="px-3 font-mono text-xs">
@@ -934,7 +1051,12 @@ export function SemanticLayer() {
                                   : x
                               )
                             );
-                            toast(`规则 ${r.id} 已${checked ? "启用" : "停用"}`);
+                            setStaleEntityKeys((prev) => {
+                              const next = new Set(prev);
+                              next.add(`business_rule:${targetId}`);
+                              return next;
+                            });
+                            toast(`规则 ${r.id} 已${checked ? "启用" : "停用"}（向量待同步）`);
                           } catch (err) {
                             if (
                               activeDomainCodeRef.current !== targetDomain ||
@@ -1053,6 +1175,7 @@ export function SemanticLayer() {
                         >
                           {g.status === "已验证" ? "✓ 已验证" : "⏳ 待复核"}
                         </TrustBadge>
+                        {renderVectorBadge("golden_sql", g.id)}
                         <TrustBadge
                           variant={
                             g.source === "反馈池晋升" ? "purple" : "slate"
@@ -1104,6 +1227,17 @@ export function SemanticLayer() {
             </div>
           </div>
         )}
+
+        {/* ============ TAB 5: EMBEDDINGS ============ */}
+        {tab === "embeddings" && (
+          <EmbeddingsIndexPanel
+            domains={domains}
+            activeDomainCode={activeDomainCode}
+            canViewDevTrace={canViewDevTrace}
+            toast={toast}
+            onChanged={loadEmbeddingMap}
+          />
+        )}
       </div>
 
       <YamlModal
@@ -1142,10 +1276,24 @@ export function SemanticLayer() {
             setEditing(null);
             setCreateMode(null);
           }}
-          onSaved={refreshCurrentDomain}
+          onSaved={() => {
+            if (editing?.recordId) {
+              setStaleEntityKeys((prev) => {
+                const next = new Set(prev);
+                next.add(`metric:${editing.recordId}`);
+                return next;
+              });
+            }
+            refreshCurrentDomain();
+          }}
         />
       ) : (
-        <SemanticCreateModal domains={domains} domainCode={activeDomainCode} mode={createMode} onClose={() => setCreateMode(null)} />
+        <SemanticCreateModal
+          domains={domains}
+          domainCode={activeDomainCode}
+          mode={createMode === "embeddings" ? null : createMode}
+          onClose={() => setCreateMode(null)}
+        />
       )}
     </div>
   );

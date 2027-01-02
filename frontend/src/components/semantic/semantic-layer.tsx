@@ -38,8 +38,14 @@ import {
   SemanticCreateModal,
 } from "@/components/semantic/create-modals";
 import { EmbeddingsIndexPanel } from "@/components/semantic/embeddings-panel";
+import { SyncOutcomeBanner } from "@/components/semantic/sync-feedback-banner";
 import { api, getSessionEpoch, isAbortError, USE_MOCK } from "@/lib/api";
 import { formatSafeErrorForUser } from "@/lib/authz";
+import {
+  describeEmbeddingReason,
+  summarizeSyncOutcome,
+  type SyncOutcomeSummary,
+} from "@/lib/embedding-sync";
 import { cn } from "@/lib/utils";
 import type {
   EmbeddingEntryItem,
@@ -59,6 +65,7 @@ export function SemanticLayer() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const {
+    user,
     canViewDevTrace,
     metrics,
     setMetrics,
@@ -71,6 +78,10 @@ export function SemanticLayer() {
     openMetricDrawer,
     toast,
   } = useApp();
+  const canManageEmbeddings =
+    !USE_MOCK &&
+    Array.isArray(user?.capabilities) &&
+    user.capabilities.includes("governance:manage");
 
   const [tab, setTab] = React.useState<SemanticTab>("metrics");
   const [yamlOpen, setYamlOpen] = React.useState(false);
@@ -83,8 +94,20 @@ export function SemanticLayer() {
   const [embeddingMap, setEmbeddingMap] = React.useState<Record<string, EmbeddingEntryItem>>({});
   const [staleEntityKeys, setStaleEntityKeys] = React.useState<Set<string>>(() => new Set());
   const [syncingEntityKey, setSyncingEntityKey] = React.useState<string | null>(null);
+  const syncInFlightRef = React.useRef(false);
+  const [lastSyncOutcome, setLastSyncOutcome] = React.useState<{
+    domainCode: string;
+    outcome: SyncOutcomeSummary;
+  } | null>(null);
+  const [focusIncrementalSignal, setFocusIncrementalSignal] = React.useState(0);
+  const embeddingLoadSeqRef = React.useRef(0);
+  const embeddingAbortRef = React.useRef<AbortController | null>(null);
   const [activeDomainCode, setActiveDomainCode] = React.useState<string>("");
   const activeDomainCodeRef = React.useRef<string>("");
+  const activeDomain = React.useMemo(
+    () => domains.find((d) => d.code === activeDomainCode) ?? null,
+    [activeDomainCode, domains]
+  );
   const [loadingWorkspace, setLoadingWorkspace] = React.useState<boolean>(!USE_MOCK);
   const [workspaceError, setWorkspaceError] = React.useState<string | null>(null);
   const [editingDim, setEditingDim] = React.useState<SemanticDimension | null>(null);
@@ -131,6 +154,9 @@ export function SemanticLayer() {
         setDetailDim(null);
         setCreateMode(null);
         setYamlOpen(false);
+        setEmbeddingMap({});
+        setStaleEntityKeys(new Set());
+        setLastSyncOutcome(null);
       };
       if (domainCode) selectDomain(domainCode);
       try {
@@ -197,61 +223,193 @@ export function SemanticLayer() {
     ]
   );
 
-  const loadEmbeddingMap = React.useCallback(async () => {
-    if (USE_MOCK) {
-      setEmbeddingMap({});
-      return;
-    }
-    try {
-      const resp = await api.getEmbeddingEntries({
-        profile_scope: "active",
-        include_unindexed: false,
-        limit: 500,
-      });
-      const map: Record<string, EmbeddingEntryItem> = {};
-      for (const item of resp.items ?? []) {
-        map[`${item.entity_type}:${item.entity_id}`] = item;
+  const loadEmbeddingMap = React.useCallback(
+    async (explicitDomainId?: string): Promise<Record<string, EmbeddingEntryItem> | null> => {
+      if (USE_MOCK || !canManageEmbeddings) {
+        setEmbeddingMap({});
+        return null;
       }
-      setEmbeddingMap(map);
-      setStaleEntityKeys((prev) => {
-        const next = new Set<string>();
-        for (const k of prev) {
-          const cur = map[k];
-          if (cur && cur.status === "stale") next.add(k);
+      const targetDomainId = explicitDomainId ?? activeDomain?.id;
+      if (!targetDomainId) {
+        setEmbeddingMap({});
+        return null;
+      }
+      embeddingAbortRef.current?.abort();
+      const controller = new AbortController();
+      embeddingAbortRef.current = controller;
+      const seq = ++embeddingLoadSeqRef.current;
+      const reqEpoch = getSessionEpoch();
+      try {
+        const resp = await api.getEmbeddingEntries(
+          {
+            domain_id: targetDomainId,
+            profile_scope: "active",
+            include_unindexed: false,
+            limit: 500,
+          },
+          controller.signal
+        );
+        if (
+          seq !== embeddingLoadSeqRef.current ||
+          reqEpoch !== getSessionEpoch() ||
+          controller.signal.aborted
+        ) {
+          return null;
         }
-        return next;
-      });
-    } catch {
-      // Non-admin roles (without governance:manage) skip vector index badges silently.
-    }
-  }, []);
+        const map: Record<string, EmbeddingEntryItem> = {};
+        for (const item of resp.items ?? []) {
+          map[`${item.entity_type}:${item.entity_id}`] = item;
+        }
+        setEmbeddingMap(map);
+        setStaleEntityKeys((prev) => {
+          const next = new Set<string>();
+          for (const k of prev) {
+            const cur = map[k];
+            if (cur && cur.status === "stale") next.add(k);
+          }
+          return next;
+        });
+        return map;
+      } catch (err) {
+        if (isAbortError(err)) return null;
+        return null;
+      }
+    },
+    [activeDomain?.id, canManageEmbeddings]
+  );
 
   React.useEffect(() => {
     void loadSemanticWorkspace();
-    void loadEmbeddingMap();
     return () => {
       loadSeqRef.current += 1;
       workspaceAbortRef.current?.abort();
+      embeddingLoadSeqRef.current += 1;
+      embeddingAbortRef.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  React.useEffect(() => {
+    if (USE_MOCK || !canManageEmbeddings || !activeDomain?.id) {
+      setEmbeddingMap({});
+      return;
+    }
+    void loadEmbeddingMap(activeDomain.id);
+  }, [activeDomain?.id, canManageEmbeddings, loadEmbeddingMap]);
+
   const refreshCurrentDomain = () => {
     if (!USE_MOCK && activeDomainCodeRef.current === activeDomainCode) {
       void loadSemanticWorkspace(activeDomainCode);
-      void loadEmbeddingMap();
+      if (canManageEmbeddings && activeDomain?.id) {
+        void loadEmbeddingMap(activeDomain.id);
+      }
+    }
+  };
+
+  const openEmbeddingsForCurrentDomain = () => {
+    if (!canManageEmbeddings) {
+      toast("需管理员权限（governance:manage）才能访问向量索引增量同步。");
+      return;
+    }
+    if (!activeDomain) {
+      toast("请先等待当前业务域加载完成。");
+      return;
+    }
+    setTab("embeddings");
+    setFocusIncrementalSignal((v) => v + 1);
+  };
+
+  const handleQuickSync = async (
+    entityType: "metric" | "dimension" | "business_rule" | "golden_sql",
+    entityId: string,
+    entryDomainId?: string | null
+  ) => {
+    if (!canManageEmbeddings) {
+      toast("需管理员权限（governance:manage）才能执行向量同步。");
+      return;
+    }
+    if (syncInFlightRef.current || syncingEntityKey !== null) return;
+    const targetDomainId = activeDomain?.id ?? null;
+    if (!targetDomainId) {
+      toast("尚未确认当前业务域，已取消同步以避免误触发跨域同步。");
+      return;
+    }
+    if (entryDomainId && entryDomainId !== targetDomainId) {
+      toast("条目所属业务域与当前业务域不一致，已取消同步。");
+      return;
+    }
+    const key = `${entityType}:${entityId}`;
+    const targetDomainCode = activeDomainCode;
+    syncInFlightRef.current = true;
+    setSyncingEntityKey(key);
+    try {
+      const rep = await api.syncEmbeddings({
+        mode: "incremental",
+        domain_id: targetDomainId,
+      });
+      if (activeDomainCodeRef.current !== targetDomainCode) {
+        return;
+      }
+      const refreshedMap = await loadEmbeddingMap(targetDomainId);
+      if (activeDomainCodeRef.current !== targetDomainCode) {
+        return;
+      }
+      const refreshedEntry = refreshedMap ? refreshedMap[key] ?? null : null;
+      const baseOutcome = summarizeSyncOutcome(rep, refreshedEntry);
+      const outcome: SyncOutcomeSummary =
+        refreshedMap === null
+          ? {
+              ...baseOutcome,
+              targetHint: "状态刷新失败，请稍后手动刷新以确认最新状态。",
+            }
+          : baseOutcome;
+      setLastSyncOutcome({ domainCode: targetDomainCode, outcome });
+      toast(
+        outcome.targetHint ? `${outcome.message} ${outcome.targetHint}` : outcome.message
+      );
+    } catch (err) {
+      const safeErr = formatSafeErrorForUser(err, canViewDevTrace, "向量同步失败");
+      if (activeDomainCodeRef.current === targetDomainCode) {
+        setLastSyncOutcome({
+          domainCode: targetDomainCode,
+          outcome: {
+            kind: "failed",
+            mode: "incremental",
+            totalCandidates: 0,
+            embeddedCount: 0,
+            skippedUnchanged: 0,
+            skippedNoEgress: 0,
+            skippedIneligible: 0,
+            skippedTotal: 0,
+            invalidatedCount: 0,
+            failedCount: 0,
+            skipReasonCounts: {},
+            hasRestrictedSkip: false,
+            title: "增量同步失败",
+            message: safeErr,
+            detailHint: null,
+            targetHint: null,
+          },
+        });
+      }
+      toast(safeErr);
+    } finally {
+      syncInFlightRef.current = false;
+      setSyncingEntityKey(null);
     }
   };
 
   const renderVectorBadge = (
     entityType: "metric" | "dimension" | "business_rule" | "golden_sql",
-    entityId?: string
+    entityId?: string,
+    opts?: { allowSync?: boolean }
   ) => {
-    if (USE_MOCK || !entityId) return null;
+    if (USE_MOCK || !canManageEmbeddings || !entityId) return null;
     const key = `${entityType}:${entityId}`;
     const isStaleLocal = staleEntityKeys.has(key);
     const entry = embeddingMap[key];
     const status = isStaleLocal ? "stale" : entry?.status ?? "unindexed";
+    const reason = describeEmbeddingReason(entry?.error_code, status);
     const meta =
       status === "ready"
         ? { label: "已索引", variant: "emerald" as const }
@@ -260,54 +418,61 @@ export function SemanticLayer() {
         : status === "blocked_no_egress"
         ? { label: "禁出网", variant: "indigo" as const }
         : status === "failed" || status === "deleted_orphan"
-        ? { label: "索引异常", variant: "rose" as const }
-        : status === "invalidated"
-        ? { label: "已失效", variant: "slate" as const }
-        : { label: "未索引", variant: "amber" as const };
-    const busy = syncingEntityKey === key;
-    return (
-      <span className="inline-flex items-center gap-1">
-        <TrustBadge
-          variant={meta.variant}
-          title={
-            entry?.content_hash
-              ? `向量状态: ${status} · #${entry.content_hash}`
-              : `向量状态: ${status}`
+        ? {
+            label: reason.category === "failure" ? "同步失败" : "索引异常",
+            variant: "rose" as const,
           }
-        >
+        : status === "invalidated"
+        ? {
+            label:
+              reason.shortLabel && reason.shortLabel !== "已失效"
+                ? `已失效 · ${reason.shortLabel}`
+                : "已失效",
+            variant:
+              reason.category === "restricted" || reason.category === "policy"
+                ? ("amber" as const)
+                : ("slate" as const),
+          }
+        : { label: "未索引", variant: "amber" as const };
+    const titleParts = [`向量状态: ${status}`];
+    if (reason.message) titleParts.push(reason.message);
+    if (entry?.content_hash) titleParts.push(`#${entry.content_hash}`);
+    const isThisBusy = syncingEntityKey === key;
+    const anySyncBusy = syncingEntityKey !== null;
+    const allowSync = opts?.allowSync !== false;
+    return (
+      <span className="inline-flex flex-wrap items-center gap-1">
+        <TrustBadge variant={meta.variant} title={titleParts.join(" · ")}>
           {meta.label}
         </TrustBadge>
-        {(status === "stale" ||
-          status === "unindexed" ||
-          status === "failed" ||
-          status === "invalidated") && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={async (e) => {
-              e.stopPropagation();
-              setSyncingEntityKey(key);
-              try {
-                await api.syncEmbeddings({
-                  mode: "incremental",
-                  domain_id: entry?.domain_id ?? null,
-                });
-                await loadEmbeddingMap();
-                toast("已触发增量向量同步");
-              } catch (err) {
-                toast(formatSafeErrorForUser(err, canViewDevTrace, "向量同步失败"));
-              } finally {
-                setSyncingEntityKey(null);
-              }
-            }}
-            className="rounded border border-cb-border bg-cb-surface px-1.5 py-[1px] text-[10.5px] font-medium text-cb-primary hover:bg-cb-primary-soft disabled:opacity-50"
-          >
-            {busy ? "同步中" : "同步"}
-          </button>
-        )}
+        {allowSync &&
+          (status === "stale" ||
+            status === "unindexed" ||
+            status === "failed" ||
+            status === "invalidated") && (
+            <button
+              type="button"
+              disabled={anySyncBusy || !activeDomain?.id}
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleQuickSync(entityType, entityId, entry?.domain_id);
+              }}
+              className="rounded border border-cb-border bg-cb-surface px-1.5 py-[1px] text-[10.5px] font-medium text-cb-primary hover:bg-cb-primary-soft disabled:opacity-50"
+            >
+              {isThisBusy ? "同步中" : "同步"}
+            </button>
+          )}
       </span>
     );
   };
+
+  const currentSyncBanner =
+    lastSyncOutcome && lastSyncOutcome.domainCode === activeDomainCode ? (
+      <SyncOutcomeBanner
+        outcome={lastSyncOutcome.outcome}
+        onDismiss={() => setLastSyncOutcome(null)}
+      />
+    ) : null;
 
   // LIVE workspaces contain one domain. Load its data before filtering by name.
   const filterDomain = (name: string, setFilter: (name: string) => void) => {
@@ -562,6 +727,7 @@ export function SemanticLayer() {
         {/* ============ TAB 1: METRICS ============ */}
         {tab === "metrics" && (
           <div className="flex flex-col gap-3">
+            {currentSyncBanner}
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
               {[
                 {
@@ -776,6 +942,7 @@ export function SemanticLayer() {
         {/* ============ TAB 2: DIMENSIONS ============ */}
         {tab === "dimensions" && (
           <div className="flex flex-col gap-3">
+            {currentSyncBanner}
             <Conflicts items={warnings}/>
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-cb-border bg-cb-surface px-3 py-2.5">
               <div className="flex flex-wrap items-center gap-2">
@@ -961,9 +1128,30 @@ export function SemanticLayer() {
                   ✓ 仅看已启用
                 </button>
               </div>
-              <span className="tabular text-[12px] text-cb-text-3">
-                共 {filteredRules.length} 条规则
-              </span>
+              <div className="flex items-center gap-2.5">
+                {!USE_MOCK && (
+                  canManageEmbeddings ? (
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      disabled={!activeDomain || !workspaceReady}
+                      onClick={openEmbeddingsForCurrentDomain}
+                      title="定位到当前业务域的向量索引增量同步入口（不会自动执行同步）"
+                      className="border-cb-primary-border bg-cb-primary-soft font-medium text-cb-primary hover:bg-blue-100"
+                    >
+                      <Database className="h-3.5 w-3.5" />
+                      去向量索引增量同步
+                    </Button>
+                  ) : (
+                    <span className="text-[11.5px] text-cb-text-3">
+                      向量索引同步需管理员权限（governance:manage）
+                    </span>
+                  )
+                )}
+                <span className="tabular text-[12px] text-cb-text-3">
+                  共 {filteredRules.length} 条规则
+                </span>
+              </div>
             </div>
 
             <div className="flex flex-col gap-2.5">
@@ -1003,6 +1191,9 @@ export function SemanticLayer() {
                           {r.priority}
                         </TrustBadge>
                         <TrustBadge variant="slate">{r.domain}</TrustBadge>
+                        {renderVectorBadge("business_rule", r.recordId ?? undefined, {
+                          allowSync: false,
+                        })}
                       </div>
                       <p className="mt-1.5 text-[12.5px] leading-relaxed text-cb-text-2">
                         {r.desc}
@@ -1091,6 +1282,7 @@ export function SemanticLayer() {
         {/* ============ TAB 4: GOLDEN SQLS ============ */}
         {tab === "golden_sqls" && (
           <div className="flex flex-col gap-3">
+            {currentSyncBanner}
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-cb-border bg-cb-surface px-3 py-2.5">
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative">
@@ -1234,8 +1426,15 @@ export function SemanticLayer() {
             domains={domains}
             activeDomainCode={activeDomainCode}
             canViewDevTrace={canViewDevTrace}
+            canManage={canManageEmbeddings}
+            focusIncrementalSignal={focusIncrementalSignal}
             toast={toast}
-            onChanged={loadEmbeddingMap}
+            onChanged={() => {
+              if (canManageEmbeddings && activeDomain?.id) {
+                return loadEmbeddingMap(activeDomain.id).then(() => undefined);
+              }
+              return undefined;
+            }}
           />
         )}
       </div>

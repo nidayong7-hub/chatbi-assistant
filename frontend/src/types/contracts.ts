@@ -178,6 +178,7 @@ export interface EmbeddingSyncReportResponse {
   error_code: string | null;
   error_reason: string | null;
   per_type: Record<string, Record<string, number>>;
+  skip_reason_counts?: Record<string, number>;
 }
 
 export interface ActiveTenantContext {

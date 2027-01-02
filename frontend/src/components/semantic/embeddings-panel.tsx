@@ -12,8 +12,14 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { TrustBadge } from "@/components/shared/trust-badge";
+import { SyncOutcomeBanner } from "@/components/semantic/sync-feedback-banner";
 import { api, getSessionEpoch, isAbortError, USE_MOCK } from "@/lib/api";
 import { formatSafeErrorForUser } from "@/lib/authz";
+import {
+  describeEmbeddingReason,
+  summarizeSyncOutcome,
+  type SyncOutcomeSummary,
+} from "@/lib/embedding-sync";
 import { cn } from "@/lib/utils";
 import type {
   EmbeddingEntriesResponse,
@@ -61,12 +67,16 @@ export function EmbeddingsIndexPanel({
   domains,
   activeDomainCode,
   canViewDevTrace,
+  canManage = true,
+  focusIncrementalSignal = 0,
   toast,
   onChanged,
 }: {
   domains: SemanticDomainItem[];
   activeDomainCode: string;
   canViewDevTrace: boolean;
+  canManage?: boolean;
+  focusIncrementalSignal?: number;
   toast: (msg: string) => void;
   onChanged?: () => void | Promise<void>;
 }) {
@@ -82,21 +92,54 @@ export function EmbeddingsIndexPanel({
   const [search, setSearch] = React.useState("");
   const [reloadTick, setReloadTick] = React.useState(0);
 
-  const [loading, setLoading] = React.useState(!USE_MOCK);
+  const [loading, setLoading] = React.useState(!USE_MOCK && canManage);
   const [error, setError] = React.useState<string | null>(null);
   const [statusData, setStatusData] = React.useState<EmbeddingIndexStatusResponse | null>(null);
   const [entriesData, setEntriesData] = React.useState<EmbeddingEntriesResponse | null>(null);
 
   const [syncing, setSyncing] = React.useState(false);
-  const [lastReport, setLastReport] = React.useState<Record<string, unknown> | null>(null);
+  const syncInFlightRef = React.useRef(false);
+  const [lastOutcome, setLastOutcome] = React.useState<SyncOutcomeSummary | null>(null);
   const [busyEntryId, setBusyEntryId] = React.useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = React.useState<string | null>(null);
+  const [highlightIncremental, setHighlightIncremental] = React.useState(false);
+  const incrementalBtnRef = React.useRef<HTMLButtonElement | null>(null);
+  const prevFocusSignalRef = React.useRef(0);
 
+  const missingDomainScope = !USE_MOCK && !scopeAllDomains && !activeDomain;
   const domainIdFilter =
     !USE_MOCK && !scopeAllDomains && activeDomain ? activeDomain.id : undefined;
 
   React.useEffect(() => {
-    if (USE_MOCK) {
+    if (
+      focusIncrementalSignal > 0 &&
+      focusIncrementalSignal !== prevFocusSignalRef.current
+    ) {
+      prevFocusSignalRef.current = focusIncrementalSignal;
+      setScopeAllDomains(false);
+      setHighlightIncremental(true);
+      const timer = window.setTimeout(() => {
+        incrementalBtnRef.current?.scrollIntoView({
+          behavior: "smooth",
+          block: "center",
+        });
+        incrementalBtnRef.current?.focus();
+      }, 60);
+      const clearTimer = window.setTimeout(() => setHighlightIncremental(false), 3200);
+      return () => {
+        window.clearTimeout(timer);
+        window.clearTimeout(clearTimer);
+      };
+    }
+    return undefined;
+  }, [focusIncrementalSignal]);
+
+  React.useEffect(() => {
+    setLastOutcome(null);
+  }, [activeDomainCode, scopeAllDomains]);
+
+  React.useEffect(() => {
+    if (USE_MOCK || !canManage || missingDomainScope) {
       setLoading(false);
       return;
     }
@@ -144,9 +187,11 @@ export function EmbeddingsIndexPanel({
       controller.abort();
     };
   }, [
+    canManage,
     canViewDevTrace,
     domainIdFilter,
     entityType,
+    missingDomainScope,
     profileScope,
     reloadTick,
     search,
@@ -154,7 +199,12 @@ export function EmbeddingsIndexPanel({
   ]);
 
   const handleSync = async (mode: "incremental" | "build" | "rebuild") => {
-    if (syncing) return;
+    if (!canManage || syncInFlightRef.current || syncing) return;
+    if (missingDomainScope) {
+      toast("请先选择当前业务域后再执行同步，避免误触发跨域同步。");
+      return;
+    }
+    syncInFlightRef.current = true;
     setSyncing(true);
     try {
       const rep = await api.syncEmbeddings({
@@ -162,15 +212,34 @@ export function EmbeddingsIndexPanel({
         domain_id: domainIdFilter ?? null,
         deactivate_other_profiles: mode === "rebuild",
       });
-      setLastReport(rep);
+      const outcome = summarizeSyncOutcome(rep);
+      setLastOutcome(outcome);
       setReloadTick((v) => v + 1);
       await onChanged?.();
-      toast(
-        `向量同步完成（${mode}）：新增/更新 ${String(rep.embedded_count ?? 0)}，跳过未变 ${String(rep.skipped_unchanged ?? 0)}，失效 ${String(rep.invalidated_count ?? 0)}`
-      );
+      toast(outcome.message);
     } catch (err) {
-      toast(formatSafeErrorForUser(err, canViewDevTrace, "向量同步失败。"));
+      const safeErr = formatSafeErrorForUser(err, canViewDevTrace, "向量同步失败。");
+      setLastOutcome({
+        kind: "failed",
+        mode,
+        totalCandidates: 0,
+        embeddedCount: 0,
+        skippedUnchanged: 0,
+        skippedNoEgress: 0,
+        skippedIneligible: 0,
+        skippedTotal: 0,
+        invalidatedCount: 0,
+        failedCount: 0,
+        skipReasonCounts: {},
+        hasRestrictedSkip: false,
+        title: "向量同步失败",
+        message: safeErr,
+        detailHint: null,
+        targetHint: null,
+      });
+      toast(safeErr);
     } finally {
+      syncInFlightRef.current = false;
       setSyncing(false);
     }
   };
@@ -210,6 +279,14 @@ export function EmbeddingsIndexPanel({
       <div className="rounded-[12px] border border-cb-border bg-cb-surface p-6 text-center text-[13px] text-cb-text-3">
         当前为演示 Mock 模式；切换到 LIVE 模式后可查看 PostgreSQL{" "}
         <code className="font-mono">semantic_embeddings</code> 真实入库清单、增量同步与失效清理。
+      </div>
+    );
+  }
+
+  if (!canManage) {
+    return (
+      <div className="rounded-[12px] border border-amber-200 bg-amber-50 p-6 text-center text-[13px] text-amber-950">
+        当前账号无向量索引管理权限（需管理员权限 <code className="font-mono">governance:manage</code>），如需增量同步请联系管理员。
       </div>
     );
   }
@@ -255,9 +332,14 @@ export function EmbeddingsIndexPanel({
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
             <Button
+              ref={incrementalBtnRef}
               size="xs"
-              disabled={syncing || !statusData?.configured}
+              disabled={syncing || !statusData?.configured || missingDomainScope}
               onClick={() => void handleSync("incremental")}
+              className={cn(
+                highlightIncremental &&
+                  "ring-2 ring-cb-primary ring-offset-2 transition-shadow"
+              )}
             >
               {syncing ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -269,7 +351,7 @@ export function EmbeddingsIndexPanel({
             <Button
               size="xs"
               variant="outline"
-              disabled={syncing || !statusData?.configured}
+              disabled={syncing || !statusData?.configured || missingDomainScope}
               onClick={() => void handleSync("build")}
             >
               全量补建
@@ -277,7 +359,7 @@ export function EmbeddingsIndexPanel({
             <Button
               size="xs"
               variant="outline"
-              disabled={syncing || !statusData?.configured}
+              disabled={syncing || !statusData?.configured || missingDomainScope}
               onClick={() => void handleSync("rebuild")}
             >
               重建并停用旧档案
@@ -326,17 +408,18 @@ export function EmbeddingsIndexPanel({
           ))}
         </div>
 
-        {lastReport && (
-          <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-cb-primary-border bg-cb-primary-soft px-3 py-2 text-[12px] text-cb-text-2">
-            <span className="font-semibold text-cb-primary">
-              最近同步（{String(lastReport.mode ?? "")}）
-            </span>
-            <span>候选 {String(lastReport.total_candidates ?? 0)}</span>
-            <span>· 入库/更新 {String(lastReport.embedded_count ?? 0)}</span>
-            <span>· 跳过未变 {String(lastReport.skipped_unchanged ?? 0)}</span>
-            <span>· 失效 {String(lastReport.invalidated_count ?? 0)}</span>
-            <span>· 禁出网 {String(lastReport.skipped_no_egress ?? 0)}</span>
-            <span>· 失败 {String(lastReport.failed_count ?? 0)}</span>
+        {missingDomainScope && (
+          <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-950">
+            尚未选定当前业务域，已禁用同步按钮以避免误触发跨域同步。
+          </div>
+        )}
+
+        {lastOutcome && (
+          <div className="mt-3">
+            <SyncOutcomeBanner
+              outcome={lastOutcome}
+              onDismiss={() => setLastOutcome(null)}
+            />
           </div>
         )}
 
@@ -465,12 +548,23 @@ export function EmbeddingsIndexPanel({
                         {item.entity_code}
                         {item.domain_name ? ` · ${item.domain_name}` : ""}
                       </div>
-                      {(item.error_code || item.error_message) && (
-                        <div className="mt-0.5 truncate text-[11px] text-cb-rose">
-                          {item.error_code ? `[${item.error_code}] ` : ""}
-                          {item.error_message || ""}
-                        </div>
-                      )}
+                      {(() => {
+                        const reason = describeEmbeddingReason(item.error_code, item.status);
+                        if (!reason.message) return null;
+                        const tone =
+                          reason.category === "failure"
+                            ? "text-cb-rose"
+                            : reason.category === "restricted" ||
+                              reason.category === "policy"
+                            ? "text-amber-700"
+                            : "text-cb-text-3";
+                        return (
+                          <div className={cn("mt-0.5 text-[11px] leading-snug", tone)}>
+                            {reason.shortLabel ? `${reason.shortLabel}：` : ""}
+                            {reason.message}
+                          </div>
+                        );
+                      })()}
                     </td>
                     <td className="whitespace-nowrap px-3.5 py-2.5">
                       <TrustBadge variant={meta.variant}>{meta.label}</TrustBadge>
@@ -523,9 +617,14 @@ export function EmbeddingsIndexPanel({
                             <Button
                               variant="outline"
                               size="xs"
-                              disabled={busy || syncing || !statusData?.configured}
+                              disabled={
+                                busy ||
+                                syncing ||
+                                !statusData?.configured ||
+                                missingDomainScope
+                              }
                               onClick={() => void handleSync("incremental")}
-                              title="触发增量向量同步以重建索引"
+                              title="触发当前业务域增量向量同步以重建索引"
                             >
                               <RefreshCw className="h-3 w-3" />
                               同步

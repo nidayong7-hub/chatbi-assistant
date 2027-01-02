@@ -56,6 +56,22 @@ logger = logging.getLogger("app.semantic.embeddings.indexer")
 SyncMode = Literal["incremental", "build", "rebuild"]
 
 
+_SKIP_REASON_MESSAGES: dict[str, str] = {
+    "restricted_metadata": "元数据含受限、未分类字段或数据集存在歧义，已按安全策略跳过索引",
+    "restricted_dependency": "指标表达式依赖受限或未分类字段，已按安全策略跳过索引",
+    "no_egress_policy": "受防出网策略限制，已跳过外部向量索引",
+    "no_egress_or_sensitive": "维度含敏感标记或受防出网策略限制，已跳过外部向量索引",
+    "inactive": "资产或其所属业务域、数据集已停用，未纳入向量索引",
+    "uncertified_python_metric": "Python 指标尚未认证，暂不纳入向量索引",
+    "unverified_or_ineligible": "标准问答尚未验证或状态不符合索引资格，已跳过",
+}
+_DEFAULT_SKIP_REASON_MESSAGE = "未满足索引资格或受安全策略限制，已跳过"
+
+
+def _safe_skip_reason_message(skip_reason: str) -> str:
+    return _SKIP_REASON_MESSAGES.get(skip_reason, _DEFAULT_SKIP_REASON_MESSAGE)
+
+
 @dataclass
 class EmbeddingSyncReport:
     """Safe summary returned by build / incremental / rebuild operations (zero secrets/vectors)."""
@@ -75,6 +91,7 @@ class EmbeddingSyncReport:
     error_code: str | None = None
     error_reason: str | None = None
     per_type: dict[str, dict[str, int]] = field(default_factory=dict)
+    skip_reason_counts: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -93,6 +110,7 @@ class EmbeddingSyncReport:
             "error_code": self.error_code,
             "error_reason": self.error_reason,
             "per_type": self.per_type,
+            "skip_reason_counts": self.skip_reason_counts,
         }
 
 
@@ -527,6 +545,10 @@ class SemanticEmbeddingIndexer:
             seen_keys.add(key)
             existing = existing_rows.get(key)
             if doc.skip_reason is not None:
+                report.skip_reason_counts[doc.skip_reason] = (
+                    report.skip_reason_counts.get(doc.skip_reason, 0) + 1
+                )
+                safe_skip_msg = _safe_skip_reason_message(doc.skip_reason)
                 if doc.skip_reason in ("no_egress_policy", "no_egress_or_sensitive"):
                     report.skipped_no_egress += 1
                     _bump(doc.entity_type, "skipped_no_egress")
@@ -549,7 +571,7 @@ class SemanticEmbeddingIndexer:
                             target_row.no_egress = doc.no_egress
                             target_row.is_sensitive = doc.is_sensitive
                             target_row.error_code = doc.skip_reason.upper()
-                            target_row.error_message = "资产已停用、未验证或受出网/脱敏策略限制"
+                            target_row.error_message = safe_skip_msg
                             cleared_stale = True
                 if not dry_run and doc.skip_reason in (
                     "no_egress_policy",

@@ -36,7 +36,10 @@ try {
         path.join(rootDir, "src", "components", "chat", "chat-workbench.tsx"),
         path.join(rootDir, "src", "components", "shared", "langfuse-span-inspector.tsx"),
         path.join(rootDir, "src", "components", "semantic", "semantic-layer.tsx"),
+        path.join(rootDir, "src", "components", "semantic", "embeddings-panel.tsx"),
+        path.join(rootDir, "src", "components", "semantic", "sync-feedback-banner.tsx"),
         path.join(rootDir, "src", "lib", "api.ts"),
+        path.join(rootDir, "src", "lib", "embedding-sync.ts"),
         path.join(rootDir, "src", "lib", "url-ask.ts"),
         path.join(rootDir, "src", "lib", "navigation.ts"),
       ],
@@ -57,7 +60,7 @@ try {
 
   execFileSync(
     process.execPath,
-    ["--test", path.join(rootDir, "tests", "roles.test.mjs"), path.join(rootDir, "tests", "navigation.test.mjs"), path.join(rootDir, "tests", "chat.test.mjs"), path.join(rootDir, "tests", "domains.test.mjs")],
+    ["--test", path.join(rootDir, "tests", "roles.test.mjs"), path.join(rootDir, "tests", "navigation.test.mjs"), path.join(rootDir, "tests", "chat.test.mjs"), path.join(rootDir, "tests", "domains.test.mjs"), path.join(rootDir, "tests", "embedding-sync.test.mjs")],
     {
       cwd: rootDir,
       stdio: "inherit",

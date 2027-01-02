@@ -2495,6 +2495,110 @@ export const api = {
     );
   },
 
+  async getEmbeddingStatus(
+    domainId?: string,
+    signal?: AbortSignal
+  ): Promise<Record<string, unknown>> {
+    const qs = domainId ? `?domain_id=${encodeURIComponent(domainId)}` : "";
+    return apiFetch<Record<string, unknown>>(`/semantic/embeddings/status${qs}`, {
+      signal,
+    });
+  },
+
+  async getEmbeddingEntries(
+    params?: {
+      domain_id?: string;
+      entity_type?: string;
+      status?: string;
+      profile_scope?: "active" | "all";
+      include_unindexed?: boolean;
+      search?: string;
+      limit?: number;
+      offset?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<{
+    total: number;
+    status_summary: Record<string, number>;
+    items: Array<{
+      id: string;
+      entity_type: string;
+      entity_id: string;
+      entity_name: string;
+      entity_code: string;
+      domain_id: string | null;
+      domain_name: string | null;
+      dataset_id: string | null;
+      provider: string;
+      model_name: string;
+      model_version: string;
+      dimension: number;
+      is_current_profile: boolean;
+      content_hash: string;
+      status: string;
+      has_vector: boolean;
+      vector_dim: number;
+      no_egress: boolean;
+      is_sensitive: boolean;
+      error_code: string | null;
+      error_message: string | null;
+      indexed_at: string | null;
+      updated_at: string | null;
+    }>;
+  }> {
+    const qs = new URLSearchParams();
+    if (params?.domain_id) qs.set("domain_id", params.domain_id);
+    if (params?.entity_type) qs.set("entity_type", params.entity_type);
+    if (params?.status) qs.set("status", params.status);
+    if (params?.profile_scope) qs.set("profile_scope", params.profile_scope);
+    if (params?.include_unindexed !== undefined) {
+      qs.set("include_unindexed", String(params.include_unindexed));
+    }
+    if (params?.search) qs.set("search", params.search);
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params?.offset !== undefined) qs.set("offset", String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch(`/semantic/embeddings/entries${suffix}`, { signal });
+  },
+
+  async syncEmbeddings(payload: {
+    mode?: "incremental" | "build" | "rebuild";
+    domain_id?: string | null;
+    dry_run?: boolean;
+    deactivate_other_profiles?: boolean;
+  }): Promise<Record<string, unknown>> {
+    return apiFetch<Record<string, unknown>>("/semantic/embeddings/sync", {
+      method: "POST",
+      body: JSON.stringify({
+        mode: payload.mode ?? "incremental",
+        domain_id: payload.domain_id ?? null,
+        dry_run: Boolean(payload.dry_run),
+        deactivate_other_profiles: Boolean(payload.deactivate_other_profiles),
+      }),
+    });
+  },
+
+  async invalidateEmbeddings(payload: {
+    entity_type:
+      | "dataset"
+      | "metric"
+      | "dimension"
+      | "business_rule"
+      | "golden_sql"
+      | "table_catalog";
+    entity_id: string;
+    delete_rows?: boolean;
+  }): Promise<{ ok: boolean; affected: number }> {
+    return apiFetch<{ ok: boolean; affected: number }>("/semantic/embeddings/invalidate", {
+      method: "POST",
+      body: JSON.stringify({
+        entity_type: payload.entity_type,
+        entity_id: payload.entity_id,
+        delete_rows: Boolean(payload.delete_rows),
+      }),
+    });
+  },
+
   // --- Feedback & Eval (/api/v1/eval/*) ---
   async getEvalFeedbacks(): Promise<EvalFeedbackItem[]> {
     if (!USE_MOCK) {

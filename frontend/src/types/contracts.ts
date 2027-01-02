@@ -102,6 +102,85 @@ export interface TenantStatusActionResponse {
   revoked_sessions: number;
 }
 
+export interface EmbeddingProfileSummary {
+  id: string;
+  provider: string;
+  model_name: string;
+  model_version: string;
+  dimension: number;
+  is_active: boolean;
+  status: string;
+  total_assets: number;
+  indexed_assets: number;
+  skipped_no_egress: number;
+  failed_assets: number;
+  last_indexed_at: string | null;
+  last_error_code: string | null;
+  last_error_message: string | null;
+}
+
+export interface EmbeddingIndexStatusResponse {
+  configured: boolean;
+  provider: string;
+  error_code: string | null;
+  error_reason: string | null;
+  active_profile: Record<string, unknown> | null;
+  active_profile_ready_vectors: number;
+  active_profile_counts: Record<string, Record<string, number>>;
+  profiles: EmbeddingProfileSummary[];
+}
+
+export interface EmbeddingEntryItem {
+  id: string;
+  entity_type: string;
+  entity_id: string;
+  entity_name: string;
+  entity_code: string;
+  domain_id: string | null;
+  domain_name: string | null;
+  dataset_id: string | null;
+  provider: string;
+  model_name: string;
+  model_version: string;
+  dimension: number;
+  is_current_profile: boolean;
+  content_hash: string;
+  status: string;
+  has_vector: boolean;
+  vector_dim: number;
+  no_egress: boolean;
+  is_sensitive: boolean;
+  error_code: string | null;
+  error_message: string | null;
+  indexed_at: string | null;
+  updated_at: string | null;
+}
+
+export interface EmbeddingEntriesResponse {
+  total: number;
+  status_summary: Record<string, number>;
+  items: EmbeddingEntryItem[];
+}
+
+export interface EmbeddingSyncReportResponse {
+  mode: "incremental" | "build" | "rebuild";
+  dry_run: boolean;
+  profile: Record<string, unknown> | null;
+  status: string;
+  total_candidates: number;
+  eligible_count: number;
+  embedded_count: number;
+  skipped_unchanged: number;
+  skipped_no_egress: number;
+  skipped_ineligible: number;
+  invalidated_count: number;
+  failed_count: number;
+  error_code: string | null;
+  error_reason: string | null;
+  per_type: Record<string, Record<string, number>>;
+  skip_reason_counts?: Record<string, number>;
+}
+
 export interface ActiveTenantContext {
   id: string;
   code: string;
